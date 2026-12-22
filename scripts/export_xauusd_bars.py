@@ -135,7 +135,7 @@ def _export_timeframe(
 ) -> int:
     """Export one timeframe, chunked by year, writing a CSV."""
     os.makedirs(out_dir, exist_ok=True)
-    path = os.path.join(out_dir, f"{symbol.lower()}_{timeframe_name}.csv")
+    path = os.path.join(out_dir, f"{symbol.lower()}_{timeframe_name.lower()}.csv")
     written = 0
     seen: set[str] = set()
 

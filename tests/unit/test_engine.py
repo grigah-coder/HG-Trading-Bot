@@ -251,13 +251,12 @@ def test_run_iteration_halted_risk_blocks_all():
     engine, state = _engine(settings=settings, risk=risk, strategy=strategy,
                             data=_MockDataProvider())
     summary = engine.run_iteration()
-    # Halted -> fail closed before strategy; no signals generated, no orders.
-    assert summary["signals"] == 0
+    # Halted -> the strategy still runs (for exits) but no entry is assessed.
+    assert summary["entries_blocked"] == 1
     assert summary["approved"] == 0
     assert summary["orders"] == 0
     assert any("halted" in e for e in summary["errors"])
     assert risk.calls == []  # no assessment when halted
-    assert state.is_data_stale() is True
 
 
 def test_run_iteration_approves_and_submits():
@@ -648,6 +647,7 @@ def test_one_stale_symbol_marks_data_stale():
             return symbol != "AAPL"
 
     engine, state = _engine(
+        settings=_make_settings(watchlist=["XAUUSD", "AAPL"]),
         risk=_MockRisk(), strategy=_MockStrategy(signals=[]),
         data=PartialProvider(), broker=_MockBroker(),
     )

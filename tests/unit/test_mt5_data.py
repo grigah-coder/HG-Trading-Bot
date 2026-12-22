@@ -31,6 +31,7 @@ def _make_settings(**overrides):
         mt5_timeout_ms=60000,
         indicator_cache_ttl=300.0,
         cache_maxsize=1000,
+        mt5_server_utc_offset=0,
     )
     data.update(overrides)
     return Settings(**data)

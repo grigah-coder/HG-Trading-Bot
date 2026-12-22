@@ -21,12 +21,18 @@ import time
 import uuid
 from typing import Any
 
-from trading_bot.backtest.engine import BacktestConfig, BacktestEngine
+from trading_bot.backtest.engine import (
+    GOLD_MINUTES_PER_SESSION,
+    BacktestConfig,
+    BacktestEngine,
+    periods_per_year_for_timeframe,
+)
 from trading_bot.broker.mt5_adapter import Mt5BrokerAdapter
 from trading_bot.config.settings import Settings, load_settings
 from trading_bot.data.mt5_provider import Mt5DataProvider
 from trading_bot.db.repository import Repository
 from trading_bot.engine import TradingEngine
+from trading_bot.exceptions import TradingBotError
 from trading_bot.lifecycle import Lifecycle
 from trading_bot.logging_config import configure_logging, get_logger
 from trading_bot.monitoring.health import HealthMonitor
@@ -41,6 +47,8 @@ logger = get_logger(__name__)
 
 # Default scheduler cadence when SLEEPTIME is missing or unparseable.
 _DEFAULT_SLEEP_SECONDS = 60.0
+# Assumed slippage per fill in the backtest (about $0.20 on $4,000 gold).
+_BACKTEST_SLIPPAGE_PCT = 0.00005
 _SLEEP_UNITS = {"s": 1.0, "m": 60.0, "h": 3600.0}
 
 
@@ -68,23 +76,36 @@ def _parse_sleep_time(value: Any) -> float:
         return _DEFAULT_SLEEP_SECONDS
 
 
+def _build_strategy(settings: Settings) -> MovingAverageCrossStrategy:
+    return MovingAverageCrossStrategy(
+        settings=settings,
+        stop_loss_pct=settings.stop_loss_pct,
+        take_profit_pct=settings.take_profit_pct,
+    )
+
+
 def _build_components(settings, state: AppState):
     """Instantiate and wire all trading components.
 
     Returns a dict of component instances ready for injection into
     :class:`TradingEngine`.
     """
-    # --- Market data ----------------------------------------------------
-    data_provider = Mt5DataProvider(settings=settings)
-
-    # --- Broker ---------------------------------------------------------
+    # --- Broker (opens the terminal connection everything else uses) ----
     broker_adapter = Mt5BrokerAdapter(settings=settings)
 
-    # --- Risk engine ----------------------------------------------------
-    risk_engine = RiskEngine(settings=settings, state=state)
+    # --- Market data (learns the broker clock, shared with the broker) ---
+    data_provider = Mt5DataProvider(
+        settings=settings, server_clock=broker_adapter.server_clock,
+    )
+
+    # --- Risk engine (sizes trades from the broker's contract specs) -----
+    risk_engine = RiskEngine(
+        settings=settings, state=state,
+        instruments=broker_adapter.get_instrument,
+    )
 
     # --- Strategy -------------------------------------------------------
-    strategy = MovingAverageCrossStrategy(settings=settings)
+    strategy = _build_strategy(settings)
 
     # --- Order manager --------------------------------------------------
     order_manager = OrderManager(broker_adapter=broker_adapter)
@@ -164,11 +185,16 @@ def main(backtest: bool = False) -> int:
 
     state = AppState()
 
-    if backtest:
-        # Backtest mode: run a single historical simulation and exit.
-        return _run_backtest(settings, state)
+    try:
+        if backtest:
+            # Backtest mode: run a single historical simulation and exit.
+            return _run_backtest(settings)
+        components = _build_components(settings, state)
+    except TradingBotError as exc:
+        logger.critical("Could not start: %s", exc)
+        return 1
 
-    components = _build_components(settings, state)
+    broker_adapter = components["broker_adapter"]
     engine = TradingEngine(
         settings=settings,
         state=state,
@@ -183,8 +209,10 @@ def main(backtest: bool = False) -> int:
 
     try:
         engine.validate()
+        broker_adapter.verify_connection()
     except Exception as exc:  # noqa: BLE001
         logger.critical("Validation failed: %s", exc)
+        broker_adapter.close()
         return 2
 
     monitoring = components["monitoring"]
@@ -194,6 +222,7 @@ def main(backtest: bool = False) -> int:
     )
     lifecycle = Lifecycle(state)
     lifecycle.on_stop(monitoring.close)
+    lifecycle.on_stop(broker_adapter.close)
     lifecycle.install_signal_handlers()
 
     try:
@@ -215,29 +244,62 @@ def main(backtest: bool = False) -> int:
     return 0
 
 
-def _run_backtest(settings: Settings, state: AppState) -> int:
-    """Run a one-off backtest over the configured historical window."""
-    data_provider = Mt5DataProvider(settings=settings)
-    strategy = MovingAverageCrossStrategy(settings=settings)
-    risk_engine = RiskEngine(settings=settings, state=state)
-
-    bars: dict[str, list[dict]] = {}
-    for symbol in settings.watchlist:
-        symbol_bars = data_provider.get_historical_bars(
-            symbol, settings.indicator_lookback, settings.indicator_timeframe
+def _run_backtest(settings: Settings) -> int:
+    """Run a one-off backtest over the last ``BACKTEST_BARS`` closed bars."""
+    # Simulated trades must not read or change the live bot's risk state.
+    settings = settings.model_copy(update={"risk_state_file": ""})
+    broker = Mt5BrokerAdapter(settings=settings)
+    try:
+        broker.verify_connection()
+        data_provider = Mt5DataProvider(
+            settings=settings, server_clock=broker.server_clock,
         )
-        if symbol_bars:
-            bars[symbol] = symbol_bars
+        bars: dict[str, list[dict]] = {}
+        specs = {}
+        for symbol in settings.watchlist:
+            symbol_bars = data_provider.get_historical_bars(
+                symbol, settings.backtest_bars, settings.indicator_timeframe,
+            )
+            if symbol_bars:
+                bars[symbol] = symbol_bars
+                specs[symbol] = broker.get_instrument(symbol)
+    finally:
+        broker.close()
 
+    if not bars:
+        logger.critical(
+            "Backtest aborted: MT5 returned no bars. Open a chart of the symbol "
+            "in the terminal so it downloads history, then try again."
+        )
+        return 1
+
+    spread_pct = max(
+        specs[symbol].spread / 2 / float(symbol_bars[-1]["close"])
+        for symbol, symbol_bars in bars.items()
+    )
     engine = BacktestEngine(
         config=BacktestConfig(
             initial_capital=100_000.0,
-            commission_per_trade=1.0,
-            slippage_pct=0.0005,
+            slippage_pct=_BACKTEST_SLIPPAGE_PCT,
+            spread_pct=spread_pct,
+            periods_per_year=periods_per_year_for_timeframe(
+                settings.indicator_timeframe, GOLD_MINUTES_PER_SESSION,
+            ),
         ),
         settings=settings,
+        instruments=specs.__getitem__,
     )
-    result = engine.run(bars, strategy, risk_engine)
+    risk_engine = RiskEngine(settings=settings, instruments=specs.__getitem__)
+    result = engine.run(bars, _build_strategy(settings), risk_engine)
+    for symbol, symbol_bars in bars.items():
+        logger.info(
+            "Backtest data: %s, %d bars, %s to %s", symbol, len(symbol_bars),
+            symbol_bars[0]["timestamp"], symbol_bars[-1]["timestamp"],
+        )
+    logger.info(
+        "Backtest costs: spread and slippage included; swap, commission and "
+        "the daily loss limit are not simulated"
+    )
     logger.info(
         "Backtest complete: final_equity=%.2f total_return=%.4f "
         "trades=%d sharpe=%.3f max_drawdown=%.4f",

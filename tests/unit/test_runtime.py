@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any, Dict, List
+from unittest.mock import Mock
 
 from trading_bot.config.settings import Settings
 
@@ -73,13 +74,14 @@ def test_main_reconciles_before_scheduling_with_sleep_interval(monkeypatch):
         def is_running(self) -> bool:
             return False
 
+    broker = Mock()
     monkeypatch.setattr(entry, "configure_logging", lambda **kwargs: None)
     monkeypatch.setattr(entry, "load_settings", _settings)
     monkeypatch.setattr(
         entry, "_build_components",
         lambda settings, state: {
             "data_provider": None,
-            "broker_adapter": None,
+            "broker_adapter": broker,
             "risk_engine": None,
             "strategy": None,
             "order_manager": None,
@@ -105,3 +107,5 @@ def test_main_reconciles_before_scheduling_with_sleep_interval(monkeypatch):
     assert events.index("reconcile") < events.index("scheduler-start")
     assert "iteration" in events
     assert monitoring.closed is True
+    broker.verify_connection.assert_called_once_with()
+    broker.close.assert_called_once_with()

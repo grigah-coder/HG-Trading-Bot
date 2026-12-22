@@ -212,7 +212,7 @@ class TestRunIteration:
             "signal_id": "sig-1",
         }
         bars = {"AAPL": [{"close": 100.0, "timestamp": "2024-01-01T09:30:00Z"}]}
-        settings = _make_settings()
+        settings = _make_settings(watchlist=["AAPL"])
         state = AppState()
         state.start("session-test")
 
@@ -343,10 +343,15 @@ class TestRunIteration:
 
 
 class TestBuildComponentsSmoke:
-    def test_build_components_creates_all(self, tmp_path):
+    def test_build_components_creates_all(self, tmp_path, monkeypatch):
+        from tests.fake_mt5 import FakeMT5
         from trading_bot.__main__ import _build_components
 
+        terminal = FakeMT5(login=12345)
+        monkeypatch.setattr("trading_bot.broker.mt5_adapter.mt5", terminal)
+        monkeypatch.setattr("trading_bot.data.mt5_provider.mt5", terminal)
         settings = _make_settings(
+            watchlist=["XAUUSD", "AAPL"],
             db_path=str(tmp_path / "trading.sqlite"),
             trade_ledger_file=str(tmp_path / "ledger.json"),
             risk_state_file="",

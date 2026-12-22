@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
 
+from trading_bot.instrument import UNIT_INSTRUMENT, InstrumentSpec
+
 RuleResult = Tuple[bool, str, Dict[str, Any]]
 
 
@@ -35,7 +37,8 @@ def check_account_tradable(account: Dict[str, Any]) -> RuleResult:
     if account.get("trading_blocked"):
         return False, "trading blocked", {"rule": "account_tradable"}
     status = str(account.get("status", "")).lower()
-    if status not in {"active", "trading"}:
+    # The MT5 adapter reports "demo" or "live"; only demo may trade.
+    if status not in {"active", "trading", "demo"}:
         return False, (
             f"account not tradable (status={status!r})"
         ), {"rule": "account_tradable"}
@@ -74,11 +77,15 @@ def check_symbol_not_already_held(
 
 def compute_position_size(
     signal: Dict[str, Any], account: Dict[str, Any], settings: Any,
+    instrument: InstrumentSpec = UNIT_INSTRUMENT,
 ) -> Tuple[Optional[float], str]:
     """Compute the maximum allowable quantity for the signal.
 
+    Caps are on the full contract value (lots * contract size * price) and
+    the result is rounded *down* to a volume the broker accepts.
+
     Returns ``(qty, reason)``. ``qty`` is ``None`` when the trade cannot be
-    sized (e.g. no price or no equity).
+    sized (e.g. no price, no equity, or the caps are below the minimum lot).
     """
     price = _as_float(signal.get("price"))
     equity = _as_float(account.get("equity"))
@@ -89,10 +96,11 @@ def compute_position_size(
         return None, "no usable equity/cash in account"
     base = equity if equity > 0 else cash
 
-    # Notional cap from position size pct of equity.
-    max_by_pct = base * settings.position_size_pct / price
-    # Absolute notional cap.
-    max_by_notional = settings.max_position_notional / price
+    max_notional = min(
+        base * settings.position_size_pct,  # share of equity
+        settings.max_position_notional,     # absolute cap
+    )
+    value_per_unit = price * instrument.value_per_lot
     # Lot / share count cap (MT5 trades in lots; fall back to shares).
     max_lots = getattr(settings, "max_lots_per_trade", None)
     if max_lots is not None and float(max_lots) > 0:
@@ -102,16 +110,25 @@ def compute_position_size(
         max_by_count = float(settings.max_shares_per_trade)
         count_label = "shares"
 
-    qty = min(max_by_pct, max_by_notional, max_by_count)
-    if qty <= 0:
+    wanted = min(max_notional / value_per_unit, max_by_count)
+    if wanted <= 0:
         return None, "computed quantity is zero or negative"
+    qty = instrument.round_volume(wanted)
+    if qty <= 0:
+        minimum = max(instrument.volume_min, instrument.volume_step)
+        return None, (
+            f"smallest tradable size {minimum:g} lots is worth "
+            f"${minimum * value_per_unit:,.2f}, above the allowed "
+            f"${wanted * value_per_unit:,.2f}"
+        )
     return qty, f"sized to {qty:.4f} {count_label}"
 
 
 def check_position_size(
     signal: Dict[str, Any], account: Dict[str, Any], settings: Any,
+    instrument: InstrumentSpec = UNIT_INSTRUMENT,
 ) -> RuleResult:
-    qty, reason = compute_position_size(signal, account, settings)
+    qty, reason = compute_position_size(signal, account, settings, instrument)
     if qty is None:
         return False, reason, {"rule": "position_size"}
     return True, f"position sized to {qty:.4f} lots", {
@@ -122,7 +139,7 @@ def check_position_size(
 
 def check_portfolio_risk(
     signal: Dict[str, Any], account: Dict[str, Any], qty: float,
-    settings: Any,
+    settings: Any, instrument: InstrumentSpec = UNIT_INSTRUMENT,
 ) -> RuleResult:
     price = _as_float(signal.get("price"))
     equity = _as_float(account.get("equity"))
@@ -135,8 +152,11 @@ def check_portfolio_risk(
         price * (1.0 - stop_pct) if _side(signal) == "buy"
         else price * (1.0 + stop_pct)
     )
-    risk_per_share = abs(price - stop_price)
-    risk_usd = risk_per_share * qty
+    # The entry pays the spread, so a stop-out loses it on top of the stop.
+    risk_per_lot = (
+        (abs(price - stop_price) + instrument.spread) * instrument.value_per_lot
+    )
+    risk_usd = risk_per_lot * qty
     max_risk_usd = equity * settings.max_portfolio_risk_pct
     if risk_usd > max_risk_usd:
         return False, (

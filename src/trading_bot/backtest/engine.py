@@ -14,16 +14,19 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from trading_bot.backtest.metrics import summary_metrics
 from trading_bot.config.settings import Settings
+from trading_bot.instrument import UNIT_INSTRUMENT, InstrumentSpec
 from trading_bot.logging_config import get_logger
 
 logger = get_logger(__name__)
 
 # Regular US equity session: 09:30-16:00 = 390 minutes per trading day.
 _MINUTES_PER_SESSION = 390.0
+# Spot gold trades about 23 hours per weekday.
+GOLD_MINUTES_PER_SESSION = 1380.0
 _TRADING_DAYS_PER_YEAR = 252.0
 _TRADING_WEEKS_PER_YEAR = 52.0
 _TIMEFRAME_RE = re.compile(
@@ -32,10 +35,12 @@ _TIMEFRAME_RE = re.compile(
 )
 
 
-def periods_per_year_for_timeframe(timeframe: Optional[str]) -> float:
+def periods_per_year_for_timeframe(
+    timeframe: Optional[str], minutes_per_session: float = _MINUTES_PER_SESSION,
+) -> float:
     """Return the number of bars in a trading year for ``timeframe``.
 
-    Bar counts assume the regular 6.5-hour US equity session, so e.g. a
+    By default bar counts assume the 6.5-hour US equity session, so e.g. a
     ``"5 minutes"`` bar yields ``78 * 252 = 19656`` periods per year. Hourly
     bars use 6.5 bars/session, daily bars 252/year and weekly bars 52/year.
     Unrecognised formats fall back to 252 (daily).
@@ -55,7 +60,7 @@ def periods_per_year_for_timeframe(timeframe: Optional[str]) -> float:
     if unit.startswith("d"):
         return _TRADING_DAYS_PER_YEAR / amount
     minutes = amount * (60.0 if unit.startswith("h") else 1.0)
-    return (_MINUTES_PER_SESSION / minutes) * _TRADING_DAYS_PER_YEAR
+    return (minutes_per_session / minutes) * _TRADING_DAYS_PER_YEAR
 
 
 @dataclass
@@ -124,6 +129,7 @@ class BacktestResult:
     signals_generated: int = 0
     signals_approved: int = 0
     signals_rejected: int = 0
+    signals_ignored: int = 0  # sells while flat
     orders_submitted: int = 0
     orders_filled: int = 0
     periods_per_year: float = _TRADING_DAYS_PER_YEAR
@@ -156,6 +162,9 @@ class BacktestEngine:
     clock:
         Optional callable returning the current time (unused by backtest but
         kept for interface symmetry).
+    instruments:
+        Returns the contract specification for a symbol. Without it one unit
+        is worth its price (shares).
 
     """
 
@@ -164,7 +173,9 @@ class BacktestEngine:
         config: Optional[BacktestConfig] = None,
         settings: Optional[Settings] = None,
         clock=None,
+        instruments: Optional[Callable[[str], InstrumentSpec]] = None,
     ) -> None:
+        self._instruments = instruments
         self.config = config or BacktestConfig()
         self.settings = settings
         self._clock = clock
@@ -218,6 +229,8 @@ class BacktestEngine:
         # Common time axis: iterate by index. At index i, history = bars[:i]
         # (no look-ahead) and current = bars[i].
         max_len = max(len(v) for v in symbol_bars.values())
+        # Give the strategy the same window it gets when trading live.
+        lookback = int(getattr(self.settings, "indicator_lookback", 0) or max_len)
 
         # Portfolio state
         cash = config.initial_capital
@@ -232,7 +245,7 @@ class BacktestEngine:
             history: Dict[str, List[Dict[str, Any]]] = {}
             current: Dict[str, Dict[str, Any]] = {}
             for symbol, sb in symbol_bars.items():
-                history[symbol] = sb[:i]
+                history[symbol] = sb[max(0, i - lookback):i]
                 if i < len(sb):
                     current[symbol] = sb[i]
 
@@ -258,7 +271,17 @@ class BacktestEngine:
             # Approved signals are paired with the decision that approved
             # each one; a decision is never reused across signals.
             approved: List[tuple[Dict[str, Any], Dict[str, Any]]] = []
+            exits: List[str] = []
             for signal in signals:
+                if str(signal.get("side", "buy")).strip().lower() == "sell":
+                    # As in live trading, closing a long needs no approval.
+                    symbol = str(signal.get("symbol", "")).upper()
+                    if symbol in positions:
+                        exits.append(symbol)
+                        result.signals_approved += 1
+                    else:
+                        result.signals_ignored += 1
+                    continue
                 try:
                     decision = risk_engine.assess(signal, account, pos_list)
                 except Exception as exc:  # noqa: BLE001
@@ -273,10 +296,7 @@ class BacktestEngine:
 
             # 3. Long-only: a sell signal exits an existing long, it never
             #    opens a short. Exits fill at the current close with costs.
-            for signal, _decision in approved:
-                if str(signal.get("side", "buy")).strip().lower() != "sell":
-                    continue
-                symbol = str(signal.get("symbol", "")).upper()
+            for symbol in exits:
                 pos = positions.get(symbol)
                 bar = current.get(symbol)
                 if pos is None or bar is None:
@@ -351,8 +371,9 @@ class BacktestEngine:
                     still_open.append(order)
                     continue
                 qty = order["quantity"]
-                notional = qty * fill_price
-                commission = self.commission_for(fill_price, qty)
+                point_value = self._point_value(symbol)
+                notional = qty * fill_price * point_value
+                commission = self.commission_for(fill_price, qty, point_value)
                 if cash + 1e-9 < notional + commission:
                     # Not enough cash: keep order open, retry next bar.
                     still_open.append(order)
@@ -361,6 +382,8 @@ class BacktestEngine:
                     "symbol": symbol,
                     "side": order["side"],
                     "quantity": qty,
+                    "qty": qty,  # name used by the risk rules
+                    "point_value": point_value,
                     "entry_price": fill_price,
                     "stop_price": order.get("stop_price"),
                     "limit_price": order.get("limit_price"),
@@ -436,9 +459,18 @@ class BacktestEngine:
             return False
         return bool(bar.get("timestamp") or bar.get("symbol"))
 
-    def commission_for(self, price: float, qty: float) -> float:
+    def _point_value(self, symbol: str) -> float:
+        """Money made by one unit (share or lot) when the price rises by 1."""
+        instrument = (
+            self._instruments(symbol) if self._instruments else UNIT_INSTRUMENT
+        )
+        return instrument.value_per_lot
+
+    def commission_for(
+        self, price: float, qty: float, point_value: float = 1.0,
+    ) -> float:
         config = self.config
-        notional = abs(price * qty)
+        notional = abs(price * qty * point_value)
         return config.commission_per_trade + config.commission_pct * notional
 
     def _market_fill_price(
@@ -515,7 +547,9 @@ class BacktestEngine:
         if pos is None:
             return cash
         pl = self._realised_pl(pos, exit_price)
-        commission = self.commission_for(exit_price, pos["quantity"])
+        commission = self.commission_for(
+            exit_price, pos["quantity"], pos["point_value"],
+        )
         net_pl = pl - commission
         result.trades.append(
             BacktestTrade(
@@ -534,7 +568,7 @@ class BacktestEngine:
             )
         )
         result.orders_filled += 1
-        cash += pos["quantity"] * exit_price - commission
+        cash += pos["quantity"] * exit_price * pos["point_value"] - commission
         logger.info(
             "Backtest %s %s exit @ %.4f pl=%.2f reason=%s",
             symbol, pos["side"], exit_price, net_pl, reason,
@@ -554,11 +588,11 @@ class BacktestEngine:
                 else pos["entry_price"]
             )
             qty = float(pos["quantity"])
-            total += qty * price
+            total += qty * price * pos["point_value"]
         return total
 
     def _realised_pl(self, pos: Dict[str, Any], exit_price: float) -> float:
-        qty = float(pos["quantity"])
+        qty = float(pos["quantity"]) * pos["point_value"]
         entry = float(pos["entry_price"])
         if pos["side"] == "buy":
             return (exit_price - entry) * qty

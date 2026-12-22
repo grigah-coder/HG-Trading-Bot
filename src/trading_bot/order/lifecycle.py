@@ -131,6 +131,8 @@ class Order:
     limit_price: Optional[float] = None
     time_in_force: str = "day"
     signal_id: Optional[str] = None
+    # Set when this order closes an existing broker position.
+    position_ticket: Optional[int] = None
     bracket_legs: Dict[str, str] = field(default_factory=dict)  # kind -> order_id
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())

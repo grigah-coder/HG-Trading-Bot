@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
 from trading_bot.config.settings import Settings
@@ -33,6 +33,11 @@ from trading_bot.scheduler import Scheduler
 from trading_bot.state import AppState
 
 logger = get_logger(__name__)
+
+# How far back to look for deals that happened while the bot was off.
+_DEAL_LOOKBACK = timedelta(days=30)
+# Overlap between two deal queries; duplicates are skipped by deal id.
+_DEAL_OVERLAP = timedelta(days=1)
 
 
 # ---------------------------------------------------------------------------
@@ -152,6 +157,11 @@ class TradingEngine:
         # broker order id -> cumulative filled qty already processed
         self._processed_fills: Dict[str, float] = {}
         self._halt_reported = False
+        # Broker deals already recorded, and when they were last read.
+        self._processed_deals: set[str] = set()
+        self._deals_synced_at: Optional[datetime] = None
+        # Symbols whose exit signal has not been executed yet.
+        self._pending_exits: set[str] = set()
 
     # ------------------------------------------------------------------
     # Initialization / validation
@@ -164,7 +174,8 @@ class TradingEngine:
         """
         if not self.settings.is_paper():
             raise ConfigurationError(
-                "system is not configured for paper trading; refusing to start"
+                "system is not configured for paper trading "
+                "(MetaTrader5 DEMO accounts only); refusing to start"
             )
         # MetaTrader5 DEMO credentials are required to connect to the broker.
         if (
@@ -218,49 +229,21 @@ class TradingEngine:
                 summary["errors"].append("application not running")
                 return self._finish(summary)
 
-            # Fail closed if risk/account/market data is uncertain.
-            if self.risk_engine is not None and self.risk_engine.is_halted():
-                reason = "circuit breaker halted; no new trades"
-                summary["errors"].append(reason)
+            ensure_connected = getattr(
+                self.broker_adapter, "ensure_connected", None,
+            )
+            if callable(ensure_connected) and not ensure_connected():
+                summary["errors"].append("broker not connected")
                 self.state.set_data_stale(True)
-                if not self._halt_reported:
-                    self._halt_reported = True
-                    self._save_risk_event({
-                        "event_type": "halted",
-                        "reason": reason,
-                    })
-                    self._alert(f"circuit breaker tripped: {reason}", level="critical")
-                # Keep the health monitor's breaker in sync with the risk
-                # engine (quietly; the alert above already notified).
-                self._sync_monitoring_breaker(True, reason)
                 return self._finish(summary)
-            if self._halt_reported:
-                self._halt_reported = False
-                self._sync_monitoring_breaker(False)
 
-            # 1. Market data
-            bars: Dict[str, List[Dict[str, Any]]] = {}
-            if self.data_provider is not None:
-                data_stale = False
-                for symbol in self.settings.watchlist:
-                    try:
-                        symbol_bars = self.data_provider.get_historical_bars(
-                            symbol, self.settings.indicator_lookback,
-                            self.settings.indicator_timeframe,
-                        )
-                        if symbol_bars is None or not self.data_provider.is_data_fresh(symbol):
-                            summary["errors"].append(f"stale/missing data for {symbol}")
-                            data_stale = True
-                            continue
-                        bars[symbol] = symbol_bars
-                    except Exception as exc:  # noqa: BLE001
-                        summary["errors"].append(f"data error for {symbol}: {exc}")
-                        data_stale = True
-                # Stale only when at least one symbol failed this pass.
-                self.state.set_data_stale(data_stale)
-            else:
-                summary["errors"].append("no data provider")
-                self.state.set_data_stale(True)
+            # 1. Market data, then losses realized since the last pass (a
+            #    stop-loss may have been hit in between).
+            bars = self._load_bars(summary)
+            losses_known = self._sync_deals(summary)
+            # A halt blocks new entries only; open positions can still exit.
+            halted = self._check_halt(summary)
+            if bars is None:
                 return self._finish(summary)
 
             # 2. Strategy -> signals
@@ -271,33 +254,45 @@ class TradingEngine:
                 except Exception as exc:  # noqa: BLE001
                     summary["errors"].append(f"strategy error: {exc}")
                     logger.error("Strategy failed: %s", exc, exc_info=True)
+            signals = self._with_pending_exits(signals, bars)
             summary["signals"] = len(signals)
             self.state.increment("signals_generated", len(signals))
 
             # 3. Risk approval (gatekeeper) + 4. portfolio validation
             account = self._fetch_account(summary)
-            positions = self._fetch_positions(summary)
+            known_positions = self._fetch_positions(summary)
+            positions = known_positions or []
             # Include symbols with open orders so concurrency/already-held
             # checks cannot be bypassed while an entry is still working.
             assess_positions = self._assessment_positions(positions, summary)
             closed_symbols: set[str] = set()
 
             approved: List[tuple[Dict[str, Any], Dict[str, Any]]] = []
-            entries_allowed = self._new_entries_allowed()
+            entries_allowed = (
+                not halted
+                and losses_known
+                and known_positions is not None
+                and self._new_entries_allowed()
+            )
             if not entries_allowed:
                 logger.info(
-                    "New entries suppressed: market closed or opening blackout"
+                    "New entries suppressed: halted, broker state unknown, "
+                    "market closed or opening blackout"
                 )
             for signal in signals:
                 side = str(signal.get("side", "buy")).strip().lower()
                 if side == "sell":
                     # Long-only: a sell is an exit, never a new short entry.
                     # Exits are allowed even when entries are filtered out.
+                    self._pending_exits.add(str(signal.get("symbol", "")).upper())
+                    if known_positions is None:
+                        continue  # retried once positions are known
                     self._handle_sell(
                         signal, positions, assess_positions, closed_symbols,
                         summary,
                     )
                     continue
+                self._pending_exits.discard(str(signal.get("symbol", "")).upper())
                 if not entries_allowed:
                     summary["entries_blocked"] += 1
                     logger.debug(
@@ -331,6 +326,10 @@ class TradingEngine:
                             logger.warning("failed to save signal: %s", exc)
                 else:
                     summary["rejected"] += 1
+                    logger.info(
+                        "Risk rejected %s %s: %s", side, signal.get("symbol"),
+                        decision.get("rejection_reason") or decision.get("reason"),
+                    )
                     self.state.increment("signals_rejected")
                     self._save_risk_event({
                         "event_type": "rejected",
@@ -387,6 +386,78 @@ class TradingEngine:
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+    def _check_halt(self, summary: Dict[str, Any]) -> bool:
+        """Return True while the risk engine is halted; report it once."""
+        if self.risk_engine is None or not self.risk_engine.is_halted():
+            if self._halt_reported:
+                self._halt_reported = False
+                self._sync_monitoring_breaker(False)
+            return False
+        reason = "circuit breaker halted; no new trades"
+        summary["errors"].append(reason)
+        self._report_halt(reason)
+        # Keep the health monitor's breaker in sync with the risk engine
+        # (quietly; the alert above already notified).
+        self._sync_monitoring_breaker(True, reason)
+        return True
+
+    def _report_halt(self, reason: str) -> None:
+        """Persist and alert a halt, once per halt."""
+        if self._halt_reported:
+            return
+        self._halt_reported = True
+        cause = getattr(self.risk_engine, "halt_reason", "")
+        if cause:
+            reason = f"{reason} ({cause})"
+        self._save_risk_event({"event_type": "halted", "reason": reason})
+        self._alert(f"circuit breaker tripped: {reason}", level="critical")
+
+    def _load_bars(
+        self, summary: Dict[str, Any],
+    ) -> Optional[Dict[str, List[Dict[str, Any]]]]:
+        """Fresh bars per symbol; ``None`` when there is no data provider."""
+        if self.data_provider is None:
+            summary["errors"].append("no data provider")
+            self.state.set_data_stale(True)
+            return None
+        bars: Dict[str, List[Dict[str, Any]]] = {}
+        data_stale = False
+        for symbol in self.settings.watchlist:
+            try:
+                symbol_bars = self.data_provider.get_historical_bars(
+                    symbol, self.settings.indicator_lookback,
+                    self.settings.indicator_timeframe,
+                )
+                if not symbol_bars or not self.data_provider.is_data_fresh(symbol):
+                    summary["errors"].append(f"stale/missing data for {symbol}")
+                    data_stale = True
+                    continue
+                bars[symbol] = symbol_bars
+            except Exception as exc:  # noqa: BLE001
+                summary["errors"].append(f"data error for {symbol}: {exc}")
+                data_stale = True
+        # Stale only when at least one symbol failed this pass.
+        self.state.set_data_stale(data_stale)
+        return bars
+
+    def _with_pending_exits(
+        self,
+        signals: List[Dict[str, Any]],
+        bars: Dict[str, List[Dict[str, Any]]],
+    ) -> List[Dict[str, Any]]:
+        """Re-issue exits that failed earlier (requote, lost connection...).
+
+        The strategy emits each sell only once, so without this a single
+        rejected close would leave the position open until the next cross.
+        """
+        fresh = {str(symbol).upper() for symbol in bars}
+        signalled = {str(s.get("symbol", "")).upper() for s in signals}
+        retries = [
+            {"symbol": symbol, "side": "sell"}
+            for symbol in sorted((self._pending_exits & fresh) - signalled)
+        ]
+        return retries + list(signals)
+
     def reconcile_startup(self) -> None:
         """Reconcile broker positions/orders before the first iteration.
 
@@ -557,21 +628,15 @@ class TradingEngine:
     ) -> None:
         """Long-only exit path: flatten a held symbol, ignore sells when flat."""
         symbol = str(signal.get("symbol", "")).upper()
-        if not symbol or symbol in closed_symbols:
+        held = [
+            p for p in positions
+            if str(p.get("symbol", "")).upper() == symbol
+            and float(p.get("qty") or 0) != 0
+        ]
+        if not symbol or symbol in closed_symbols or not held:
+            self._pending_exits.discard(symbol)
             summary["ignored_sells"] += 1
             logger.info("Ignoring sell signal for %s (no open position)", symbol)
-            return
-        position = next(
-            (
-                p for p in positions
-                if str(p.get("symbol", "")).upper() == symbol
-                and float(p.get("qty") or 0) != 0
-            ),
-            None,
-        )
-        if position is None:
-            summary["ignored_sells"] += 1
-            logger.info("Ignoring sell signal for flat symbol %s", symbol)
             return
 
         if self.order_manager is not None:
@@ -591,19 +656,42 @@ class TradingEngine:
                     )
                     return
 
-        qty = abs(float(position.get("qty") or 0))
-        if qty <= 0:
-            summary["ignored_sells"] += 1
-            logger.info("Ignoring sell signal for flat symbol %s", symbol)
-            return
+        # A hedging account can hold several positions in one symbol.
+        results = [
+            self._close_held(signal, position, summary) for position in held
+        ]
+        if not all(results):
+            return  # still pending; retried on the next pass
 
+        self._pending_exits.discard(symbol)
+        closed_symbols.add(symbol)
+        assess_positions[:] = [
+            p for p in assess_positions
+            if str(p.get("symbol", "")).upper() != symbol
+        ]
+
+    def _close_held(
+        self,
+        signal: Dict[str, Any],
+        position: Dict[str, Any],
+        summary: Dict[str, Any],
+    ) -> bool:
+        """Close one open position. Returns True when the broker accepted."""
+        symbol = str(position.get("symbol", "")).upper()
+        qty = abs(float(position.get("qty") or 0))
+        is_short = str(position.get("side", "long")).lower() == "short"
+        signal_id = signal.get("signal_id")
+        ticket = position.get("ticket")
+        if ticket and signal_id:
+            signal_id = f"{signal_id}:{ticket}"
         order = {
             "order_id": str(uuid.uuid4()),
             "symbol": symbol,
-            "side": "sell",
+            "side": "buy" if is_short else "sell",
             "quantity": qty,
             "order_type": "market",
-            "signal_id": signal.get("signal_id"),
+            "position_ticket": ticket,
+            "signal_id": signal_id,
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
         try:
@@ -612,26 +700,22 @@ class TradingEngine:
             summary["failed"] += 1
             summary["errors"].append(f"exit order failed for {symbol}: {exc}")
             logger.error("Exit order failed for %s: %s", symbol, exc, exc_info=True)
-            return
+            return False
         if submitted is None:
             summary["failed"] += 1
             summary["errors"].append(f"exit order submission failed for {symbol}")
-            return
+            return False
 
         summary["orders"] += 1
         summary["exits"] += 1
         self.state.increment("orders_submitted")
-        closed_symbols.add(symbol)
-        assess_positions[:] = [
-            p for p in assess_positions
-            if str(p.get("symbol", "")).upper() != symbol
-        ]
         if self.database is not None:
             try:
                 self.database.save_order(submitted)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("failed to save exit order: %s", exc)
-        logger.info("Closed long position %s (qty=%.4f)", symbol, qty)
+        logger.info("Closed position %s (qty=%.4f)", symbol, qty)
+        return True
 
     def _fetch_account(self, summary: Dict[str, Any]) -> Dict[str, Any]:
         if self.broker_adapter is None:
@@ -644,7 +728,10 @@ class TradingEngine:
             self.state.set_data_stale(True)
             return {}
 
-    def _fetch_positions(self, summary: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def _fetch_positions(
+        self, summary: Dict[str, Any],
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Open positions, or ``None`` when the broker could not say."""
         if self.broker_adapter is None:
             return []
         try:
@@ -652,7 +739,7 @@ class TradingEngine:
         except Exception as exc:  # noqa: BLE001
             summary["errors"].append(f"position fetch failed: {exc}")
             self.state.set_data_stale(True)
-            return []
+            return None
 
     def _build_order(
         self, signal: Dict[str, Any], decision: Dict[str, Any],
@@ -702,6 +789,7 @@ class TradingEngine:
             # Detect new fills/terminal states before the manager reconciles
             # so partial-fill deltas are applied exactly once.
             self._process_fills(orders, summary)
+            self._sync_deals(summary)
             self.order_manager.reconcile(positions, orders)
 
             if self.database is not None:
@@ -732,16 +820,76 @@ class TradingEngine:
             if (
                 self.risk_engine is not None
                 and self.risk_engine.is_halted()
-                and not self._halt_reported
             ):
-                self._halt_reported = True
-                self._save_risk_event({
-                    "event_type": "halted",
-                    "reason": "daily loss limit reached",
-                })
+                self._report_halt("daily loss limit reached")
         except Exception as exc:  # noqa: BLE001
             summary["errors"].append(f"reconciliation failed: {exc}")
             logger.warning("Reconciliation failed: %s", exc)
+
+    def _sync_deals(self, summary: Dict[str, Any]) -> bool:
+        """Record new broker deals and feed losses to the risk engine.
+
+        Deal history is the only place MT5 reports fills and positions closed
+        by their stop-loss or take-profit. Returns False when it could not be
+        read, in which case today's losses are unknown and entries must wait.
+        """
+        get_deals = getattr(self.broker_adapter, "get_deals", None)
+        if not callable(get_deals):
+            return True  # fills arrive through get_orders() instead
+        now = datetime.now(timezone.utc)
+        since = (
+            now - _DEAL_LOOKBACK if self._deals_synced_at is None
+            else self._deals_synced_at - _DEAL_OVERLAP
+        )
+        try:
+            deals = get_deals(since)
+        except Exception as exc:  # noqa: BLE001
+            summary["errors"].append(f"deal history unavailable: {exc}")
+            return False
+        if deals is None:
+            return False
+        for deal in deals:
+            if deal["deal_id"] not in self._processed_deals:
+                self._record_deal(deal, summary)
+                self._processed_deals.add(deal["deal_id"])
+        self._deals_synced_at = now
+        return True
+
+    def _record_deal(self, deal: Dict[str, Any], summary: Dict[str, Any]) -> None:
+        # The bot is long-only: buys open, sells close.
+        long_trade = (deal["side"] == "sell") == bool(deal["is_exit"])
+        saved: Any = None
+        if self.database is not None and long_trade:
+            fill = {
+                "fill_id": f"deal-{deal['deal_id']}",
+                "order_id": deal["order_id"],
+                "symbol": deal["symbol"],
+                "side": deal["side"],
+                "quantity": deal["quantity"],
+                "price": deal["price"],
+                "filled_at": deal["time"].isoformat(),
+                "realized_pl": deal["net"] if deal["is_exit"] else None,
+            }
+            try:
+                ensure_order = getattr(self.database, "ensure_order", None)
+                if callable(ensure_order):
+                    ensure_order(fill)
+                saved = self.database.save_fill(fill)
+            except Exception as exc:  # noqa: BLE001
+                summary["errors"].append(f"fill persistence failed: {exc}")
+                logger.warning("Could not save deal %s: %s", deal["deal_id"], exc)
+        if saved is not None:  # not already recorded before a restart
+            self.state.increment("orders_filled")
+        # An entry deal can also cost money (commission).
+        if deal["net"] < 0 and self.risk_engine is not None:
+            self.risk_engine.record_loss(
+                -deal["net"], when=deal["time"], ref=deal["deal_id"],
+            )
+        if deal["is_exit"]:
+            logger.info(
+                "Position %s closed at %.2f, result %.2f",
+                deal["position_id"], deal["price"], deal["net"],
+            )
 
     def _process_fills(
         self, orders: List[Dict[str, Any]], summary: Dict[str, Any],

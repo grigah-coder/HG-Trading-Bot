@@ -232,6 +232,7 @@ class TradeLedger:
         price: Any,
         when: Optional[datetime] = None,
         fill_id: Any = None,
+        realized_pl: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
         """Record one filled order and return a summary of the operation.
 
@@ -239,6 +240,9 @@ class TradeLedger:
         P/L. If a sell exceeds the known lots (e.g. a position opened before
         the ledger existed), the unmatched quantity is reported as
         ``unknown_qty`` instead of fabricating a result.
+
+        ``realized_pl`` is the broker's own result for a sell. It takes
+        precedence because it includes contract size, swap and commission.
 
         ``fill_id`` is the broker order id. Supplying it makes the method
         idempotent, so the real-time callback and the end-of-day reconciliation
@@ -299,6 +303,9 @@ class TradeLedger:
                 if matched_qty > _QTY_EPS
                 else 0.0
             )
+            known_pl = realised if matched_qty > _QTY_EPS else None
+            if realized_pl is not None:
+                known_pl = float(realized_pl)
             trade = {
                 "symbol": symbol,
                 "side": "sell",
@@ -311,7 +318,7 @@ class TradeLedger:
                     else None
                 ),
                 "exit_price": fill_price,
-                "realized_pl": realised if matched_qty > _QTY_EPS else None,
+                "realized_pl": known_pl,
                 "date": self._day_of(moment),
                 "closed_at": moment.isoformat(),
             }
