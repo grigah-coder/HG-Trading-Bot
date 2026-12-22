@@ -106,7 +106,8 @@ def sharpe_ratio(
         return 0.0
     mean = _mean(rets)
     std = _std(rets)
-    if std <= 0:
+    # Identical returns leave only floating-point noise in ``std``.
+    if std <= abs(mean) * 1e-9:
         return 0.0
     return (mean / std) * math.sqrt(periods_per_year)
 

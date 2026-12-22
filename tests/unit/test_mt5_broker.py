@@ -30,6 +30,7 @@ def _make_settings(**overrides):
         mt5_symbol="XAUUSD",
         mt5_deviation=10,
         mt5_timeout_ms=60000,
+        mt5_server_utc_offset=0,
     )
     data.update(overrides)
     return Settings(**data)
@@ -65,14 +66,21 @@ def _build_fake_mt(*, initialize_return=True):
         ORDER_STATE_PARTIAL=mt5.ORDER_STATE_PARTIAL,
         ORDER_TIME_GTC=mt5.ORDER_TIME_GTC,
         ORDER_FILLING_RETURN=mt5.ORDER_FILLING_RETURN,
+        ORDER_FILLING_FOK=mt5.ORDER_FILLING_FOK,
+        ORDER_FILLING_IOC=mt5.ORDER_FILLING_IOC,
         initialize=Mock(return_value=initialize_return),
         terminal_info=Mock(),
         account_info=Mock(),
-        positions_get=Mock(),
+        symbol_select=Mock(return_value=True),
+        symbol_info=Mock(return_value=SimpleNamespace(
+            trade_contract_size=100.0, currency_profit="USD", volume_min=0.01,
+            volume_step=0.01, volume_max=100.0, digits=2, point=0.01,
+            spread=23, filling_mode=3,
+        )),
+        positions_get=Mock(return_value=()),
         orders_get=Mock(),
         symbol_info_tick=Mock(),
         order_send=Mock(),
-        order_delete=Mock(),
         last_error=Mock(return_value=(10031, "no connection")),
     )
     return fake
@@ -179,7 +187,8 @@ def test_constructor_calls_initialize_with_credentials():
     with patch("trading_bot.broker.mt5_adapter.mt5", new=fake):
         Mt5BrokerAdapter(_make_settings())
         fake.initialize.assert_called_once_with(
-            login=123456, password="pw", server="MetaQuotes-Demo"
+            login=123456, password="pw", server="MetaQuotes-Demo",
+            timeout=60000,
         )
 
 
@@ -375,17 +384,19 @@ def test_cancel_order_refuses_live_account():
         adapter = Mt5BrokerAdapter(_make_settings())
         with pytest.raises(OrderRejectedError):
             adapter.cancel_order(10)
-        fake.order_delete.assert_not_called()
+        fake.order_send.assert_not_called()
 
 
 def test_cancel_order_sends_when_demo():
     fake = _build_fake_mt()
     _enter_demo(fake)
-    fake.order_delete.return_value = _order_send_result(retcode=mt5.TRADE_RETCODE_DONE)
+    fake.order_send.return_value = _order_send_result(retcode=mt5.TRADE_RETCODE_DONE)
     with patch("trading_bot.broker.mt5_adapter.mt5", new=fake):
         adapter = Mt5BrokerAdapter(_make_settings())
         assert adapter.cancel_order(10) is True
-        fake.order_delete.assert_called_once()
+        fake.order_send.assert_called_once_with(
+            {"action": mt5.TRADE_ACTION_REMOVE, "order": 10}
+        )
 
 
 def test_close_position_refuses_live_account():

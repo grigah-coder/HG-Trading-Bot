@@ -1,7 +1,7 @@
 """Order manager.
 
 Implements the :class:`trading_bot.engine.OrderManager` protocol: submission,
-fill handling and reconciliation. It wraps a broker adapter (the Alpaca paper
+fill handling and reconciliation. It wraps a broker adapter (the MT5 demo
 adapter) and keeps an in-memory view of every order the bot has submitted,
 deduplicating submissions by ``client_order_id`` so a retry never double-fills.
 
@@ -152,6 +152,7 @@ class OrderManager:
                 stop_price=stop_price,
                 time_in_force=time_in_force,
                 signal_id=signal_id or fallback_signal_id,
+                position_ticket=order.get("position_ticket"),
                 status="pending_new",
             )
             self._register_locked(pending)
@@ -205,6 +206,10 @@ class OrderManager:
         self, pending: Order, *, use_bracket: bool,
     ) -> Optional[Dict[str, Any]]:
         """Send ``pending`` to the broker. Must be called without the lock."""
+        if pending.position_ticket is not None:
+            return self.broker_adapter.close_position_ticket(
+                pending.position_ticket,
+            )
         if use_bracket:
             return self.broker_adapter.submit_bracket_order(
                 symbol=pending.symbol,
@@ -252,6 +257,10 @@ class OrderManager:
     def _record_submission_failure_locked(self, order_id: str) -> None:
         order = self._orders.get(order_id)
         if order is None:
+            return
+        if order.position_ticket is not None:
+            # Closing by ticket cannot double up, so allow an instant retry.
+            self._drop_locked(order)
             return
         # Keep the order and its dedup indices for a bounded number of
         # reconciles so a late broker order can still be adopted. The engine
@@ -477,6 +486,11 @@ class OrderManager:
         if order.signal_id:
             self._by_signal_id[order.signal_id] = order.order_id
 
+    def _drop_locked(self, order: Order) -> None:
+        self._orders.pop(order.order_id, None)
+        self._by_client_order_id.pop(order.client_order_id, None)
+        self._by_signal_id.pop(order.signal_id, None)
+
     def _reindex_locked(self, order: Order) -> None:
         # Rebuild indices after id/client_order_id may have changed.
         self._by_client_order_id = {
@@ -513,11 +527,7 @@ class OrderManager:
             # orders still stuck in pending_new are discarded.
             if order.status != "pending_new":
                 continue
-            self._orders.pop(order_id, None)
-            if order.client_order_id:
-                self._by_client_order_id.pop(order.client_order_id, None)
-            if order.signal_id:
-                self._by_signal_id.pop(order.signal_id, None)
+            self._drop_locked(order)
             logger.info(
                 "Dropped failed submission %s after %d reconcile(s)",
                 order_id, window,

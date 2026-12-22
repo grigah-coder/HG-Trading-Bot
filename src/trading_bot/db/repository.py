@@ -54,6 +54,13 @@ def _iso(value: Any) -> str:
     return str(value or datetime.now(timezone.utc).isoformat())
 
 
+def _parse_time(value: Any) -> Optional[datetime]:
+    try:
+        return datetime.fromisoformat(str(value)) if value else None
+    except ValueError:
+        return None
+
+
 class Repository:
     """SQLite persistence for the trading bot.
 
@@ -142,6 +149,30 @@ class Repository:
             ),
         )
 
+    def ensure_order(self, fill: Dict[str, Any]) -> None:
+        """Create the order row a fill refers to, unless it already exists.
+
+        Stop-loss and take-profit exits are orders the broker created itself,
+        so the bot never saved them, yet every fill needs a parent order.
+        """
+        when = _iso(fill.get("filled_at"))
+        quantity = _as_float(fill.get("quantity"))
+        self._execute(
+            """
+            INSERT OR IGNORE INTO orders
+            (order_id, client_order_id, symbol, side, quantity, order_type,
+             status, filled_qty, avg_fill_price, time_in_force, created_at,
+             updated_at)
+            VALUES (?, '', ?, ?, ?, 'market', 'filled', ?, ?, 'day', ?, ?)
+            """,
+            (
+                _as_str(fill.get("order_id")),
+                _as_str(fill.get("symbol")).upper(),
+                _as_str(fill.get("side")), quantity, quantity,
+                _as_float(fill.get("price")), when, when,
+            ),
+        )
+
     def save_fill(self, fill: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Persist a fill and return the trade-ledger result (``None`` if dup)."""
         rec = FillRecord(
@@ -171,7 +202,9 @@ class Repository:
                 side=rec.side,
                 quantity=rec.quantity,
                 price=rec.price,
+                when=_parse_time(fill.get("filled_at")),
                 fill_id=rec.fill_id or rec.order_id,
+                realized_pl=_as_optional_float(fill.get("realized_pl")),
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Trade ledger write failed: %s", exc)

@@ -40,7 +40,8 @@ Trading-Bot/
 │   ├── exceptions.py         # Custom exception hierarchy
 │   ├── cache.py              # Thread-safe TTL cache
 │   ├── logging_config.py     # Structured rotating logger
-│   ├── retry.py              # Retry / backoff with rate-limit handling
+│   ├── instrument.py         # Contract size, lot steps and rounding
+│   ├── mt5_time.py           # Broker server clock to UTC
 │   ├── trade_ledger.py       # Persistent FIFO trade ledger
 │   ├── engine.py             # Central trading engine
 │   ├── lifecycle.py          # Start-up / graceful shutdown / signals
@@ -60,28 +61,36 @@ Trading-Bot/
     └── integration/          # End-to-end pipeline tests
 ```
 
+## Requirements
+
+* Windows with the MetaTrader 5 terminal installed and logged into a **DEMO**
+  account. The bot talks to that terminal on the same PC; it is not an EA and is
+  not attached to a chart.
+* The **Algo Trading** button in the terminal switched on.
+* Python 3.10 or newer (64-bit).
+
 ## Installation
 
 1. Clone the repository:
    ```bash
-   git clone https://github.com/grigah-coder/Trading-Bot.git
-   cd Trading-Bot
+   git clone https://github.com/grigah-coder/HG-Trading-Bot.git
+   cd HG-Trading-Bot
    ```
 
 2. Create and activate a virtual environment:
-   ```bash
+   ```bat
    python -m venv venv
-   source venv/bin/activate
+   venv\Scripts\activate
    ```
 
 3. Install dependencies:
    ```bash
-   pip install -r requirements-dev.txt
+   pip install -e .[dev]
    ```
 
 4. Configure your environment:
    ```bash
-   cp .env.example .env
+   copy .env.example .env
    # Edit `.env` and set MT5_LOGIN / MT5_PASSWORD / MT5_SERVER from your
    # MetaTrader5 DEMO account. Keep MT5_DEMO_ONLY=true. Never commit `.env`.
    ```
@@ -90,8 +99,8 @@ Trading-Bot/
 
 All commands assume the virtual environment is active:
 
-```bash
-source venv/bin/activate
+```bat
+venv\Scripts\activate
 ```
 
 Run the MetaTrader5 DEMO engine (requires DEMO credentials in `.env`):
@@ -106,11 +115,33 @@ Run a one-off historical backtest through the same entry point:
 python -m trading_bot --backtest
 ```
 
+The backtest uses the last `BACKTEST_BARS` closed bars from the terminal and
+includes spread and slippage. It does not simulate swap, commission or the daily
+loss limit, so treat its result as optimistic.
+
 The engine runs until interrupted. `SIGINT`/`SIGTERM` trigger a graceful
 shutdown: the scheduler stops, open work is reconciled and monitoring is
 closed.
 
+## How positions are handled
+
+* The bot is long-only. A sell signal closes its own position by ticket; it never
+  opens a short.
+* It only sees positions it opened itself (matched by magic number, which is the
+  account login). Manual trades and other robots are left alone.
+* Size is capped by `POSITION_SIZE_PCT` and `MAX_POSITION_NOTIONAL`, both in full
+  contract value (lots x 100 oz x price), then rounded down to the lot step. If
+  the caps are below 0.01 lot the trade is refused and the reason is logged.
+* Realized losses, including stop-loss hits and manual closes, are read from MT5
+  deal history. At `DAILY_LOSS_LIMIT_USD` or `DAILY_LOSS_LIMIT_PCT`, whichever is
+  lower, new entries stop until the next market day. Exits keep working.
+* Stopping the bot leaves open positions in place with their stop-loss and
+  take-profit.
+
 ## Testing and linting
+
+The tests run on any system: without the Windows package they use the simulated
+terminal in `tests/fake_mt5.py`.
 
 ```bash
 # Tests

@@ -122,7 +122,7 @@ def test_load_settings_uses_env(monkeypatch):
 
 def test_load_settings_defaults_when_no_env(monkeypatch):
     # Clear relevant env
-    for k in ["WATCHLIST",
+    for k in ["WATCHLIST", "MT5_SYMBOL",
               "STOP_LOSS_MIN_PCT", "STOP_LOSS_MAX_PCT",
               "STOP_LOSS_PCT", "TAKE_PROFIT_PCT"]:
         monkeypatch.delenv(k, raising=False)

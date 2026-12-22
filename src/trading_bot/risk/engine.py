@@ -17,11 +17,12 @@ import os
 import tempfile
 import threading
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from trading_bot.config.settings import Settings
 from trading_bot.exceptions import RiskDataUnavailableError
+from trading_bot.instrument import UNIT_INSTRUMENT, InstrumentSpec
 from trading_bot.logging_config import get_logger
 from trading_bot.risk import rules
 
@@ -44,6 +45,9 @@ class RiskEngine:
         Optional :class:`trading_bot.state.AppState` for surfacing circuit
         breaker and stale-data flags. When omitted the engine tracks state
         internally.
+    instruments:
+        Returns the broker's contract specification for a symbol, so sizes
+        are real lots. Omit it only when one unit is worth its price.
 
     """
 
@@ -51,14 +55,18 @@ class RiskEngine:
         self,
         settings: Settings,
         state: Optional[Any] = None,
+        instruments: Optional[Callable[[str], InstrumentSpec]] = None,
     ) -> None:
         self.settings = settings
         self.state = state
+        self._instruments = instruments
         self._lock = threading.RLock()
         self._halted = False
         self._halted_at: Optional[datetime] = None
         self._halt_reason = ""
         self._daily_loss_usd = 0.0
+        # Broker deal ids already counted today (survives restarts).
+        self._loss_refs: set[str] = set()
         self._state_path = str(
             getattr(settings, "risk_state_file", "") or ""
         )
@@ -70,8 +78,15 @@ class RiskEngine:
     # ------------------------------------------------------------------
     def is_halted(self) -> bool:
         """True when a circuit breaker has halted new entries."""
+        self._rollover_if_needed()
         with self._lock:
             return self._halted
+
+    @property
+    def halt_reason(self) -> str:
+        """Why the breaker is tripped (empty when it is not)."""
+        with self._lock:
+            return self._halt_reason
 
     def assess(
         self,
@@ -156,7 +171,10 @@ class RiskEngine:
             return decision
 
         # 5. Position sizing.
-        qty, size_reason = rules.compute_position_size(signal, account, self.settings)
+        instrument = self._instrument(str(signal.get("symbol", "")))
+        qty, size_reason = rules.compute_position_size(
+            signal, account, self.settings, instrument,
+        )
         if qty is None:
             decision["reason"] = size_reason
             decision["rejection_reason"] = size_reason
@@ -165,13 +183,15 @@ class RiskEngine:
             return decision
         decision["qty"] = qty
 
-        ok, reason, detail = rules.check_position_size(signal, account, self.settings)
+        ok, reason, detail = rules.check_position_size(
+            signal, account, self.settings, instrument,
+        )
         self._record_rule(decision, detail["rule"], ok, reason)
         # check_position_size recomputes size; trust compute_position_size.
 
         # 6. Portfolio risk (per-trade risk vs equity).
         ok, reason, detail = rules.check_portfolio_risk(
-            signal, account, qty, self.settings,
+            signal, account, qty, self.settings, instrument,
         )
         self._record_rule(decision, detail["rule"], ok, reason)
         if not ok:
@@ -213,15 +233,15 @@ class RiskEngine:
 
         decision["approved"] = True
         decision["reason"] = "approved"
-        decision["stop_price"] = round(stop_price, 4)
-        decision["limit_price"] = round(limit_price, 4)
+        decision["stop_price"] = round(stop_price, instrument.digits)
+        decision["limit_price"] = round(limit_price, instrument.digits)
         decision["order"] = {
             "symbol": str(signal.get("symbol", "")).upper(),
             "side": side,
             "qty": round(qty, 4),
             "order_type": "market",
-            "stop_price": round(stop_price, 4),
-            "limit_price": round(limit_price, 4),
+            "stop_price": round(stop_price, instrument.digits),
+            "limit_price": round(limit_price, instrument.digits),
             "time_in_force": "day",
             "signal_id": signal.get("signal_id"),
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -236,13 +256,29 @@ class RiskEngine:
     # ------------------------------------------------------------------
     # Mutable risk state (owned by engine)
     # ------------------------------------------------------------------
-    def record_loss(self, usd: float) -> None:
+    def record_loss(
+        self,
+        usd: float,
+        *,
+        when: Optional[datetime] = None,
+        ref: Optional[str] = None,
+    ) -> None:
         """Record a realized loss (USD) and trip the breaker if the daily
         limit is exceeded.
+
+        ``when`` is the time of the loss: one from an earlier market day does
+        not use up today's budget. ``ref`` identifies the loss (the broker
+        deal id) so it is never counted twice, even across restarts.
         """
         loss = abs(rules._as_float(usd))
+        self._rollover_if_needed()
         with self._lock:
-            self._state_date = self._market_today()
+            if when is not None and self._market_day(when) != self._state_date:
+                return
+            if ref is not None:
+                if ref in self._loss_refs:
+                    return
+                self._loss_refs.add(ref)
             self._daily_loss_usd += loss
             equity = 0.0
             if self.state is not None:
@@ -264,6 +300,7 @@ class RiskEngine:
         """Reset the in-session daily loss tracker (call at session start)."""
         with self._lock:
             self._daily_loss_usd = 0.0
+            self._loss_refs.clear()
             self._state_date = self._market_today()
             self._persist_locked()
 
@@ -278,8 +315,22 @@ class RiskEngine:
     # ------------------------------------------------------------------
     # Internal
     # ------------------------------------------------------------------
+    def _instrument(self, symbol: str) -> InstrumentSpec:
+        """Contract specification for ``symbol``; fails closed if unknown."""
+        if self._instruments is None:
+            return UNIT_INSTRUMENT
+        try:
+            return self._instruments(symbol)
+        except Exception as exc:  # noqa: BLE001
+            raise RiskDataUnavailableError(
+                f"no contract specification for {symbol}: {exc}"
+            ) from exc
+
     def _market_today(self) -> str:
         """Return the current date in the configured market timezone."""
+        return self._market_day(datetime.now(timezone.utc))
+
+    def _market_day(self, when: datetime) -> str:
         tz_name = str(
             getattr(self.settings, "market_timezone", "") or "UTC"
         )
@@ -287,7 +338,7 @@ class RiskEngine:
             tz = ZoneInfo(tz_name)
         except Exception:  # noqa: BLE001 - unknown tz falls back to UTC
             tz = timezone.utc
-        return datetime.now(tz).date().isoformat()
+        return when.astimezone(tz).date().isoformat()
 
     def _load_state(self) -> None:
         """Load persisted daily-loss / breaker state, resetting on a new day."""
@@ -308,6 +359,7 @@ class RiskEngine:
         self._daily_loss_usd = max(
             0.0, rules._as_float(payload.get("daily_loss_usd")),
         )
+        self._loss_refs = {str(ref) for ref in payload.get("loss_refs") or ()}
         self._halted = bool(payload.get("halted"))
         self._halt_reason = str(payload.get("reason") or "")
         self._state_date = str(payload.get("date") or today)
@@ -315,6 +367,7 @@ class RiskEngine:
         if self._state_date != today:
             # New trading day: yesterday's loss budget and its halt expire.
             self._daily_loss_usd = 0.0
+            self._loss_refs.clear()
             self._state_date = today
             if self._halted and _is_daily_loss_reason(self._halt_reason):
                 self._halted = False
@@ -337,6 +390,7 @@ class RiskEngine:
             "version": 1,
             "date": self._state_date,
             "daily_loss_usd": round(self._daily_loss_usd, 6),
+            "loss_refs": sorted(self._loss_refs),
             "halted": self._halted,
             "reason": self._halt_reason,
             "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -369,6 +423,7 @@ class RiskEngine:
             if today == self._state_date:
                 return
             self._daily_loss_usd = 0.0
+            self._loss_refs.clear()
             self._state_date = today
             if self._halted and _is_daily_loss_reason(self._halt_reason):
                 self._halt(False, "")

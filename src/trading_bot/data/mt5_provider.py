@@ -31,13 +31,12 @@ from trading_bot.config.settings import Settings
 from trading_bot.data.validation import DataValidationError, validate_bar, validate_bars
 from trading_bot.exceptions import MarketDataError
 from trading_bot.logging_config import get_logger
+from trading_bot.mt5_time import ServerClock
 
 logger = get_logger(__name__)
 
-# MT5 does not publish the most recent ~1 minute of data reliably; clamp
-# historical requests to this many minutes before now so we never hand out a
-# forming bar as closed.
-RECENT_DATA_LAG_MINUTES = 1
+# Tolerated disagreement between the broker clock and this PC's clock.
+_MAX_CLOCK_SKEW_MINUTES = 2.0
 
 # Market-local timezone used for session/freshness logic.
 MARKET_TZ = timezone.utc
@@ -63,10 +62,6 @@ _MINUTES_PER_TIMEFRAME: dict[str, int] = {
 }
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
 def _as_float(value: Any, default: float = 0.0) -> float:
     try:
         if value is None:
@@ -76,16 +71,18 @@ def _as_float(value: Any, default: float = 0.0) -> float:
         return default
 
 
-def _to_iso(value: Any) -> Optional[str]:
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        if value.tzinfo is None:
-            value = value.replace(tzinfo=timezone.utc)
-        return value.astimezone(timezone.utc).isoformat()
-    if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(float(value), tz=timezone.utc).isoformat()
-    return str(value)
+def _rate_field(rate: Any, name: str, index: int) -> Any:
+    """Read one field of an MT5 bar.
+
+    ``copy_rates_*`` returns a NumPy structured array, whose rows support
+    ``row["open"]`` but *not* ``row.open``.
+    """
+    names = getattr(getattr(rate, "dtype", None), "names", None)
+    if names:
+        return rate[name].item()
+    if isinstance(rate, (list, tuple)):
+        return rate[index]
+    return getattr(rate, name)
 
 
 def _parse_timeframe(value: str) -> int:
@@ -109,11 +106,20 @@ def _minutes_per_timeframe(value: str) -> int:
 class Mt5DataProvider:
     """MetaTrader5-backed market data provider."""
 
-    def __init__(self, settings: Settings, clock=None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        clock=None,
+        server_clock: Optional[ServerClock] = None,
+    ) -> None:
         self.settings = settings
         self._clock = clock or (lambda: datetime.now(timezone.utc))
-        self._symbol = str(settings.mt5_symbol).upper()
+        self._broker_symbol = str(settings.mt5_symbol).strip()
+        self._symbol = self._broker_symbol.upper()
         self._timeframe = str(settings.mt5_timeframe)
+        self.server_clock = server_clock or ServerClock(
+            settings.mt5_server_utc_offset, clock=self._clock,
+        )
         # Caches (TTL from settings).
         self._bars_cache = TTLCache(ttl=settings.indicator_cache_ttl, maxsize=settings.cache_maxsize)
         self._latest_cache = TTLCache(ttl=max(1.0, settings.indicator_cache_ttl / 10.0), maxsize=settings.cache_maxsize)
@@ -140,18 +146,26 @@ class Mt5DataProvider:
         if cached is not None:
             return cached
 
+        self._resolve_server_clock(symbol)
+
         # Request one extra bar so the most recent (forming) bar can be dropped.
         end_pos = 0
         count = max(1, int(limit)) + 1
 
         def _fetch() -> list[dict[str, Any]]:
             try:
-                rates = mt5.copy_rates_from_pos(symbol, tf, end_pos, count)
+                rates = mt5.copy_rates_from_pos(self._mt5_name(symbol), tf, end_pos, count)
             except Exception as exc:  # noqa: BLE001
                 raise MarketDataError(f"MT5 error for {symbol}: {exc}") from exc
             if rates is None or len(rates) == 0:
+                logger.warning(
+                    "MT5 returned no %s bars for %s: %s",
+                    timeframe or self._timeframe, symbol, mt5.last_error(),
+                )
                 return []
-            return self._normalize_rates(rates, symbol, timeframe)
+            return self._normalize_rates(
+                rates, symbol, timeframe or self._timeframe,
+            )
 
         try:
             bars = _fetch()
@@ -159,13 +173,12 @@ class Mt5DataProvider:
             logger.error("Historical bars failed for %s: %s", symbol, exc)
             return None
 
-        # Drop the most recent forming bar so only completed bars are returned.
-        if bars:
-            bars = bars[:-1]
         if len(bars) > limit:
             bars = bars[-limit:]
 
-        self._bars_cache.set(cache_key, bars)
+        # Without a known server offset the timestamps are provisional.
+        if self.server_clock.is_known:
+            self._bars_cache.set(cache_key, bars)
         return bars
 
     def get_latest_bar(self, symbol: str) -> Optional[dict[str, Any]]:
@@ -260,12 +273,19 @@ class Mt5DataProvider:
         fresh = False
         try:
             tick = self._get_latest_tick(symbol)
-            if tick is not None and tick.get("timestamp"):
+            if not self.server_clock.is_known:
+                logger.warning(
+                    "No live tick for %s yet, so the broker clock is unknown; "
+                    "treating data as stale (normal while the market is closed)",
+                    symbol,
+                )
+            elif tick is not None and tick.get("timestamp"):
                 bar_ts = datetime.fromisoformat(tick["timestamp"])
                 if bar_ts.tzinfo is None:
                     bar_ts = bar_ts.replace(tzinfo=timezone.utc)
                 age = (self._clock() - bar_ts).total_seconds() / 60.0
-                fresh = age <= max_age_minutes
+                # A price from the future means the clocks disagree: not fresh.
+                fresh = -_MAX_CLOCK_SKEW_MINUTES <= age <= max_age_minutes
         except Exception:  # noqa: BLE001
             logger.debug("Freshness check failed for %s", symbol)
             fresh = False
@@ -276,21 +296,42 @@ class Mt5DataProvider:
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------
+    def _mt5_name(self, symbol: str) -> str:
+        """Return the broker's exact spelling (e.g. ``XAUUSDm``)."""
+        return self._broker_symbol if symbol == self._symbol else symbol
+
+    def _resolve_server_clock(self, symbol: str) -> None:
+        def _tick_epoch() -> Optional[float]:
+            tick = mt5.symbol_info_tick(self._mt5_name(symbol))
+            return getattr(tick, "time", None) if tick is not None else None
+
+        if not self.server_clock.is_known:
+            self.server_clock.resolve(_tick_epoch)
+
+    def _bar_clock(self) -> datetime:
+        """Clock for the future-bar check, lenient while the offset is unknown."""
+        now = self._clock()
+        return now if self.server_clock.is_known else now + timedelta(hours=14)
+
     def _get_latest_tick(self, symbol: str) -> Optional[dict[str, Any]]:
         try:
-            tick = mt5.symbol_info_tick(symbol)
+            tick = mt5.symbol_info_tick(self._mt5_name(symbol))
         except Exception as exc:  # noqa: BLE001
             logger.warning("Latest tick failed for %s: %s", symbol, exc)
             return None
         if tick is None:
             return None
         time_val = getattr(tick, "time", None) or getattr(tick, "tick_time", None)
+        self.server_clock.observe(time_val)
         return {
             "price": _as_float(getattr(tick, "last", None) or getattr(tick, "bid", None)),
             "bid": _as_float(getattr(tick, "bid", None)),
             "ask": _as_float(getattr(tick, "ask", None)),
             "volume": _as_float(getattr(tick, "volume", None) or 0),
-            "timestamp": _to_iso(time_val) if time_val is not None else _now_iso(),
+            # No time means unknown age: never pretend the price is current.
+            "timestamp": (
+                self.server_clock.to_utc(time_val).isoformat() if time_val else None
+            ),
             "symbol": symbol,
         }
 
@@ -301,44 +342,34 @@ class Mt5DataProvider:
         raw_bars: list[dict[str, Any]] = []
         for rate in rates:
             try:
-                ts = (
-                    getattr(rate, "time", None)
-                    or getattr(rate, "t", None)
-                    or (rate[0] if isinstance(rate, (list, tuple)) else None)
-                )
                 raw_bars.append(
                     {
-                        "timestamp": _to_iso(ts),
-                        "open": _as_float(
-                            getattr(rate, "open", None)
-                            or (rate[1] if isinstance(rate, (list, tuple)) else None)
-                        ),
-                        "high": _as_float(
-                            getattr(rate, "high", None)
-                            or (rate[2] if isinstance(rate, (list, tuple)) else None)
-                        ),
-                        "low": _as_float(
-                            getattr(rate, "low", None)
-                            or (rate[3] if isinstance(rate, (list, tuple)) else None)
-                        ),
-                        "close": _as_float(
-                            getattr(rate, "close", None)
-                            or (rate[4] if isinstance(rate, (list, tuple)) else None)
-                        ),
-                        "volume": _as_float(
-                            getattr(rate, "tick_volume", None)
-                            or getattr(rate, "real_volume", None)
-                            or (rate[5] if isinstance(rate, (list, tuple)) else 0)
-                            or 0
-                        ),
+                        "timestamp": self.server_clock.to_utc(
+                            _rate_field(rate, "time", 0)
+                        ).isoformat(),
+                        "open": _as_float(_rate_field(rate, "open", 1)),
+                        "high": _as_float(_rate_field(rate, "high", 2)),
+                        "low": _as_float(_rate_field(rate, "low", 3)),
+                        "close": _as_float(_rate_field(rate, "close", 4)),
+                        "volume": _as_float(_rate_field(rate, "tick_volume", 5)),
                         "symbol": symbol,
                         "timeframe": timeframe,
                     }
                 )
-            except Exception:  # noqa: BLE001 - skip malformed bars
-                continue
+            except Exception as exc:  # noqa: BLE001 - skip malformed bars
+                logger.debug("Skipping malformed bar for %s: %s", symbol, exc)
 
-        validated = validate_bars(raw_bars, symbol, timeframe, clock=self._clock)
+        # MT5's newest bar is still forming; drop it before validation so an
+        # invalid bar can never cause a closed one to be dropped instead.
+        raw_bars.sort(key=lambda bar: bar["timestamp"])
+        raw_bars = raw_bars[:-1]
+
+        validated = validate_bars(raw_bars, symbol, timeframe, clock=self._bar_clock)
+        if len(validated) < len(raw_bars):
+            logger.warning(
+                "Discarded %d of %d bars for %s that failed validation",
+                len(raw_bars) - len(validated), len(raw_bars), symbol,
+            )
         validated.sort(key=lambda b: b.timestamp)
         seen: set[str] = set()
         unique: list[dict[str, Any]] = []

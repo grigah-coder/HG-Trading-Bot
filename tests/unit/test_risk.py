@@ -300,7 +300,7 @@ class TestRiskEngineHappyPath:
         )
         assert decision["approved"] is True
         assert decision["order"] is not None
-        assert decision["qty"] == pytest.approx(3.0)  # pct-capped
+        assert decision["qty"] == pytest.approx(10.0)  # 10% of equity
         assert decision["stop_price"] == pytest.approx(98.8)
         assert decision["limit_price"] == pytest.approx(104.0)
         assert all(r["passed"] for r in decision["rules"])

@@ -83,6 +83,8 @@ class Settings(BaseModel):
     mt5_timeframe: str = Field(default="5 minutes")
     mt5_deviation: int = Field(default=10, ge=0)
     mt5_timeout_ms: int = Field(default=60000, ge=0)
+    # Broker server time minus UTC, in hours. ``None`` detects it from ticks.
+    mt5_server_utc_offset: Optional[float] = Field(default=None, ge=-12, le=14)
 
     # ------------------------------------------------------------------
     # Operating mode (demo-only enforced)
@@ -107,6 +109,8 @@ class Settings(BaseModel):
     # ------------------------------------------------------------------
     indicator_timeframe: str = Field(default="5 minutes")
     indicator_lookback: int = Field(default=200, ge=1)
+    # Bars requested by ``--backtest`` (20000 M5 bars is about 14 weeks).
+    backtest_bars: int = Field(default=20000, ge=100)
 
     # ------------------------------------------------------------------
     # Market session / time filter (America/New_York)
@@ -119,8 +123,12 @@ class Settings(BaseModel):
     # ------------------------------------------------------------------
     # Risk controls
     # ------------------------------------------------------------------
-    position_size_pct: float = Field(default=0.03, ge=0, le=1)
-    max_position_notional: float = Field(default=2500.0, ge=0)
+    # Notional caps are full contract value (lots * contract size * price).
+    # The smallest XAUUSD trade (0.01 lot = 1 oz) must fit inside both.
+    position_size_pct: float = Field(default=0.10, ge=0, le=1)
+    max_position_notional: float = Field(default=10000.0, ge=0)
+    # Largest loss at the stop for one trade, as a fraction of equity.
+    max_portfolio_risk_pct: float = Field(default=0.01, gt=0, le=1)
     max_shares_per_trade: int = Field(default=100, ge=0)
     max_lots_per_trade: Optional[float] = Field(default=None, ge=0)
     max_concurrent_positions: int = Field(default=2, ge=0)
@@ -226,6 +234,14 @@ class Settings(BaseModel):
         """True when the system is restricted to MetaTrader5 demo accounts."""
         return bool(self.mt5_demo_only)
 
+    def is_paper(self) -> bool:
+        """True when only simulated money can be traded."""
+        return (
+            self.is_demo()
+            and not self.live_trading_enabled
+            and self.trading_mode == TradingMode.PAPER
+        )
+
     def mt5_config(self) -> Dict[str, Any]:
         """Return the MetaTrader5 connection configuration dict."""
         return {
@@ -233,6 +249,17 @@ class Settings(BaseModel):
             "password": self.mt5_password,
             "server": self.mt5_server,
         }
+
+
+def _env_login(value: Optional[str]) -> int:
+    """Parse ``MT5_LOGIN``; blank or placeholder text means "not set" (0)."""
+    text = str(value or "").strip()
+    return int(text) if text.isdigit() else 0
+
+
+def _env_optional_float(name: str) -> Optional[float]:
+    text = os.getenv(name, "").strip()
+    return float(text) if text else None
 
 
 def load_settings(env_file: Optional[str | Path] = None) -> Settings:
@@ -243,7 +270,7 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
     """
     _load_dotenv(env_file)
     return Settings(
-        mt5_login=int(os.getenv("MT5_LOGIN", "0") or "0"),
+        mt5_login=_env_login(os.getenv("MT5_LOGIN")),
         mt5_password=os.getenv("MT5_PASSWORD", ""),
         mt5_server=os.getenv("MT5_SERVER", ""),
         mt5_demo_only=os.getenv("MT5_DEMO_ONLY", "true").strip().lower() in {
@@ -253,31 +280,30 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         mt5_timeframe=os.getenv("MT5_TIMEFRAME", "5 minutes"),
         mt5_deviation=int(os.getenv("MT5_DEVIATION", "10")),
         mt5_timeout_ms=int(os.getenv("MT5_TIMEOUT_MS", "60000")),
+        mt5_server_utc_offset=_env_optional_float("MT5_SERVER_UTC_OFFSET"),
         trading_mode=TradingMode(
             os.getenv("TRADING_MODE", "paper").strip().lower()
         ),
         live_trading_enabled=os.getenv("LIVE_TRADING_ENABLED", "false").strip().lower() in {
             "1", "true", "yes", "y", "on",
         },
-        watchlist=_env_list(os.getenv("WATCHLIST"), None) or ["XAUUSD"],
+        watchlist=_env_list(os.getenv("WATCHLIST"), None)
+        or [os.getenv("MT5_SYMBOL", "XAUUSD").strip().upper()],
         sleep_time=os.getenv("SLEEPTIME", "1M"),
         indicator_timeframe=os.getenv("INDICATOR_TIMEFRAME", "5 minutes"),
         indicator_lookback=int(os.getenv("INDICATOR_LOOKBACK", "200")),
+        backtest_bars=int(os.getenv("BACKTEST_BARS", "20000")),
         time_filter_enabled=os.getenv("TIME_FILTER_ENABLED", "true").strip().lower() in {
             "1", "true", "yes", "y", "on",
         },
         market_open_time=os.getenv("MARKET_OPEN_TIME", "09:30"),
         opening_blackout_minutes=int(os.getenv("OPENING_BLACKOUT_MINUTES", "30")),
         market_timezone=os.getenv("MARKET_TIMEZONE", "America/New_York"),
-        position_size_pct=float(os.getenv("POSITION_SIZE_PCT", "0.03")),
-        max_position_notional=float(os.getenv("MAX_POSITION_NOTIONAL", "2500")),
+        position_size_pct=float(os.getenv("POSITION_SIZE_PCT", "0.10")),
+        max_position_notional=float(os.getenv("MAX_POSITION_NOTIONAL", "10000")),
         max_portfolio_risk_pct=float(os.getenv("MAX_PORTFOLIO_RISK_PCT", "0.01")),
         max_shares_per_trade=int(os.getenv("MAX_SHARES_PER_TRADE", "100")),
-        max_lots_per_trade=(
-            float(os.getenv("MT5_MAX_LOTS_PER_TRADE"))
-            if os.getenv("MT5_MAX_LOTS_PER_TRADE", "").strip()
-            else None
-        ),
+        max_lots_per_trade=_env_optional_float("MT5_MAX_LOTS_PER_TRADE"),
         max_concurrent_positions=int(os.getenv("MAX_CONCURRENT_POSITIONS", "2")),
         stop_loss_min_pct=float(os.getenv("STOP_LOSS_MIN_PCT", "0.010")),
         stop_loss_max_pct=float(os.getenv("STOP_LOSS_MAX_PCT", "0.015")),
