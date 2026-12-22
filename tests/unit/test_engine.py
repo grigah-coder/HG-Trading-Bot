@@ -733,7 +733,7 @@ def test_halt_alerts_and_syncs_monitoring_breaker():
     engine.run_iteration()
 
     assert any(
-        "circuit breaker tripped" in message for message, _ in mon.alerts
+        "buys are paused" in message for message, _ in mon.alerts
     )
     assert mon.breaker_syncs[0][0] is True
 

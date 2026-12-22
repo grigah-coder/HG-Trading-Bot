@@ -53,6 +53,17 @@ def test_request_stop():
     assert state.is_running() is False
 
 
+def test_stop_hooks_run_after_ctrl_c():
+    lifecycle = Lifecycle(AppState())
+    calls = []
+    lifecycle.on_stop(lambda: calls.append("closed"))
+    lifecycle.start("session-1")
+    lifecycle.request_stop()  # what the signal handler does
+    lifecycle.stop()
+    lifecycle.stop()
+    assert calls == ["closed"]
+
+
 def test_is_running():
     state = AppState()
     lifecycle = Lifecycle(state)

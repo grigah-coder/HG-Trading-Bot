@@ -82,6 +82,8 @@ class Repository:
         self._ledger = TradeLedger(
             path=self.settings.trade_ledger_file,
             keep_days=90,
+            # Fills are dated in UTC, so "today" must be too.
+            clock=lambda: datetime.now(timezone.utc),
         )
 
     # ------------------------------------------------------------------
@@ -324,6 +326,19 @@ class Repository:
             """,
             (rec.event_type, rec.detail, rec.timestamp),
         )
+
+    def last_system_event(self, event_type: str) -> Optional[str]:
+        """Return the detail of the newest event of ``event_type``."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT detail FROM system_events WHERE event_type = ? "
+                    "ORDER BY rowid DESC LIMIT 1", (event_type,),
+                ).fetchone()
+            finally:
+                conn.close()
+        return None if row is None else str(row["detail"])
 
     # ------------------------------------------------------------------
     # Helpers

@@ -7,4 +7,4 @@ notification interface supporting Telegram or another provider.
 Implemented in Phase 10 (Monitoring).
 """
 
-__all__ = ["health", "notifier"]
+__all__ = ["health", "notifier", "reports"]

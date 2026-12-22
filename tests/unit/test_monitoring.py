@@ -208,7 +208,6 @@ class TestBuildNotifier:
             telegram_token = ""
             telegram_chat_id = ""
             telegram_timeout = 5.0
-            telegram_retry_attempts = 1
 
         n = build_notifier(S())
         assert isinstance(n, ConsoleNotifier)
@@ -219,7 +218,6 @@ class TestBuildNotifier:
             telegram_token = ""
             telegram_chat_id = "123"
             telegram_timeout = 5.0
-            telegram_retry_attempts = 1
 
         n = build_notifier(S())
         assert isinstance(n, ConsoleNotifier)
@@ -230,15 +228,12 @@ class TestBuildNotifier:
             telegram_token = "123:ABC"
             telegram_chat_id = "-100123"
             telegram_timeout = 5.0
-            telegram_retry_attempts = 1
-            alert_workers = 3
 
         n = build_notifier(S())
         try:
             assert isinstance(n, TelegramNotifier)
             assert n.token == "123:ABC"
             assert n.chat_id == "-100123"
-            assert n.alert_workers == 3
         finally:
             n.close()
 
@@ -269,7 +264,7 @@ class TestBreakerSync:
 
 
 class TestTelegramNotifierAsync:
-    """Telegram alerts are queued to worker threads, not sent inline."""
+    """Telegram alerts are queued to a background thread, not sent inline."""
 
     def test_notify_is_non_blocking_and_uses_plain_text(self):
         """Delivery happens off-thread and without a Markdown parse mode."""
@@ -291,9 +286,7 @@ class TestTelegramNotifierAsync:
                 sent.append(json)
                 return FakeResponse()
 
-        notifier = TelegramNotifier(
-            "123:ABC", "-100", timeout=1.0, alert_workers=1,
-        )
+        notifier = TelegramNotifier("123:ABC", "-100", timeout=1.0)
         notifier._session = BlockingSession()
         try:
             begin = time.monotonic()
@@ -311,10 +304,9 @@ class TestTelegramNotifierAsync:
 
         assert len(sent) == 1
         assert "parse_mode" not in sent[0]
-        assert sent[0]["text"] == "[WARNING] hello *world*"
+        assert sent[0]["text"] == "\u26a0\ufe0f hello *world*"
 
-    def test_close_stops_workers(self):
-        """Closing the notifier joins every alert worker thread."""
-        notifier = TelegramNotifier("123:ABC", "-100", alert_workers=2)
+    def test_close_stops_the_thread(self):
+        notifier = TelegramNotifier("123:ABC", "-100")
         notifier.close()
-        assert all(not thread.is_alive() for thread in notifier._threads)
+        assert not notifier._thread.is_alive()
