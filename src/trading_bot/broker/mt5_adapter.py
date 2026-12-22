@@ -375,6 +375,23 @@ class Mt5BrokerAdapter:
             self._own_position_ids[position_id] = known
         return known
 
+    def _close_reason(self, deal: Any) -> str:
+        """Why a position was closed, in words (empty for an entry)."""
+        if int(deal.entry) == mt5.DEAL_ENTRY_IN:
+            return ""
+        reason = getattr(deal, "reason", None)
+        words = {
+            mt5.DEAL_REASON_SL: "stop-loss hit",
+            mt5.DEAL_REASON_TP: "take-profit hit",
+            mt5.DEAL_REASON_SO: "closed by the broker (not enough margin)",
+            mt5.DEAL_REASON_CLIENT: "closed by hand in MT5",
+            mt5.DEAL_REASON_MOBILE: "closed by hand on the phone",
+            mt5.DEAL_REASON_WEB: "closed by hand on the web",
+        }
+        if reason in words:
+            return words[reason]
+        return "sell signal" if self._is_own(deal) else "closed in MT5"
+
     def _normalize_deal(self, deal: Any) -> dict[str, Any]:
         net = sum(
             _as_float(getattr(deal, field, None))
@@ -390,6 +407,7 @@ class Mt5BrokerAdapter:
             "quantity": _as_float(deal.volume),
             "price": _as_float(deal.price),
             "net": net,
+            "reason": self._close_reason(deal),
             "time": self.server_clock.to_utc(deal.time),
         }
 

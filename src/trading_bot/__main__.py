@@ -2,7 +2,9 @@
 
 Usage::
 
-    python -m trading_bot        # runs the MetaTrader5 DEMO engine
+    python -m trading_bot                  # runs the MetaTrader5 DEMO engine
+    python -m trading_bot --backtest       # one historical simulation
+    python -m trading_bot --telegram-test  # checks the Telegram settings
 
 Defaults to DEMO trading only. Live trading is disabled by configuration.
 
@@ -36,7 +38,7 @@ from trading_bot.exceptions import TradingBotError
 from trading_bot.lifecycle import Lifecycle
 from trading_bot.logging_config import configure_logging, get_logger
 from trading_bot.monitoring.health import HealthMonitor
-from trading_bot.monitoring.notifier import build_notifier
+from trading_bot.monitoring.notifier import build_notifier, check_telegram
 from trading_bot.order.manager import OrderManager
 from trading_bot.risk.engine import RiskEngine
 from trading_bot.scheduler import Scheduler
@@ -223,12 +225,15 @@ def main(backtest: bool = False) -> int:
     lifecycle = Lifecycle(state)
     lifecycle.on_stop(monitoring.close)
     lifecycle.on_stop(broker_adapter.close)
+    # Hooks run in reverse order: report first, while MT5 can still answer.
+    lifecycle.on_stop(engine.reporter.stopped)
     lifecycle.install_signal_handlers()
 
     try:
         # Recover fills/positions/orders before the first trading decision.
         engine.reconcile_startup()
         lifecycle.start(f"session-{uuid.uuid4().hex[:8]}")
+        engine.reporter.started()
         scheduler.start(engine.run_iteration)
         while state.is_running() and scheduler.is_running():
             time.sleep(1.0)
@@ -313,5 +318,8 @@ def _run_backtest(settings: Settings) -> int:
 
 
 if __name__ == "__main__":
+    if "--telegram-test" in sys.argv:
+        configure_logging()
+        sys.exit(0 if check_telegram(load_settings()) else 1)
     backtest = "--backtest" in sys.argv
     sys.exit(main(backtest=backtest))

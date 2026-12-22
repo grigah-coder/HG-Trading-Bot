@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from typing import Any, Deque, Dict, List, Optional
 
 from trading_bot.logging_config import get_logger
-from trading_bot.monitoring.notifier import Notifier
+from trading_bot.monitoring.notifier import ConsoleNotifier, Notifier
 
 logger = get_logger(__name__)
 
@@ -136,13 +136,16 @@ class HealthMonitor:
         }
         with self._lock:
             self._alerts.append(entry)
+        # One log line per alert, however many lines the message has.
+        text = " | ".join(line for line in message.splitlines() if line)
         if level in {"critical", "error"}:
-            logger.error("ALERT [%s]: %s", level.upper(), message)
+            logger.error("ALERT [%s]: %s", level.upper(), text)
         elif level == "warning":
-            logger.warning("ALERT [%s]: %s", level.upper(), message)
+            logger.warning("ALERT [%s]: %s", level.upper(), text)
         else:
-            logger.info("ALERT [%s]: %s", level.upper(), message)
-        if self.notifier is not None:
+            logger.info("ALERT [%s]: %s", level.upper(), text)
+        # The console notifier would only log the same alert again.
+        if self.notifier is not None and not isinstance(self.notifier, ConsoleNotifier):
             try:
                 self.notifier.notify(message, level=level)
             except Exception as exc:  # noqa: BLE001

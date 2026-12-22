@@ -16,7 +16,7 @@ import logging
 import queue
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 try:  # requests is a declared runtime dependency
     import requests  # pyright: ignore[reportMissingModuleSource]
@@ -25,8 +25,17 @@ except Exception:  # pragma: no cover - requests always present in this project
 
 logger = logging.getLogger(__name__)
 
-# Telegram Bot API: sendMessage endpoint.
-_TELEGRAM_SEND_MESSAGE = "https://api.telegram.org/bot{token}/sendMessage"
+_TELEGRAM_API = "https://api.telegram.org/bot{token}/{method}"
+_ICONS = {
+    "critical": "\U0001f6a8 ", "error": "\u274c ", "warning": "\u26a0\ufe0f ",
+}
+# Telegram accepts at most 4096 characters.
+_MAX_TEXT = 4000
+# Seconds between attempts while Telegram cannot be reached, and how long an
+# undelivered message is kept.
+_RETRY_FIRST = 5.0
+_RETRY_MAX = 60.0
+_KEEP_FOR = 12 * 3600.0
 
 
 class Notifier:
@@ -56,56 +65,35 @@ class ConsoleNotifier(Notifier):
 
 
 class TelegramNotifier(Notifier):
-    """Sends alerts to a Telegram chat via the Bot API.
+    """Sends messages to a Telegram chat via the Bot API.
 
-    Delivery is asynchronous: :meth:`notify` only enqueues the message, and a
-    small pool of daemon workers performs the HTTP request. A slow or dead
-    Telegram endpoint therefore cannot block the trading loop. Failures are
-    logged and swallowed.
+    :meth:`notify` only queues the message; one background thread delivers them
+    in order. A slow or unreachable Telegram therefore cannot block trading,
+    and messages written while the internet is down arrive once it is back.
     """
 
-    def __init__(
-        self,
-        token: str,
-        chat_id: str,
-        timeout: float = 5.0,
-        retry_attempts: int = 1,
-        alert_workers: int = 2,
-    ) -> None:
+    def __init__(self, token: str, chat_id: str, timeout: float = 5.0) -> None:
         self.token = token.strip()
         self.chat_id = chat_id.strip()
         self.timeout = max(1.0, float(timeout))
-        self.retry_attempts = max(1, int(retry_attempts))
-        self.alert_workers = max(1, int(alert_workers))
         self._session = requests.Session() if requests is not None else None
         self._queue: "queue.Queue[Any]" = queue.Queue()
         self._closed = threading.Event()
-        self._threads = [
-            threading.Thread(
-                target=self._worker,
-                name=f"telegram-alert-{index}",
-                daemon=True,
-            )
-            for index in range(self.alert_workers)
-        ]
-        for thread in self._threads:
-            thread.start()
+        self._thread = threading.Thread(
+            target=self._worker, name="telegram", daemon=True,
+        )
+        self._thread.start()
 
     def notify(self, message: str, level: str = "error") -> None:
-        """Queue an alert for asynchronous delivery. Never blocks."""
-        if not self.token or not self.chat_id:
-            logger.warning("Telegram notifier not configured; dropping alert")
-            return
-        if self._session is None:
-            logger.warning("requests unavailable; dropping alert")
-            return
+        """Queue a message for delivery. Never blocks."""
         if self._closed.is_set():
-            logger.debug("Telegram notifier closed; dropping alert")
+            logger.debug("Telegram notifier closed; dropping message")
             return
-        self._queue.put((str(message), str(level or "error")))
+        icon = _ICONS.get(str(level or "error").strip().lower(), "")
+        self._queue.put((time.monotonic(), f"{icon}{message}"[:_MAX_TEXT]))
 
     def flush(self, timeout: Optional[float] = None) -> bool:
-        """Wait until queued alerts have been processed (for tests/shutdown)."""
+        """Wait until queued messages have been processed."""
         deadline = None if timeout is None else time.monotonic() + timeout
         while self._queue.unfinished_tasks:
             if deadline is not None and time.monotonic() >= deadline:
@@ -114,14 +102,12 @@ class TelegramNotifier(Notifier):
         return True
 
     def close(self) -> None:
-        """Stop the worker threads once their queues drain."""
+        """Send what is queued (one attempt each), then stop the thread."""
         if self._closed.is_set():
             return
         self._closed.set()
-        for _ in self._threads:
-            self._queue.put(None)
-        for thread in self._threads:
-            thread.join(timeout=self.timeout + 1.0)
+        self._queue.put(None)
+        self._thread.join(timeout=self.timeout + 1.0)
 
     def _worker(self) -> None:
         while True:
@@ -129,37 +115,146 @@ class TelegramNotifier(Notifier):
             try:
                 if item is None:
                     return
-                message, level = item
-                self._send(message, level)
+                self._deliver(*item)
+            except Exception as exc:  # noqa: BLE001 - keep the thread alive
+                # Only the type: the error text can contain the bot token.
+                logger.warning("Telegram message failed: %s", type(exc).__name__)
             finally:
                 self._queue.task_done()
 
-    def _send(self, message: str, level: str) -> None:
-        if self._session is None:
-            return
-        url = _TELEGRAM_SEND_MESSAGE.format(token=self.token)
+    def _deliver(self, queued_at: float, text: str) -> None:
+        """Send one message, waiting out network trouble."""
+        delay = _RETRY_FIRST
+        warned = False
+        while True:
+            problem, retry_after = self.send(text)
+            if not problem:
+                return
+            if retry_after is None:
+                logger.warning("Telegram refused a message: %s", problem)
+                return
+            if self._closed.is_set() or time.monotonic() - queued_at > _KEEP_FOR:
+                logger.warning("Telegram message not delivered: %s", problem)
+                return
+            if not warned:
+                logger.warning("Telegram unavailable, will keep trying: %s", problem)
+                warned = True
+            self._closed.wait(max(delay, retry_after))
+            delay = min(delay * 2, _RETRY_MAX)
+
+    def send(self, text: str) -> Tuple[str, Optional[float]]:
+        """Send now. Returns ``(problem, retry_after)``.
+
+        ``problem`` is empty on success. ``retry_after`` is the least number of
+        seconds to wait, or ``None`` when trying again cannot help.
+        """
         # Plain text: Markdown parse_mode rejects messages containing
         # underscores/asterisks from symbols, paths or stack traces.
-        payload = {
-            "chat_id": self.chat_id,
-            "text": f"[{level.upper()}] {message}",
-            "disable_web_page_preview": True,
-        }
-        for attempt in range(1, self.retry_attempts + 1):
-            try:
-                resp = self._session.post(url, json=payload, timeout=self.timeout)
-                if resp.status_code == 200:
-                    return
-                logger.warning(
-                    "Telegram alert failed (HTTP %s): %s",
-                    resp.status_code,
-                    resp.text[:200],
-                )
-            except Exception:  # noqa: BLE001
-                logger.debug("Telegram alert attempt %d failed", attempt)
-        logger.warning(
-            "Telegram alert could not be delivered after %d attempt(s)",
-            self.retry_attempts,
+        status, body = _call(
+            self._session, self.token, "sendMessage", self.timeout,
+            {"chat_id": self.chat_id, "text": text, "disable_web_page_preview": True},
+        )
+        if status == 200:
+            return "", None
+        problem = _explain(status, body)
+        if status == 429:
+            parameters = body.get("parameters") or {}
+            return problem, float(parameters.get("retry_after") or 0)
+        if status == 0 or status >= 500:
+            return problem, 0.0
+        return problem, None
+
+
+def _call(
+    session: Any, token: str, method: str, timeout: float, payload: Any = None,
+) -> Tuple[int, dict]:
+    """Call the Bot API. Returns HTTP status (0: unreachable) and JSON body.
+
+    Exception details are never passed on, because they contain the URL and so
+    the bot token.
+    """
+    if session is None:
+        return 0, {"description": "the 'requests' package is missing"}
+    url = _TELEGRAM_API.format(token=token, method=method)
+    try:
+        resp = session.post(url, json=payload or {}, timeout=timeout)
+    except Exception as exc:  # noqa: BLE001
+        return 0, {"description": f"no connection ({type(exc).__name__})"}
+    try:
+        body = resp.json()
+    except Exception:  # noqa: BLE001 - e.g. a proxy's HTML error page
+        body = {}
+    return int(resp.status_code), body if isinstance(body, dict) else {}
+
+
+def _explain(status: int, body: dict) -> str:
+    detail = str(body.get("description") or f"HTTP {status}")
+    if status in (401, 404):
+        return f"{detail}. TELEGRAM_TOKEN is wrong; copy it again from @BotFather"
+    if status == 403 or (status == 400 and "chat" in detail.lower()):
+        return (
+            f"{detail}. Check TELEGRAM_CHAT_ID, and press Start in your bot's chat"
+        )
+    return detail
+
+
+def _credential(settings: Any, name: str) -> str:
+    """Return a Telegram setting, or "" when it still has its example value."""
+    value = str(getattr(settings, name, "") or "").strip()
+    return "" if value.startswith("your_") else value
+
+
+def check_telegram(settings: Any) -> bool:
+    """Guide the user through the setup and send a test message."""
+    token = _credential(settings, "telegram_token")
+    chat_id = _credential(settings, "telegram_chat_id")
+    timeout = float(getattr(settings, "telegram_timeout", 5.0))
+    if not token:
+        logger.error(
+            "TELEGRAM_TOKEN is not set in .env. In Telegram, message @BotFather, "
+            "send /newbot, and copy the token it gives you",
+        )
+        return False
+    if not chat_id:
+        _show_chat_ids(token, timeout)
+        return False
+    notifier = TelegramNotifier(token, chat_id, timeout)
+    try:
+        problem, _ = notifier.send("Test message: your trading bot can reach you.")
+    finally:
+        notifier.close()
+    if problem:
+        logger.error("Telegram test failed: %s", problem)
+        return False
+    logger.info("Telegram test message sent; check your phone")
+    if not getattr(settings, "telegram_enabled", False):
+        logger.warning("Set TELEGRAM_ENABLED=true in .env to receive real messages")
+    return True
+
+
+def _show_chat_ids(token: str, timeout: float) -> None:
+    """List who has written to the bot, so the user can find their chat id."""
+    session = requests.Session() if requests is not None else None
+    status, body = _call(session, token, "getUpdates", timeout)
+    if status != 200:
+        logger.error("Telegram test failed: %s", _explain(status, body))
+        return
+    chats = {}
+    for update in body.get("result") or ():
+        chat = (update.get("message") or {}).get("chat") or {}
+        if chat.get("id"):
+            chats[chat["id"]] = (
+                chat.get("title") or chat.get("first_name") or chat.get("username")
+            )
+    if not chats:
+        logger.error(
+            "The token works. Now open your bot in Telegram, press Start, send it "
+            "any message, and run this again to see your chat id",
+        )
+    for chat, name in chats.items():
+        logger.info(
+            "Message received from %s. If that is you, put this in .env: "
+            "TELEGRAM_CHAT_ID=%s", name, chat,
         )
 
 
@@ -169,21 +264,25 @@ def build_notifier(settings: Any) -> Notifier:
     Returns :class:`TelegramNotifier` when ``telegram_enabled`` is true and
     token/chat_id are set; otherwise :class:`ConsoleNotifier`.
     """
-    telegram_enabled = bool(getattr(settings, "telegram_enabled", False))
-    token = str(getattr(settings, "telegram_token", "") or "").strip()
-    chat_id = str(getattr(settings, "telegram_chat_id", "") or "").strip()
-
-    if telegram_enabled and token and chat_id:
-        logger.info("Telegram notifier enabled")
-        return TelegramNotifier(
-            token=token,
-            chat_id=chat_id,
-            timeout=float(getattr(settings, "telegram_timeout", 5.0)),
-            retry_attempts=int(getattr(settings, "telegram_retry_attempts", 1)),
-            alert_workers=int(getattr(settings, "alert_workers", 2)),
+    token = _credential(settings, "telegram_token")
+    chat_id = _credential(settings, "telegram_chat_id")
+    if not getattr(settings, "telegram_enabled", False):
+        logger.info("Telegram messages are off (TELEGRAM_ENABLED is not true)")
+        return ConsoleNotifier()
+    if not token or not chat_id:
+        logger.warning(
+            "Telegram messages are off: TELEGRAM_TOKEN or TELEGRAM_CHAT_ID is "
+            "missing. Run: python -m trading_bot --telegram-test",
         )
-    logger.info("Console notifier enabled (Telegram not configured)")
-    return ConsoleNotifier()
+        return ConsoleNotifier()
+    logger.info("Telegram messages are on")
+    return TelegramNotifier(
+        token=token, chat_id=chat_id,
+        timeout=float(getattr(settings, "telegram_timeout", 5.0)),
+    )
 
 
-__all__ = ["Notifier", "ConsoleNotifier", "TelegramNotifier", "build_notifier"]
+__all__ = [
+    "Notifier", "ConsoleNotifier", "TelegramNotifier", "build_notifier",
+    "check_telegram",
+]

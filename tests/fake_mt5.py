@@ -34,6 +34,9 @@ CONSTANTS = {
     "TRADE_RETCODE_DONE_PARTIAL": 10010, "TRADE_RETCODE_INVALID_VOLUME": 10014,
     "TRADE_RETCODE_INVALID_FILL": 10030, "TRADE_RETCODE_POSITION_CLOSED": 10036,
     "DEAL_TYPE_BUY": 0, "DEAL_TYPE_SELL": 1,
+    "DEAL_REASON_CLIENT": 0, "DEAL_REASON_MOBILE": 1, "DEAL_REASON_WEB": 2,
+    "DEAL_REASON_EXPERT": 3, "DEAL_REASON_SL": 4, "DEAL_REASON_TP": 5,
+    "DEAL_REASON_SO": 6,
     "DEAL_ENTRY_IN": 0, "DEAL_ENTRY_OUT": 1, "DEAL_ENTRY_INOUT": 2,
     "DEAL_ENTRY_OUT_BY": 3,
     "TIMEFRAME_M1": 1, "TIMEFRAME_M5": 5, "TIMEFRAME_M15": 15,
@@ -209,16 +212,16 @@ class FakeMT5:
         """Move the market, triggering stop-losses and take-profits."""
         self.bid = bid
         for position in list(self.positions):
-            for level, hit in (
-                (position.sl, position.sl and bid <= position.sl),
-                (position.tp, position.tp and bid >= position.tp),
+            for level, hit, reason in (
+                (position.sl, position.sl and bid <= position.sl, 4),
+                (position.tp, position.tp and bid >= position.tp, 5),
             ):
                 if hit and position in self.positions:
-                    self._close(position, level, magic=position.magic)
+                    self._close(position, level, magic=position.magic, reason=reason)
 
     def close_by_hand(self, position) -> None:
         """The user closes a position in the terminal (no magic number)."""
-        self._close(position, self.bid, magic=0)
+        self._close(position, self.bid, magic=0, reason=0)
 
     # -- internals -------------------------------------------------------
     def _next(self) -> int:
@@ -243,21 +246,22 @@ class FakeMT5:
                    request["volume"], price, 0.0, request["magic"])
         return ticket
 
-    def _close(self, position, price, *, magic):
+    def _close(self, position, price, *, magic, reason=3):
         self.positions.remove(position)
         profit = round(self._profit(position, price), 2)
         order = self._next()
         self._deal(order, position.ticket, 1 - position.type, self.DEAL_ENTRY_OUT,
-                   position.volume, price, profit, magic)
+                   position.volume, price, profit, magic, reason)
         self.balance += profit
         return order
 
-    def _deal(self, order, position_id, kind, entry, volume, price, profit, magic):
+    def _deal(self, order, position_id, kind, entry, volume, price, profit, magic,
+              reason=3):
         self.deals.append(SimpleNamespace(
             ticket=self._next(), order=order, position_id=position_id,
             symbol="XAUUSD", type=kind, entry=entry, volume=volume, price=price,
             profit=profit, commission=-self.commission_per_lot * volume, swap=0.0,
-            fee=0.0, magic=magic, time=self.server_time(),
+            fee=0.0, magic=magic, reason=reason, time=self.server_time(),
         ))
 
     @staticmethod

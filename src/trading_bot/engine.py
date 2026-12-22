@@ -28,6 +28,7 @@ from trading_bot.exceptions import (
     RiskDataUnavailableError,
 )
 from trading_bot.logging_config import get_logger
+from trading_bot.monitoring.reports import Reporter
 from trading_bot.order.lifecycle import OPEN_STATES
 from trading_bot.scheduler import Scheduler
 from trading_bot.state import AppState
@@ -36,6 +37,9 @@ logger = get_logger(__name__)
 
 # Repeat an unchanged status line after this many passes (hourly at 60 s).
 _STATUS_EVERY = 60
+
+# A pause of new entries, reported separately from connection problems.
+_HALTED = "circuit breaker halted; no new trades"
 
 # How far back to look for deals that happened while the bot was off.
 _DEAL_LOOKBACK = timedelta(days=30)
@@ -154,6 +158,10 @@ class TradingEngine:
         self.order_manager = order_manager
         self.database = database
         self.monitoring = monitoring
+        self.reporter = Reporter(
+            settings=settings, monitoring=monitoring,
+            broker=broker_adapter, database=database,
+        )
 
         self._iteration = 0
         self._lock = threading.Lock()
@@ -332,10 +340,15 @@ class TradingEngine:
                             logger.warning("failed to save signal: %s", exc)
                 else:
                     summary["rejected"] += 1
-                    logger.info(
-                        "Risk rejected %s %s: %s", side, signal.get("symbol"),
-                        decision.get("rejection_reason") or decision.get("reason"),
+                    reason = (
+                        decision.get("rejection_reason")
+                        or decision.get("reason")
+                        or "rejected"
                     )
+                    logger.info(
+                        "Risk rejected %s %s: %s", side, signal.get("symbol"), reason,
+                    )
+                    self.reporter.buy_skipped(signal.get("symbol"), reason)
                     self.state.increment("signals_rejected")
                     self._save_risk_event({
                         "event_type": "rejected",
@@ -343,11 +356,7 @@ class TradingEngine:
                         "side": side,
                         "quantity": signal.get("quantity"),
                         "price": signal.get("price"),
-                        "reason": (
-                            decision.get("rejection_reason")
-                            or decision.get("reason")
-                            or "rejected"
-                        ),
+                        "reason": reason,
                         "metadata": {"rules": decision.get("rules", [])},
                     })
 
@@ -360,11 +369,15 @@ class TradingEngine:
                     summary["failed"] += 1
                     summary["errors"].append(f"order submission failed: {exc}")
                     logger.error("Order submission failed: %s", exc, exc_info=True)
+                    self.reporter.buy_failed(order.get("symbol"), str(exc))
                     continue
                 if submitted is None:
                     summary["failed"] += 1
                     summary["errors"].append(
                         f"order submission failed for {order.get('symbol')}"
+                    )
+                    self.reporter.buy_failed(
+                        order.get("symbol"), "MT5 did not accept the order.",
                     )
                     continue
                 summary["orders"] += 1
@@ -397,9 +410,10 @@ class TradingEngine:
         if self.risk_engine is None or not self.risk_engine.is_halted():
             if self._halt_reported:
                 self._halt_reported = False
+                self.reporter.resumed()
                 self._sync_monitoring_breaker(False)
             return False
-        reason = "circuit breaker halted; no new trades"
+        reason = _HALTED
         summary["errors"].append(reason)
         self._report_halt(reason)
         # Keep the health monitor's breaker in sync with the risk engine
@@ -413,10 +427,10 @@ class TradingEngine:
             return
         self._halt_reported = True
         cause = getattr(self.risk_engine, "halt_reason", "")
+        self.reporter.paused(cause or reason)
         if cause:
             reason = f"{reason} ({cause})"
         self._save_risk_event({"event_type": "halted", "reason": reason})
-        self._alert(f"circuit breaker tripped: {reason}", level="critical")
 
     def _load_bars(
         self, summary: Dict[str, Any],
@@ -490,6 +504,8 @@ class TradingEngine:
                 except Exception:  # noqa: BLE001
                     pass
         self._report_status(summary["errors"])
+        self.reporter.status([e for e in summary["errors"] if e != _HALTED])
+        self.reporter.daily_summary()
         return summary
 
     def _report_status(self, errors: List[str]) -> None:
@@ -727,10 +743,12 @@ class TradingEngine:
             summary["failed"] += 1
             summary["errors"].append(f"exit order failed for {symbol}: {exc}")
             logger.error("Exit order failed for %s: %s", symbol, exc, exc_info=True)
+            self.reporter.sell_failed(symbol, ticket, str(exc))
             return False
         if submitted is None:
             summary["failed"] += 1
             summary["errors"].append(f"exit order submission failed for {symbol}")
+            self.reporter.sell_failed(symbol, ticket, "MT5 did not accept the order.")
             return False
 
         summary["orders"] += 1
@@ -875,6 +893,7 @@ class TradingEngine:
             return False
         if deals is None:
             return False
+        self.reporter.remember_entries(deals)
         for deal in deals:
             if deal["deal_id"] not in self._processed_deals:
                 self._record_deal(deal, summary)
@@ -907,6 +926,7 @@ class TradingEngine:
                 logger.warning("Could not save deal %s: %s", deal["deal_id"], exc)
         if saved is not None:  # not already recorded before a restart
             self.state.increment("orders_filled")
+            self.reporter.deal(deal)
         # An entry deal can also cost money (commission).
         if deal["net"] < 0 and self.risk_engine is not None:
             self.risk_engine.record_loss(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any, Dict, List
 from unittest.mock import Mock
 
@@ -48,6 +49,10 @@ def test_main_reconciles_before_scheduling_with_sleep_interval(monkeypatch):
     class FakeEngine:
         def __init__(self, **kwargs: Any) -> None:
             calls["engine_kwargs"] = kwargs
+            self.reporter = SimpleNamespace(
+                started=lambda: calls["events"].append("report-started"),
+                stopped=lambda: calls["events"].append("report-stopped"),
+            )
 
         def validate(self) -> None:
             calls["events"].append("validate")
@@ -106,6 +111,7 @@ def test_main_reconciles_before_scheduling_with_sleep_interval(monkeypatch):
     assert events.index("validate") < events.index("reconcile")
     assert events.index("reconcile") < events.index("scheduler-start")
     assert "iteration" in events
+    assert events.count("report-started") == events.count("report-stopped") == 1
     assert monitoring.closed is True
     broker.verify_connection.assert_called_once_with()
     broker.close.assert_called_once_with()

@@ -52,7 +52,7 @@ Trading-Bot/
 │   ├── config/               # Validated settings (paper-only)
 │   ├── data/                 # Market data, calendar and validation
 │   ├── db/                   # SQLite models, migrations and repository
-│   ├── monitoring/           # Health checks and alert notifiers
+│   ├── monitoring/           # Health checks, messages and Telegram
 │   ├── order/                # Order lifecycle and order manager
 │   ├── risk/                 # Independent risk engine and rules
 │   └── strategy/             # Strategy base, indicators and signals
@@ -122,6 +122,27 @@ loss limit, so treat its result as optimistic.
 The engine runs until interrupted. `SIGINT`/`SIGTERM` trigger a graceful
 shutdown: the scheduler stops, open work is reconciled and monitoring is
 closed.
+
+## Telegram messages
+
+The bot can message you when it buys or sells (price, size, stop-loss,
+take-profit, result and reason), when an order fails or a signal is skipped, when
+the daily loss limit pauses buying, when MT5 is disconnected for 5 minutes or
+sends no prices for 75, and when it starts or stops. Once a day it sends a
+summary of the last 24 hours.
+
+1. In Telegram, message `@BotFather`, send `/newbot` and copy the token into
+   `TELEGRAM_TOKEN` in `.env`. Anyone with the token can control your Telegram
+   bot, so never share or commit it.
+2. Open your new bot's chat, press **Start** and send any message.
+3. Run `python -m trading_bot --telegram-test`. It prints your chat id. Put it in
+   `TELEGRAM_CHAT_ID` and set `TELEGRAM_ENABLED=true`.
+4. Run the same command again. A test message should arrive.
+
+`DAILY_SUMMARY_TIME` is in the PC's local time (default `22:00`; empty turns it
+off). If the bot was off at that time, the summary is sent when it next starts.
+Messages written while the internet is down are sent when it returns. The bot
+cannot message you if the PC is off or its window is closed with the X.
 
 ## How positions are handled
 

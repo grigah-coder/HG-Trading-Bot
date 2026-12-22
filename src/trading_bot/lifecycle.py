@@ -32,6 +32,7 @@ class Lifecycle:
         self._start_hooks: list[Callable[[], None]] = []
         self._stop_hooks: list[Callable[[], None]] = []
         self._lock = threading.RLock()
+        self._needs_stop = False
         self._installed_signal_handlers = False
         self._original_handlers: dict[int, Optional[Callable]] = {}
 
@@ -96,6 +97,7 @@ class Lifecycle:
             if self.state.is_running():
                 raise RuntimeError("application is already running")
             self.state.start(session_id)
+            self._needs_stop = True
             logger.info("Application starting (session=%s)", session_id)
             exc: Optional[BaseException] = None
             for hook in self._start_hooks:
@@ -106,6 +108,7 @@ class Lifecycle:
                     logger.error("Start hook failed: %s", e, exc_info=True)
                     break
             if exc is not None:
+                self._needs_stop = False
                 self.state.stop()
                 raise RuntimeError("application start failed") from exc
             logger.info("Application started")
@@ -113,9 +116,11 @@ class Lifecycle:
     def stop(self) -> None:
         """Stop the application: run stop hooks (reverse order), then mark stopped."""
         with self._lock:
-            if not self.state.is_running() and self.state.stopped_at is not None:
-                # Already stopped.
+            # Not the running flag: Ctrl+C clears that before getting here, and
+            # the stop hooks must still run.
+            if not self._needs_stop:
                 return
+            self._needs_stop = False
             logger.info("Application stopping")
             errors = []
             for hook in self._stop_hooks:

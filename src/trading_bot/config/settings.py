@@ -149,11 +149,6 @@ class Settings(BaseModel):
     cache_maxsize: int = Field(default=512, ge=1)
 
     # ------------------------------------------------------------------
-    # Concurrency
-    # ------------------------------------------------------------------
-    alert_workers: int = Field(default=2, ge=1)
-
-    # ------------------------------------------------------------------
     # Retry / backoff
     # ------------------------------------------------------------------
     retry_attempts: int = Field(default=4, ge=1)
@@ -169,7 +164,8 @@ class Settings(BaseModel):
     telegram_chat_id: str = Field(default="")
     telegram_enabled: bool = Field(default=False)
     telegram_timeout: float = Field(default=5.0, gt=0)
-    telegram_retry_attempts: int = Field(default=3, ge=1)
+    # Local time (HH:MM) of the daily summary; empty turns it off.
+    daily_summary_time: str = Field(default="22:00")
 
     # ------------------------------------------------------------------
     # Persistence file paths (relative to project dir)
@@ -193,15 +189,26 @@ class Settings(BaseModel):
     @field_validator("market_open_time")
     @classmethod
     def _validate_market_open(cls, value: str) -> str:
+        return cls._parse_hhmm("MARKET_OPEN_TIME", value)
+
+    @field_validator("daily_summary_time")
+    @classmethod
+    def _validate_daily_summary(cls, value: str) -> str:
+        if not value.strip():
+            return ""
+        return cls._parse_hhmm("DAILY_SUMMARY_TIME", value)
+
+    @staticmethod
+    def _parse_hhmm(name: str, value: str) -> str:
         parts = value.strip().split(":")
         if len(parts) != 2:
-            raise ValueError(f"MARKET_OPEN_TIME must be HH:MM, got {value!r}")
+            raise ValueError(f"{name} must be HH:MM, got {value!r}")
         try:
             hour, minute = int(parts[0]), int(parts[1])
         except ValueError as exc:
-            raise ValueError(f"MARKET_OPEN_TIME must be HH:MM, got {value!r}") from exc
+            raise ValueError(f"{name} must be HH:MM, got {value!r}") from exc
         if not (0 <= hour <= 23 and 0 <= minute <= 59):
-            raise ValueError(f"MARKET_OPEN_TIME out of range: {value!r}")
+            raise ValueError(f"{name} out of range: {value!r}")
         return f"{hour:02d}:{minute:02d}"
 
     @model_validator(mode="after")
@@ -317,7 +324,6 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         daily_loss_limit_pct=float(os.getenv("DAILY_LOSS_LIMIT_PCT", "0.0025")),
         indicator_cache_ttl=float(os.getenv("INDICATOR_CACHE_TTL", "30")),
         cache_maxsize=int(os.getenv("CACHE_MAXSIZE", "512")),
-        alert_workers=int(os.getenv("ALERT_WORKERS", "2")),
         retry_attempts=int(os.getenv("RETRY_ATTEMPTS", "4")),
         retry_base_delay=float(os.getenv("RETRY_BASE_DELAY", "1.0")),
         retry_max_delay=float(os.getenv("RETRY_MAX_DELAY", "30.0")),
@@ -331,7 +337,7 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
             "1", "true", "yes", "y", "on",
         },
         telegram_timeout=float(os.getenv("TELEGRAM_TIMEOUT", "5")),
-        telegram_retry_attempts=int(os.getenv("TELEGRAM_RETRY_ATTEMPTS", "3")),
+        daily_summary_time=os.getenv("DAILY_SUMMARY_TIME", "22:00"),
         risk_state_file=os.getenv("RISK_STATE_FILE", "logs/risk_state.json"),
         trade_ledger_file=os.getenv("TRADE_LEDGER_FILE", "logs/trade_ledger.json"),
         db_path=os.getenv("DB_PATH", "data/trading_bot.sqlite"),
