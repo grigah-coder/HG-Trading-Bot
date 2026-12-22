@@ -21,6 +21,7 @@ Look-ahead bias prevention:
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -37,6 +38,9 @@ logger = get_logger(__name__)
 
 # Tolerated disagreement between the broker clock and this PC's clock.
 _MAX_CLOCK_SKEW_MINUTES = 2.0
+# How long to let the terminal download recent bars before giving up.
+_BAR_SYNC_ATTEMPTS = 10
+_BAR_SYNC_INTERVAL = 0.5
 
 # Market-local timezone used for session/freshness logic.
 MARKET_TZ = timezone.utc
@@ -124,6 +128,8 @@ class Mt5DataProvider:
         self._bars_cache = TTLCache(ttl=settings.indicator_cache_ttl, maxsize=settings.cache_maxsize)
         self._latest_cache = TTLCache(ttl=max(1.0, settings.indicator_cache_ttl / 10.0), maxsize=settings.cache_maxsize)
         self._freshness_cache = TTLCache(ttl=30.0, maxsize=settings.cache_maxsize)
+        # Symbols whose newest bar is older than their live price.
+        self._lagging: set[str] = set()
 
     # ------------------------------------------------------------------
     # DataProvider protocol
@@ -151,10 +157,11 @@ class Mt5DataProvider:
         # Request one extra bar so the most recent (forming) bar can be dropped.
         end_pos = 0
         count = max(1, int(limit)) + 1
+        minutes = _minutes_per_timeframe(timeframe or self._timeframe)
 
         def _fetch() -> list[dict[str, Any]]:
             try:
-                rates = mt5.copy_rates_from_pos(self._mt5_name(symbol), tf, end_pos, count)
+                rates = self._copy_synced_rates(symbol, tf, end_pos, count, minutes)
             except Exception as exc:  # noqa: BLE001
                 raise MarketDataError(f"MT5 error for {symbol}: {exc}") from exc
             if rates is None or len(rates) == 0:
@@ -177,7 +184,7 @@ class Mt5DataProvider:
             bars = bars[-limit:]
 
         # Without a known server offset the timestamps are provisional.
-        if self.server_clock.is_known:
+        if self.server_clock.is_known and symbol not in self._lagging:
             self._bars_cache.set(cache_key, bars)
         return bars
 
@@ -265,6 +272,8 @@ class Mt5DataProvider:
     def is_data_fresh(self, symbol: str, max_age_minutes: float = 5.0) -> bool:
         """Return True when the latest data for ``symbol`` is recent enough."""
         symbol = str(symbol).upper()
+        if symbol in self._lagging:
+            return False
         cache_key = f"fresh:{symbol}:{max_age_minutes}"
         cached = self._freshness_cache.get(cache_key)
         if cached is not None:
@@ -299,6 +308,36 @@ class Mt5DataProvider:
     def _mt5_name(self, symbol: str) -> str:
         """Return the broker's exact spelling (e.g. ``XAUUSDm``)."""
         return self._broker_symbol if symbol == self._symbol else symbol
+
+    def _copy_synced_rates(
+        self, symbol: str, tf: int, start: int, count: int, minutes: int,
+    ) -> Any:
+        """Read bars, waiting until they include the current price.
+
+        A terminal that has not shown the symbol for a while first answers from
+        its old local history and downloads the rest in the background. The
+        price stream is live by then, so its age alone does not reveal this.
+        """
+        name = self._mt5_name(symbol)
+        for attempt in range(_BAR_SYNC_ATTEMPTS):
+            if attempt:
+                time.sleep(_BAR_SYNC_INTERVAL)
+            # Read the tick first: the bars must then be at least as recent.
+            tick_time = getattr(mt5.symbol_info_tick(name), "time", None)
+            rates = mt5.copy_rates_from_pos(name, tf, start, count)
+            has_both = rates is not None and len(rates) > 0 and bool(tick_time)
+            # Both are on the broker clock, so no conversion is needed.
+            if not has_both or tick_time < (
+                float(_rate_field(rates[-1], "time", 0)) + minutes * 60
+            ):
+                self._lagging.discard(symbol)
+                return rates
+        self._lagging.add(symbol)
+        logger.warning(
+            "Bars for %s are older than its live price; MT5 is still "
+            "downloading history, so no new trades until it catches up", symbol,
+        )
+        return rates
 
     def _resolve_server_clock(self, symbol: str) -> None:
         def _tick_epoch() -> Optional[float]:

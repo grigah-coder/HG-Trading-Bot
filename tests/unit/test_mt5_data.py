@@ -224,7 +224,7 @@ def _build_fake_mt():
         TIMEFRAME_H4=mt5.TIMEFRAME_H4,
         TIMEFRAME_D1=mt5.TIMEFRAME_D1,
         copy_rates_from_pos=Mock(),
-        symbol_info_tick=Mock(),
+        symbol_info_tick=Mock(return_value=None),
         last_error=Mock(),
     )
     return fake
