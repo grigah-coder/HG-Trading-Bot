@@ -22,12 +22,12 @@ import threading
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from trading_bot.broker.adapter import TERMINAL_STATES
 from trading_bot.exceptions import OrderStateError
 from trading_bot.logging_config import get_logger
 from trading_bot.order.lifecycle import (
     STOP_LOSS,
     TAKE_PROFIT,
+    TERMINAL_STATES,
     Order,
     normalize_status,
     valid_transition,

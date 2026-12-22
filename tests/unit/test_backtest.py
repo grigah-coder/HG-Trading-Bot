@@ -618,8 +618,10 @@ class TestPeriodsPerYear:
         from trading_bot.config.settings import Settings
 
         settings = Settings(
-            alpaca_api_key="key",
-            alpaca_api_secret="secret",
+            mt5_login=12345,
+            mt5_password="password",
+            mt5_server="Demo-Server",
+            mt5_demo_only=True,
             risk_state_file="",
             indicator_timeframe="5 minutes",
         )

@@ -5,8 +5,8 @@ the :class:`Order` dataclass that tracks a single order through its life, and
 transition validation so an order can only move through states the broker
 actually permits.
 
-Statuses mirror :data:`trading_bot.broker.adapter.OPEN_STATES` and
-:data:`trading_bot.broker.adapter.TERMINAL_STATES` so the order manager can
+Statuses mirror :data:`trading_bot.order.lifecycle.OPEN_STATES` and
+:data:`trading_bot.order.lifecycle.TERMINAL_STATES` so the order manager can
 reconcile its in-memory view with the broker without ambiguity.
 """
 

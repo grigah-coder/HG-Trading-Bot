@@ -114,12 +114,12 @@ def _fetch_range(symbol: str, timeframe: int, start: datetime, end: datetime) ->
     bars = []
     for r in rates:
         bars.append({
-            "timestamp": datetime.fromtimestamp(int(r.time), tz=UTC).isoformat(),
-            "open": float(r.open),
-            "high": float(r.high),
-            "low": float(r.low),
-            "close": float(r.close),
-            "volume": float(r.tick_volume if r.tick_volume is not None else r.real_volume or 0),
+            "timestamp": datetime.fromtimestamp(int(r["time"]), tz=UTC).isoformat(),
+            "open": float(r["open"]),
+            "high": float(r["high"]),
+            "low": float(r["low"]),
+            "close": float(r["close"]),
+            "volume": float(r["tick_volume"] if r["tick_volume"] is not None else r["real_volume"] or 0),
         })
     bars.sort(key=lambda b: b["timestamp"])
     return bars
@@ -228,3 +228,5 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+

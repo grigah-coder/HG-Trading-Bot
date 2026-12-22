@@ -17,8 +17,9 @@ class _FakeMonitoring:
 
 def _settings() -> Settings:
     return Settings(
-        alpaca_api_key="key",
-        alpaca_api_secret="secret",
+        mt5_login=12345,
+        mt5_password="password",
+        mt5_server="Demo-Server",
         risk_state_file="",
         sleep_time="1M",
     )

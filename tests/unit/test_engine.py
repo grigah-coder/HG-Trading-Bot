@@ -16,12 +16,13 @@ from trading_bot.state import AppState
 
 def _make_settings(**overrides):
     data = dict(
-        alpaca_api_key="key",
-        alpaca_api_secret="secret",
-        alpaca_paper=True,
+        mt5_login=12345,
+        mt5_password="password",
+        mt5_server="Demo-Server",
+        mt5_demo_only=True,
         trading_mode="paper",
         live_trading_enabled=False,
-        watchlist=["AAPL"],
+        watchlist=["XAUUSD"],
         indicator_lookback=50,
         indicator_timeframe="5 minutes",
         risk_state_file="",
@@ -211,26 +212,27 @@ def test_engine_validation_paper_only():
     # Bypass pydantic construction validation to simulate a live-mode
     # settings object; engine.validate must reject it.
     settings = Settings.model_construct(
-        alpaca_api_key="key",
-        alpaca_api_secret="secret",
-        alpaca_paper=False,
+        mt5_login=12345,
+        mt5_password="password",
+        mt5_server="Demo-Server",
+        mt5_demo_only=False,
         trading_mode="live",
         live_trading_enabled=True,
-        watchlist=["AAPL"],
+        watchlist=["XAUUSD"],
         indicator_lookback=50,
         indicator_timeframe="5 minutes",
     )
     state = AppState()
     engine = TradingEngine(settings=settings, state=state)
-    with pytest.raises(ConfigurationError, match="paper trading"):
+    with pytest.raises(ConfigurationError, match="DEMO accounts only"):
         engine.validate()
 
 
 def test_engine_validation_missing_credentials():
-    settings = _make_settings(alpaca_api_key="", alpaca_api_secret="")
+    settings = _make_settings(mt5_login=0, mt5_password="", mt5_server="")
     state = AppState()
     engine = TradingEngine(settings=settings, state=state)
-    with pytest.raises(ConfigurationError, match="ALPACA_API_KEY"):
+    with pytest.raises(ConfigurationError, match="MT5_LOGIN"):
         engine.validate()
 
 

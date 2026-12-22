@@ -23,12 +23,13 @@ from trading_bot.state import AppState
 
 def _make_settings(**overrides: Any) -> Settings:
     values: Dict[str, Any] = dict(
-        alpaca_api_key="key",
-        alpaca_api_secret="secret",
-        alpaca_paper=True,
+        mt5_login=12345,
+        mt5_password="password",
+        mt5_server="Demo-Server",
+        mt5_demo_only=True,
         trading_mode="paper",
         live_trading_enabled=False,
-        watchlist=["AAPL"],
+        watchlist=["XAUUSD"],
         indicator_lookback=60,
         indicator_timeframe="5 minutes",
         position_size_pct=0.03,
@@ -334,8 +335,8 @@ class TestRunIteration:
     def test_validate_rejects_live_mode(self):
         with pytest.raises(ValueError):
             Settings(
-                alpaca_api_key="key", alpaca_api_secret="secret",
-                alpaca_paper=True,
+                mt5_login=12345, mt5_password="password", mt5_server="Demo-Server",
+                mt5_demo_only=True,
                 trading_mode="paper",
                 live_trading_enabled=True,  # live -> rejected
             )

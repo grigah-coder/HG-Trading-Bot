@@ -17,8 +17,6 @@ def test_defaults_are_paper_only():
     settings = Settings()
     assert settings.trading_mode == TradingMode.PAPER
     assert settings.live_trading_enabled is False
-    assert settings.alpaca_paper is True
-    assert settings.is_paper() is True
 
 
 def test_live_trading_enabled_is_rejected():
@@ -29,11 +27,6 @@ def test_live_trading_enabled_is_rejected():
 def test_trading_mode_live_is_rejected():
     with pytest.raises(ValueError, match="TRADING_MODE=live"):
         Settings(trading_mode=TradingMode.LIVE)
-
-
-def test_alpaca_paper_false_is_rejected():
-    with pytest.raises(ValueError, match="paper trading is required"):
-        Settings(alpaca_paper=False)
 
 
 def test_mt5_demo_only_defaults_true():
@@ -104,20 +97,18 @@ def test_pct_values_are_fractions_between_zero_and_one():
 
 def test_env_file_is_not_overwritten_by_existing_env(monkeypatch, tmp_path):
     env_file = tmp_path / ".env"
-    env_file.write_text("ALPACA_API_KEY=from_file\nALPACA_DATA_FEED=sip\n", encoding="utf-8")
-    monkeypatch.setenv("ALPACA_API_KEY", "from_env")
+    env_file.write_text("MT5_LOGIN=12345\nMT5_SYMBOL=EURUSD\n", encoding="utf-8")
+    monkeypatch.setenv("MT5_LOGIN", "99999")
     # Ensure the file value can load: delete any polluted env from prior tests.
-    monkeypatch.delenv("ALPACA_DATA_FEED", raising=False)
+    monkeypatch.delenv("MT5_SYMBOL", raising=False)
     applied = _load_dotenv(env_file)
-    assert "ALPACA_API_KEY" not in applied  # existing env wins
-    assert os.environ["ALPACA_API_KEY"] == "from_env"
+    assert "MT5_LOGIN" not in applied  # existing env wins
+    assert os.environ["MT5_LOGIN"] == "99999"
     # key not in env gets loaded from file
-    assert os.environ["ALPACA_DATA_FEED"] == "sip"
+    assert os.environ["MT5_SYMBOL"] == "EURUSD"
 
 
 def test_load_settings_uses_env(monkeypatch):
-    monkeypatch.setenv("ALPACA_API_KEY", "key123")
-    monkeypatch.setenv("ALPACA_API_SECRET", "secret456")
     monkeypatch.setenv("WATCHLIST", "AAPL,TSLA")
     monkeypatch.setenv("MAX_CONCURRENT_POSITIONS", "5")
     # Keep the test hermetic: do not inherit pct values from the host env.
@@ -125,26 +116,18 @@ def test_load_settings_uses_env(monkeypatch):
                 "STOP_LOSS_PCT", "TAKE_PROFIT_PCT"):
         monkeypatch.delenv(key, raising=False)
     settings = load_settings()
-    assert settings.alpaca_api_key == "key123"
-    assert settings.alpaca_api_secret == "secret456"
     assert settings.watchlist == ["AAPL", "TSLA"]
     assert settings.max_concurrent_positions == 5
 
 
 def test_load_settings_defaults_when_no_env(monkeypatch):
     # Clear relevant env
-    for k in ["ALPACA_API_KEY", "ALPACA_API_SECRET", "WATCHLIST",
+    for k in ["WATCHLIST",
               "STOP_LOSS_MIN_PCT", "STOP_LOSS_MAX_PCT",
               "STOP_LOSS_PCT", "TAKE_PROFIT_PCT"]:
         monkeypatch.delenv(k, raising=False)
     settings = load_settings()
-    assert settings.is_paper() is True
     assert settings.watchlist == ["XAUUSD"]
-
-
-def test_feed_validation():
-    with pytest.raises(ValueError, match="must be 'iex' or 'sip'"):
-        Settings(alpaca_data_feed="otc")
 
 
 def test_market_open_validation():
@@ -180,13 +163,9 @@ def test_load_settings_reads_explicit_tmp_env_file(monkeypatch, tmp_path):
     """An explicit env file is loaded without touching the repo ``.env``."""
     env_file = tmp_path / ".env"
     env_file.write_text(
-        "ALPACA_API_KEY=tmp-key\n"
-        "ALPACA_API_SECRET=tmp-secret\n"
         "MAX_CONCURRENT_POSITIONS=7\n",
         encoding="utf-8",
     )
-    monkeypatch.delenv("ALPACA_API_KEY", raising=False)
-    monkeypatch.delenv("ALPACA_API_SECRET", raising=False)
     monkeypatch.delenv("MAX_CONCURRENT_POSITIONS", raising=False)
     # The host shell may export legacy multiplier-style values; keep this
     # test independent of the ambient environment.
@@ -195,8 +174,6 @@ def test_load_settings_reads_explicit_tmp_env_file(monkeypatch, tmp_path):
         monkeypatch.delenv(key, raising=False)
 
     settings = load_settings(env_file=env_file)
-    assert settings.alpaca_api_key == "tmp-key"
-    assert settings.alpaca_api_secret == "tmp-secret"
     assert settings.max_concurrent_positions == 7
 
 

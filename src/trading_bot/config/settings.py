@@ -73,14 +73,6 @@ class Settings(BaseModel):
     """
 
     # ------------------------------------------------------------------
-    # Alpaca credentials
-    # ------------------------------------------------------------------
-    alpaca_api_key: str = Field(default="")
-    alpaca_api_secret: str = Field(default="")
-    alpaca_paper: bool = Field(default=True)
-    alpaca_data_feed: str = Field(default="iex")
-
-    # ------------------------------------------------------------------
     # MetaTrader5 credentials (DEMO accounts only)
     # ------------------------------------------------------------------
     mt5_login: int = Field(default=0)
@@ -190,14 +182,6 @@ class Settings(BaseModel):
     # ------------------------------------------------------------------
     # Validators
     # ------------------------------------------------------------------
-    @field_validator("alpaca_data_feed")
-    @classmethod
-    def _validate_feed(cls, value: str) -> str:
-        feed = value.strip().lower()
-        if feed not in {"iex", "sip"}:
-            raise ValueError(f"ALPACA_DATA_FEED must be 'iex' or 'sip', got {value!r}")
-        return feed
-
     @field_validator("market_open_time")
     @classmethod
     def _validate_market_open(cls, value: str) -> str:
@@ -213,8 +197,8 @@ class Settings(BaseModel):
         return f"{hour:02d}:{minute:02d}"
 
     @model_validator(mode="after")
-    def _enforce_paper_mode(self) -> "Settings":
-        """Enforce paper trading only; reject any attempt to enable live mode."""
+    def _enforce_mt5_demo_only(self) -> "Settings":
+        """Enforce MetaTrader5 DEMO-only trading; reject live accounts."""
         if self.live_trading_enabled:
             raise ValueError(
                 "LIVE_TRADING_ENABLED is true; live trading is disabled by design"
@@ -223,15 +207,6 @@ class Settings(BaseModel):
             raise ValueError(
                 "TRADING_MODE=live; live trading is disabled by design"
             )
-        if not self.alpaca_paper:
-            raise ValueError(
-                "ALPACA_PAPER is false; paper trading is required"
-            )
-        return self
-
-    @model_validator(mode="after")
-    def _enforce_mt5_demo_only(self) -> "Settings":
-        """Enforce MetaTrader5 DEMO-only trading; reject live accounts."""
         if not self.mt5_demo_only:
             raise ValueError(
                 "MT5_DEMO_ONLY is false; MetaTrader5 live trading is disabled "
@@ -246,23 +221,6 @@ class Settings(BaseModel):
                 "STOP_LOSS_MIN_PCT must not exceed STOP_LOSS_MAX_PCT"
             )
         return self
-
-    def alpaca_config(self) -> Dict[str, Any]:
-        """Return the Alpaca client configuration dict."""
-        return {
-            "api_key": self.alpaca_api_key,
-            "api_secret": self.alpaca_api_secret,
-            "paper": self.alpaca_paper,
-            "feed": self.alpaca_data_feed,
-        }
-
-    def is_paper(self) -> bool:
-        """True when the system is configured for paper trading."""
-        return (
-            self.trading_mode == TradingMode.PAPER
-            and not self.live_trading_enabled
-            and self.alpaca_paper
-        )
 
     def is_demo(self) -> bool:
         """True when the system is restricted to MetaTrader5 demo accounts."""
@@ -285,12 +243,6 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
     """
     _load_dotenv(env_file)
     return Settings(
-        alpaca_api_key=os.getenv("ALPACA_API_KEY", ""),
-        alpaca_api_secret=os.getenv("ALPACA_API_SECRET", ""),
-        alpaca_paper=os.getenv("ALPACA_PAPER", "true").strip().lower() in {
-            "1", "true", "yes", "y", "on",
-        },
-        alpaca_data_feed=os.getenv("ALPACA_DATA_FEED", "iex"),
         mt5_login=int(os.getenv("MT5_LOGIN", "0") or "0"),
         mt5_password=os.getenv("MT5_PASSWORD", ""),
         mt5_server=os.getenv("MT5_SERVER", ""),
