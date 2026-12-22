@@ -82,6 +82,8 @@ class Repository:
         self._ledger = TradeLedger(
             path=self.settings.trade_ledger_file,
             keep_days=90,
+            # Fills are dated in UTC, so "today" must be too.
+            clock=lambda: datetime.now(timezone.utc),
         )
 
     # ------------------------------------------------------------------
