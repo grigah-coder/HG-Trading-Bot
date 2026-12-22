@@ -71,6 +71,10 @@ class FakeMT5:
         self.closes: list[float] = [3592.0] * 60
         self.commission_per_lot = 0.0
         self.tick_age = 0
+        # Chart history that has not caught up with live prices: seconds
+        # behind, and how many requests until the terminal has synced it.
+        self.history_lag = 0
+        self.history_synced_after: int | None = None
         self.connected = False
         self.selected: set[str] = set()
         self.positions: list[SimpleNamespace] = []
@@ -137,7 +141,11 @@ class FakeMT5:
     def copy_rates_from_pos(self, symbol, _timeframe, start, count):
         if not self.connected or symbol not in self.selected:
             return None
-        now = self.server_time()
+        if self.history_lag and self.history_synced_after is not None:
+            self.history_synced_after -= 1
+            if self.history_synced_after < 0:
+                self.history_lag = 0
+        now = self.server_time() - self.history_lag
         forming = now - now % 300
         # ``closes`` are closed bars; the newest row is the forming bar.
         closes = [*self.closes, self.bid][-(start + count):]

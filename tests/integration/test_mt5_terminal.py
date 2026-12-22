@@ -29,6 +29,7 @@ def terminal(monkeypatch):
     fake = FakeMT5()
     monkeypatch.setattr("trading_bot.broker.mt5_adapter.mt5", fake)
     monkeypatch.setattr("trading_bot.data.mt5_provider.mt5", fake)
+    monkeypatch.setattr("trading_bot.data.mt5_provider._BAR_SYNC_INTERVAL", 0)
     # A weekday, so the suite also passes on weekends.
     monkeypatch.setattr(
         "trading_bot.data.mt5_provider.Mt5DataProvider.is_market_open",
@@ -106,6 +107,19 @@ def test_two_hour_old_price_from_a_utc_plus_2_server_is_stale(bot, terminal):
     summary = bot.step(CROSS_UP)
     assert any("stale" in e for e in summary["errors"])
     assert terminal.positions == []
+
+
+def test_no_trade_on_old_bars_even_when_the_price_is_live(bot, terminal):
+    terminal.history_lag = 2 * 3600
+    terminal.bid = 3650.0
+    summary = bot.step(CROSS_UP)
+    assert any("stale" in e for e in summary["errors"])
+    assert terminal.positions == []
+
+
+def test_bars_that_are_still_downloading_are_waited_for(bot, terminal):
+    terminal.history_lag, terminal.history_synced_after = 2 * 3600, 2
+    bot.buy()
 
 
 def test_bars_exclude_the_forming_bar_and_use_utc(bot, terminal):
