@@ -117,6 +117,30 @@ def test_no_trade_on_old_bars_even_when_the_price_is_live(bot, terminal):
     assert terminal.positions == []
 
 
+def test_screen_shows_when_the_bot_can_and_cannot_trade(bot, terminal, monkeypatch):
+    lines = []
+    for level in ("info", "warning"):
+        monkeypatch.setattr(
+            f"trading_bot.engine.logger.{level}",
+            lambda msg, *args: lines.append(msg % args),
+        )
+
+    def new_status():
+        lines.clear()
+        bot.step()
+        return [line for line in lines if line.startswith("Status:")]
+
+    assert "OK" in new_status()[0]
+    assert new_status() == []  # unchanged: not repeated every minute
+    terminal.history_lag = 2 * 3600
+    assert "stale" in new_status()[0]
+    assert new_status() == []
+    terminal.history_lag = 0
+    assert "OK" in new_status()[0]
+    repeats = [new_status() for _ in range(60)]
+    assert sum(map(len, repeats)) == 1  # hourly sign of life
+
+
 def test_bars_that_are_still_downloading_are_waited_for(bot, terminal):
     terminal.history_lag, terminal.history_synced_after = 2 * 3600, 2
     bot.buy()

@@ -34,6 +34,9 @@ from trading_bot.state import AppState
 
 logger = get_logger(__name__)
 
+# Repeat an unchanged status line after this many passes (hourly at 60 s).
+_STATUS_EVERY = 60
+
 # How far back to look for deals that happened while the bot was off.
 _DEAL_LOOKBACK = timedelta(days=30)
 # Overlap between two deal queries; duplicates are skipped by deal id.
@@ -157,6 +160,9 @@ class TradingEngine:
         # broker order id -> cumulative filled qty already processed
         self._processed_fills: Dict[str, float] = {}
         self._halt_reported = False
+        # Last status line logged, and the iteration it was logged on.
+        self._reported_status: Optional[str] = None
+        self._status_iteration = 0
         # Broker deals already recorded, and when they were last read.
         self._processed_deals: set[str] = set()
         self._deals_synced_at: Optional[datetime] = None
@@ -483,7 +489,28 @@ class TradingEngine:
                     recorder(message)
                 except Exception:  # noqa: BLE001
                     pass
+        self._report_status(summary["errors"])
         return summary
+
+    def _report_status(self, errors: List[str]) -> None:
+        """Log whether the bot can trade: on every change, then periodically.
+
+        Without this, a lost connection or old prices look the same on screen
+        as a healthy bot that is waiting for a signal.
+        """
+        status = "; ".join(errors)
+        due = self._iteration - self._status_iteration >= _STATUS_EVERY
+        if status == self._reported_status and not due:
+            return
+        self._reported_status = status
+        self._status_iteration = self._iteration
+        if status:
+            logger.warning("Status: problem on this pass: %s", status)
+        else:
+            logger.info(
+                "Status: OK, connected with live prices, watching %s",
+                ", ".join(self.settings.watchlist),
+            )
 
     def _alert(self, message: str, level: str = "error") -> None:
         """Forward an alert to monitoring; never let it break the loop."""
