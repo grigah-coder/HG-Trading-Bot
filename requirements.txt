@@ -1,0 +1,9 @@
+# Runtime dependencies for the trading bot.
+# Keep minimal. Pinned via `pip-compile` or loose lower bounds; versions are
+# resolved at install time. See requirements-dev.txt for dev/test tooling.
+alpaca-py>=0.45.0
+MetaTrader5
+pandas>=2.0
+python-dotenv>=1.0.0
+requests>=2.31
+tzdata>=2023.4
