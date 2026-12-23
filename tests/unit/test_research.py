@@ -148,3 +148,15 @@ def test_load_bars_csv_skips_bad_rows(tmp_path):
 
 def test_main_refuses_test_set():
     assert research.main(["--data", "data/xauusd_h1_test.csv"]) == 2
+
+
+def test_parser_help_renders(capsys):
+    """--help must render even with a literal % in a help string.
+
+    argparse %-formats help text, so a bare % needs escaping (%%); Python
+    3.14 validates help strings eagerly at add_argument time.
+    """
+    with pytest.raises(SystemExit) as excinfo:
+        research._parse_args(["--help"])
+    assert excinfo.value.code == 0
+    assert "fixed % stops" in capsys.readouterr().out

@@ -304,7 +304,9 @@ def _parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--htf-period", type=int, default=30)
     parser.add_argument("--long-only", action="store_true", help="Disable shorts (baseline).")
     parser.add_argument("--baseline", action="store_true",
-                        help="Original MA crossover: 10/30, fixed %, long-only, no HTF/ATR.")
+                        # %% renders as a single % in --help (argparse %-formats
+                        # help strings; Python 3.14 validates them eagerly).
+                        help="Original MA crossover: 10/30, fixed %% stops, long-only, no HTF/ATR.")
     parser.add_argument("--spread-usd", type=float, default=0.25, help="Full spread in price units.")
     parser.add_argument("--max-spread-pct", type=float, default=0.0)
     parser.add_argument("--slippage-pct", type=float, default=0.00005)
