@@ -49,11 +49,26 @@ class ServerClock:
         )
         self._last_tick: Optional[float] = None
         self._last_look: Optional[float] = None
+        self._saw_advancing = False
 
     @property
     def is_known(self) -> bool:
         """True once the server offset is configured or detected."""
         return self._offset is not None
+
+    @property
+    def tick_advancing(self) -> bool:
+        """True once a tick time has been seen to increase between looks.
+
+        Diagnostic only: a frozen tick means the market is closed or the
+        feed has stalled, so no offset can be learned from it.
+        """
+        return self._saw_advancing
+
+    @property
+    def last_tick_epoch(self) -> Optional[float]:
+        """The most recently observed tick time (broker-server epoch)."""
+        return self._last_tick
 
     @property
     def offset(self) -> timedelta:
@@ -68,7 +83,11 @@ class ServerClock:
         now = self._clock().timestamp()
         previous_tick, previous_look = self._last_tick, self._last_look
         self._last_tick, self._last_look = tick, now
-        if previous_tick is None or previous_look is None or tick <= previous_tick:
+        if previous_tick is None or previous_look is None:
+            return
+        if tick > previous_tick:
+            self._saw_advancing = True
+        if tick <= previous_tick:
             return
         # The tick arrived after the previous look, so its age is bounded.
         max_age = now - previous_look

@@ -292,7 +292,12 @@ the per-pass logs. Each scheduler pass logs its stages (set `LOG_LEVEL=DEBUG`
 for the per-bar detail):
 
 1. `Market data XAUUSD 5 minutes: N bars, latest=..., fresh=True` (DEBUG) —
-   or a `stale/missing` warning with the bar count.
+   or a `stale/missing` warning with the bar count. If the broker-server clock
+   cannot be learned, the warning says exactly why: MT5 returns no tick
+   (terminal offline/not logged in, or symbol not subscribed in Market Watch),
+   the latest tick is frozen (market closed or feed stalled), or ticks advance
+   but this PC's clock differs from true UTC by over ~2 minutes (re-sync
+   Windows time, or set `MT5_SERVER_UTC_OFFSET`).
 2. `Strategy ma_cross XAUUSD: HOLD (no crossover) fast=... slow=...` (DEBUG),
    `insufficient bars`, or the cross itself (INFO). `Strategy evaluated: 0
    signal(s) [HOLD (no crossover)]` (INFO) summarises every pass.
