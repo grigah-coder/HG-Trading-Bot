@@ -108,6 +108,11 @@ class Settings(BaseModel):
     indicator_lookback: int = Field(default=200, ge=1)
     # Bars requested by ``--backtest`` (20000 M5 bars is about 14 weeks).
     backtest_bars: int = Field(default=20000, ge=100)
+    # Commission charged by ``--backtest``, in account currency per lot per
+    # fill. MT5's symbol info has no commission, so on a commission account
+    # copy it from the broker's price list. ``None``: whatever the contract
+    # specification says, normally 0.
+    backtest_commission_per_lot: Optional[float] = Field(default=None, ge=0)
     # Dual-SMA crossover periods (baseline strategy).
     ma_fast_period: int = Field(default=10, ge=1)
     ma_slow_period: int = Field(default=30, ge=2)
@@ -350,6 +355,7 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         indicator_timeframe=os.getenv("INDICATOR_TIMEFRAME", "5 minutes"),
         indicator_lookback=int(os.getenv("INDICATOR_LOOKBACK", "200")),
         backtest_bars=int(os.getenv("BACKTEST_BARS", "20000")),
+        backtest_commission_per_lot=_env_optional_float("BACKTEST_COMMISSION_PER_LOT"),
         ma_fast_period=int(os.getenv("MA_FAST_PERIOD", "10")),
         ma_slow_period=int(os.getenv("MA_SLOW_PERIOD", "30")),
         allow_short=os.getenv("ALLOW_SHORT", "true").strip().lower() in {

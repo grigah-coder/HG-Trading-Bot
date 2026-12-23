@@ -118,7 +118,8 @@ python -m trading_bot --backtest
 The backtest uses the last `BACKTEST_BARS` closed bars from the terminal and
 includes the full cost model: spread and slippage on every fill, commission
 (per-lot and per-fill), swap including the triple-swap day, and the simulated
-daily loss limit on simulated time.
+daily loss limit on simulated time. MT5 does not report commission: on a
+commission account set `BACKTEST_COMMISSION_PER_LOT`, otherwise none is charged.
 
 ## Data export (Windows + MT5 terminal)
 
@@ -134,8 +135,9 @@ python scripts/dump_broker_specs.py # contract size, swap, commission -> docs/BR
 High-impact USD events come from the terminal itself (the Python MT5 package
 has no calendar API): compile `mql5/ExportUSDEvents.mq5` in MetaEditor, attach
 it to any chart, and it writes `USD_high_impact_events.csv`. Point
-`NEWS_EVENTS_FILE` at it; entries are then blocked around those events, and a
-missing/stale file blocks entries (fail closed).
+`NEWS_EVENTS_FILE` at it; entries are then blocked around those events. A
+missing or stale file, or one without any upcoming event, blocks all entries
+(fail closed). A new export is picked up without restarting the bot.
 
 ## Research harness
 
@@ -165,7 +167,8 @@ results and the buy-and-hold comparison.
   (`ALLOW_SHORT`, default `true`), one open trade at a time, flip = close
   then open. With `ALLOW_SHORT=false` a sell cross only closes a long and
   is ignored when flat — selling to close is never a short entry.
-* Optional higher-timeframe trend filter using **closed** HTF bars only.
+* Optional higher-timeframe trend filter using **closed** HTF bars only. It
+  refuses entries; an opposite cross still closes the held position.
 * Stops: ATR-based when `ATR_PERIOD > 0`, otherwise fixed percentages with a
   sanity band. Take-profit likewise.
 * Sizing by risk: quantity whose loss at the stop equals the risk budget,
@@ -183,7 +186,10 @@ results and the buy-and-hold comparison.
   rollover blackout, Friday-evening no-entry cut-off — the same data live and
   in backtests. Exits are never blocked by these filters.
 * Pending exits survive restarts (persisted to `PENDING_EXITS_FILE`); at
-  startup held positions are reviewed against the strategy's current state.
+  startup, and after bars that closed while the bot could not see prices, held
+  positions are reviewed against the strategy's current state.
+* A flip is sized after the loss of the position it closes, so both together
+  stay inside the daily budget.
 
 ## Verification status
 

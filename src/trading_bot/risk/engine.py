@@ -221,6 +221,11 @@ class RiskEngine:
         instrument = self._instrument(str(signal.get("symbol", "")))
         with self._lock:
             daily_loss_now = self._daily_loss_usd
+        # A position closed a moment ago may not be in the deal history yet;
+        # the trading engine passes its loss so it is reserved all the same.
+        daily_loss_now += max(
+            0.0, rules._as_float(account.get("unrecorded_loss_usd")),
+        )
         open_risk = self._open_risk_usd(positions, equity)
         qty, size_reason = rules.compute_position_size(
             signal, account, self.settings, instrument,

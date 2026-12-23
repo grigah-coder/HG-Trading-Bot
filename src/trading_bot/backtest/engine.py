@@ -36,7 +36,7 @@ from zoneinfo import ZoneInfo
 
 from trading_bot.backtest.metrics import summary_metrics
 from trading_bot.config.settings import Settings
-from trading_bot.data.events import is_friday_no_entry, is_rollover_blackout
+from trading_bot.data.events import is_entry_session_open
 from trading_bot.instrument import UNIT_INSTRUMENT, InstrumentSpec
 from trading_bot.logging_config import get_logger
 
@@ -152,6 +152,10 @@ class BacktestConfig:
     # bar price and sells pay -spread_pct, so a round trip pays the full
     # spread (2 * spread_pct) plus slippage on both sides.
     spread_pct: float = 0.0002
+    # Full spread in price units (e.g. 0.25 USD on gold). When set it replaces
+    # ``spread_pct``: brokers quote gold's spread in money, so a percentage
+    # fixed at one price misstates it once the price has moved.
+    spread_usd: Optional[float] = None
     # Swap overrides (signed USD per lot per night, MT5 convention);
     # ``None`` uses the instrument spec. Rollover weekday is Python
     # Mon=0..Sun=6; ``None`` uses the instrument spec.
@@ -483,10 +487,8 @@ class BacktestEngine:
             if bar is None:
                 continue
             base = float(bar.get("close", pos["entry_price"]))
-            exit_price = (
-                base * (1.0 - config.slippage_pct) * (1.0 - config.spread_pct)
-                if pos["side"] == "buy"
-                else base * (1.0 + config.slippage_pct) * (1.0 + config.spread_pct)
+            exit_price = self._protective_fill(
+                base, "sell" if pos["side"] == "buy" else "buy",
             )
             cash = self._close_position(
                 result, positions, symbol, exit_price, max_len - 1, bar, cash,
@@ -544,6 +546,13 @@ class BacktestEngine:
         if pos_side is not None and pos_side == signal_dir:
             result.signals_ignored += 1
             return []
+
+        if signal.get("exit_only"):
+            # Trend filter refused the entry; the exit is still honoured.
+            if pos is None:
+                result.signals_ignored += 1
+                return []
+            return [_exit_action("exit")]
 
         opens_new = pos is None or pos_side != signal_dir
         if side == "sell" and not allow_short and pos is None:
@@ -615,6 +624,11 @@ class BacktestEngine:
             )
             self._record_daily_loss(getattr(self, '_active_risk', None), result, cash, positions, {symbol: bar}, bar=bar)
             pos = None
+            if kind != "exit" and result.trades[-1].realised_pl < 0:
+                # The loss just taken uses up daily budget: size the new
+                # side again, as the live engine does after its close.
+                action = self._resized(action, result, positions, bar, cash)
+                kind = action["kind"]
         if kind == "exit" or pos is not None:
             return cash
         if side == "sell" and not allow_short:
@@ -683,6 +697,32 @@ class BacktestEngine:
         )
         return cash
 
+    def _resized(
+        self,
+        action: Dict[str, Any],
+        result: BacktestResult,
+        positions: Dict[str, Dict[str, Any]],
+        bar: Dict[str, Any],
+        cash: float,
+    ) -> Dict[str, Any]:
+        """Re-assess a flip's entry after its losing exit was recorded."""
+        equity = cash + self._position_value(positions, {action["symbol"]: bar})
+        account = {
+            "equity": equity, "cash": cash, "status": "active",
+            "account_blocked": False, "trading_blocked": False,
+        }
+        try:
+            decision = self._active_risk.assess(
+                action["signal"], account, list(positions.values()),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Risk assessment failed: %s", exc)
+            decision = {"approved": False}
+        if decision.get("approved"):
+            return {**action, "decision": decision}
+        result.signals_rejected += 1
+        return {**action, "kind": "exit"}
+
     def _entry_filter_blocks(self, bar: Dict[str, Any]) -> bool:
         """Return True when news/spread/rollover/weekend filters block an entry."""
         config = self.config
@@ -703,7 +743,7 @@ class BacktestEngine:
                         return True
                 except (TypeError, ValueError):
                     pass
-            elif 2.0 * config.spread_pct > max_spread:
+            elif 2.0 * self._half_spread(close or 0.0) > max_spread:
                 return True
         settings = self.settings
         if settings is None or not getattr(settings, "time_filter_enabled", True):
@@ -716,16 +756,11 @@ class BacktestEngine:
         except Exception:  # noqa: BLE001
             tz = timezone.utc
         local = moment.astimezone(tz)
-        if local.weekday() >= 5:
-            return True
-        if is_friday_no_entry(
-            local, _parse_hhmm(getattr(settings, "friday_no_entry_time", "17:00"), 17, 0),
-        ):
-            return True
-        return is_rollover_blackout(
+        return not is_entry_session_open(
             local,
-            _parse_hhmm(getattr(settings, "rollover_time", "17:00"), 17, 0),
-            int(getattr(settings, "rollover_blackout_minutes", 0) or 0),
+            friday_cutoff=_parse_hhmm(getattr(settings, "friday_no_entry_time", "17:00"), 17, 0),
+            rollover=_parse_hhmm(getattr(settings, "rollover_time", "17:00"), 17, 0),
+            blackout_minutes=int(getattr(settings, "rollover_blackout_minutes", 0) or 0),
         )
 
     def _record_daily_loss(
@@ -837,21 +872,22 @@ class BacktestEngine:
             return None
         if base <= 0:
             return None
-        config = self.config
-        if side == "buy":
-            return base * (1.0 + config.slippage_pct) * (
-                1.0 + config.spread_pct
-            )
-        return base * (1.0 - config.slippage_pct) * (
-            1.0 - config.spread_pct
-        )
+        return self._protective_fill(base, side)
+
+    def _half_spread(self, base: float) -> float:
+        """Half of the spread as a fraction of ``base``."""
+        spread_usd = self.config.spread_usd
+        if spread_usd is None:
+            return self.config.spread_pct
+        return spread_usd / 2.0 / base if base > 0 else 0.0
 
     def _protective_fill(self, base: float, exit_side: str) -> float:
         """Adjust a protective level/open for spread and slippage."""
-        config = self.config
+        slippage = self.config.slippage_pct
+        half_spread = self._half_spread(base)
         if exit_side == "buy":  # covering a short
-            return base * (1.0 + config.slippage_pct) * (1.0 + config.spread_pct)
-        return base * (1.0 - config.slippage_pct) * (1.0 - config.spread_pct)
+            return base * (1.0 + slippage) * (1.0 + half_spread)
+        return base * (1.0 - slippage) * (1.0 - half_spread)
 
     def _protective_exit(
         self, pos: Dict[str, Any], bar: Dict[str, Any],

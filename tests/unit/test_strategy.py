@@ -230,3 +230,24 @@ class TestStrategyBase:
         strat = Strategy()
         with pytest.raises(NotImplementedError):
             strat.generate_signals({"AAPL": []})
+
+
+def test_trend_filter_blocks_the_entry_but_keeps_the_exit():
+    """A cross against the higher timeframe is emitted as exit-only."""
+    start = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    closes = [*[100.0 + i * 0.1 for i in range(59)], 60.0]
+    bars = [
+        {"timestamp": (start + timedelta(minutes=5 * i)).isoformat(), "close": c}
+        for i, c in enumerate(closes)
+    ]
+    up = [
+        {"timestamp": (start - timedelta(hours=40 - i)).isoformat(), "close": 50.0 + i}
+        for i in range(40)
+    ]
+    down = [{**bar, "close": 200.0 - bar["close"]} for bar in up]
+    for trend, exit_only in ((up, True), (down, False)):
+        strategy = MovingAverageCrossStrategy(
+            htf_timeframe="1 hour", htf_bars={"XAUUSD": trend},
+        )
+        (signal,) = strategy.generate_signals({"XAUUSD": bars})
+        assert (signal["side"], signal["exit_only"]) == ("sell", exit_only)

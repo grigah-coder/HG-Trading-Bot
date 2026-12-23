@@ -195,6 +195,10 @@ class TradingEngine:
         # Broker deals already recorded, and when they were last read.
         self._processed_deals: set[str] = set()
         self._deals_synced_at: Optional[datetime] = None
+        # Positions whose closing deal has been recorded.
+        self._recorded_exits: set[int] = set()
+        # symbol -> timestamp of the last bar the strategy evaluated.
+        self._evaluated_bars: Dict[str, str] = {}
         # Deal ids already reported to Telegram, persisted across restarts
         # (``telegram_state_file``) so a restart/backfill cannot resend.
         self._constructed_at = datetime.now(timezone.utc)
@@ -221,11 +225,9 @@ class TradingEngine:
         self._load_pending_exits()
         # High-impact USD news calendar (CSV from the MQL5 calendar export;
         # the Python MT5 package has no calendar API).
-        self._news_calendar = UsdEventCalendar.load(
-            str(getattr(settings, "news_events_file", "") or ""),
-            before_minutes=int(getattr(settings, "news_blackout_before_minutes", 15) or 0),
-            after_minutes=int(getattr(settings, "news_blackout_after_minutes", 30) or 0),
-        )
+        self._news_calendar: Optional[UsdEventCalendar] = None
+        self._news_mtime: Optional[float] = None
+        self._load_news_calendar()
 
     # ------------------------------------------------------------------
     # Initialization / validation
@@ -328,6 +330,8 @@ class TradingEngine:
                 self._last_signal_result = "not evaluated (no market data)"
                 return self._finish(summary)
 
+            self._review_after_missed_bars(bars, summary)
+
             # 2. Strategy -> signals
             signals: List[Dict[str, Any]] = []
             if self.strategy is not None:
@@ -408,6 +412,9 @@ class TradingEngine:
                     )
                     if not closed_ok or not allow_short or not entries_allowed:
                         continue
+                    account = self._account_after_close(
+                        account, held, "sell", summary,
+                    )
                     # fall through: open the short in the same pass
                 elif side == "buy" and held_short:
                     self._add_pending_exit(symbol_u, "buy")
@@ -419,6 +426,9 @@ class TradingEngine:
                     )
                     if not closed_ok or not entries_allowed:
                         continue
+                    account = self._account_after_close(
+                        account, held, "buy", summary,
+                    )
                     # fall through: open the long in the same pass
                 elif side == "sell" and held_short:
                     self._discard_pending_exit(symbol_u, "sell")
@@ -434,6 +444,12 @@ class TradingEngine:
                     )
                     continue
                 self._discard_pending_exit(symbol_u, side)
+                if signal.get("exit_only"):
+                    logger.info(
+                        "No %s entry for %s: against the higher-timeframe trend",
+                        side, symbol_u,
+                    )
+                    continue
                 if not entries_allowed:
                     summary["entries_blocked"] += 1
                     logger.debug(
@@ -706,7 +722,7 @@ class TradingEngine:
             for s in signals
         }
         retries = [
-            {"symbol": symbol, "side": side}
+            {"symbol": symbol, "side": side, "exit_only": True}
             for symbol, side in sorted(self._pending_exits)
             if symbol in fresh and (symbol, side) not in signalled
         ]
@@ -859,12 +875,20 @@ class TradingEngine:
         settings = self.settings
         news_file = str(getattr(settings, "news_events_file", "") or "")
         if news_file:
+            self._load_news_calendar()
             if self._news_calendar is None:
                 return "USD news calendar unavailable (run ExportUSDEvents.mq5)"
             if not events_file_is_fresh(news_file):
                 return "USD news calendar is stale (re-run ExportUSDEvents.mq5)"
-            if self._news_calendar.in_blackout(datetime.now(timezone.utc)):
+            now = datetime.now(timezone.utc)
+            if self._news_calendar.in_blackout(now):
                 return "high-impact USD news window"
+            # An unreadable or outdated export must not look like "no news".
+            if self._news_calendar.next_event_after(now) is None:
+                return (
+                    "USD news calendar has no upcoming events "
+                    "(re-run ExportUSDEvents.mq5 with a later ToDate)"
+                )
         max_spread_pct = float(getattr(settings, "max_spread_pct", 0.0) or 0.0)
         if max_spread_pct > 0 and self.data_provider is not None:
             quote = None
@@ -884,6 +908,85 @@ class TradingEngine:
                     return f"spread too wide ({ask_f - bid_f:.2f})"
         return None
 
+    def _load_news_calendar(self) -> None:
+        """Load the events file, and again whenever it is exported anew."""
+        path = str(getattr(self.settings, "news_events_file", "") or "")
+        if not path:
+            return
+        try:
+            mtime: Optional[float] = os.path.getmtime(path)
+        except OSError:
+            mtime = None
+        if mtime is not None and mtime == self._news_mtime:
+            return
+        self._news_mtime = mtime
+        self._news_calendar = UsdEventCalendar.load(
+            path,
+            before_minutes=int(getattr(self.settings, "news_blackout_before_minutes", 15) or 0),
+            after_minutes=int(getattr(self.settings, "news_blackout_after_minutes", 30) or 0),
+        )
+
+    def _account_after_close(
+        self,
+        account: Dict[str, Any],
+        closed: List[Dict[str, Any]],
+        side: str,
+        summary: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Account state for sizing a flip, with the closing loss counted.
+
+        Deals are read again so the loss just taken reduces today's budget
+        before the new side is sized. If the broker has not published the
+        closing deal yet, the position's last known loss is reserved instead.
+        """
+        self._sync_deals(summary)
+        unrecorded = 0.0
+        for position in closed:
+            position_id = int(
+                position.get("identifier") or position.get("ticket") or 0
+            )
+            if position_id and position_id in self._recorded_exits:
+                continue
+            result = float(position.get("unrealized_pl") or 0.0) + float(
+                position.get("swap") or 0.0
+            )
+            unrecorded += max(0.0, -result)
+        if unrecorded <= 0:
+            return account
+        logger.info(
+            "Reserving $%.2f for the %s flip: closing deal not in history yet",
+            unrecorded, side,
+        )
+        return {
+            **account,
+            "unrecorded_loss_usd": unrecorded + float(
+                account.get("unrecorded_loss_usd") or 0.0
+            ),
+        }
+
+    def _review_after_missed_bars(
+        self, bars: Dict[str, List[Dict[str, Any]]], summary: Dict[str, Any],
+    ) -> None:
+        """Review open positions when closed bars went by without a look.
+
+        The strategy only reports a cross on the newest closed bar. After a
+        lost connection or stale prices a cross may lie further back, and the
+        position would stay open against the trend until the next one.
+        """
+        missed: Dict[str, List[Dict[str, Any]]] = {}
+        for symbol, symbol_bars in bars.items():
+            stamps = [str(bar.get("timestamp", "")) for bar in symbol_bars[-2:]]
+            previous = self._evaluated_bars.get(symbol)
+            if previous is not None and previous not in stamps:
+                missed[symbol] = symbol_bars
+            self._evaluated_bars[symbol] = stamps[-1]
+        if missed:
+            logger.warning(
+                "Bars closed unseen for %s; reviewing open positions",
+                ", ".join(missed),
+            )
+            self._review_positions(missed, summary)
+
     def _review_positions_at_startup(self) -> None:
         """Close or keep open positions per current strategy state.
 
@@ -894,12 +997,19 @@ class TradingEngine:
         """
         if self.broker_adapter is None or self.strategy is None:
             return
-        desired_fn = getattr(self.strategy, "desired_side", None)
-        if not callable(desired_fn):
+        if not callable(getattr(self.strategy, "desired_side", None)):
             return
         summary: Dict[str, Any] = {"errors": []}
         bars = self._load_bars(summary)
-        if not bars:
+        if bars:
+            self._review_positions(bars, summary)
+
+    def _review_positions(
+        self, bars: Dict[str, List[Dict[str, Any]]], summary: Dict[str, Any],
+    ) -> None:
+        """Queue exits for positions held against the current MA state."""
+        desired_fn = getattr(self.strategy, "desired_side", None)
+        if not callable(desired_fn):
             return
         positions = self._fetch_positions(summary)
         if not positions:
@@ -911,20 +1021,20 @@ class TradingEngine:
             try:
                 desired = desired_fn(bars[symbol])
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Startup review failed for %s: %s", symbol, exc)
+                logger.warning("Position review failed for %s: %s", symbol, exc)
                 continue
             is_short = str(position.get("side", "long")).lower() == "short"
             if desired == "sell" and not is_short:
                 self._add_pending_exit(symbol, "sell")
                 logger.warning(
-                    "Startup review: %s is long but trend is down; "
-                    "closing on the first pass", symbol,
+                    "Position review: %s is long but trend is down; closing",
+                    symbol,
                 )
             elif desired == "buy" and is_short:
                 self._add_pending_exit(symbol, "buy")
                 logger.warning(
-                    "Startup review: %s is short but trend is up; "
-                    "closing on the first pass", symbol,
+                    "Position review: %s is short but trend is up; closing",
+                    symbol,
                 )
             elif desired == "buy" and not is_short:
                 self._discard_pending_exit(symbol, "sell")
@@ -1487,6 +1597,7 @@ class TradingEngine:
                 -deal["net"], when=deal["time"], ref=deal["deal_id"],
             )
         if deal["is_exit"]:
+            self._recorded_exits.add(int(deal["position_id"]))
             logger.info(
                 "Position %s closed at %.2f, result %.2f",
                 deal["position_id"], deal["price"], deal["net"],

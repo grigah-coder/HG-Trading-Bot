@@ -160,3 +160,25 @@ def test_parser_help_renders(capsys):
         research._parse_args(["--help"])
     assert excinfo.value.code == 0
     assert "fixed % stops" in capsys.readouterr().out
+
+
+def test_spread_stays_constant_in_money_when_the_price_moves():
+    """A $0.25 spread costs $0.25 at any price, not a share of the first one."""
+    config = research.BacktestConfig(slippage_pct=0.0, spread_usd=0.25)
+    engine = research.BacktestEngine(config=config)
+    for price in (1200.0, 3900.0):
+        bar = {"open": price}
+        ask = engine._market_fill_price(bar, "buy")
+        bid = engine._market_fill_price(bar, "sell")
+        assert ask - bid == pytest.approx(0.25)
+
+
+def test_account_too_small_to_trade_is_explained(capsys):
+    bars = _bars()
+    for bar in bars:
+        for key in ("open", "high", "low", "close"):
+            bar[key] += 1600.0
+    report = _run(bars, capital=10_000.0)
+    assert report["trade_count"] == 0
+    assert "raise --capital" in report["warning"]
+    assert "WARNING" in capsys.readouterr().err

@@ -33,6 +33,10 @@ def _parse_ts(value: object) -> Optional[datetime]:
         return None
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
+    # MQL5's TimeToString writes dates as 2026.12.23, which ISO parsing rejects.
+    date, separator, rest = text.partition(" ")
+    if date.count(".") == 2:
+        text = date.replace(".", "-") + separator + rest
     try:
         moment = datetime.fromisoformat(text)
     except ValueError:
@@ -72,7 +76,8 @@ class UsdEventCalendar:
         with open(path, newline="", encoding="utf-8") as handle:
             sample = handle.read(4096)
             handle.seek(0)
-            delimiter = "\t" if "\t" in sample.splitlines()[:1] else ","
+            header = (sample.splitlines() or [""])[0]
+            delimiter = "\t" if "\t" in header else ","
             reader = csv.DictReader(handle, delimiter=delimiter)
             for row in reader:
                 impact = str(row.get("impact") or "high").strip().lower()
@@ -150,6 +155,31 @@ def is_friday_no_entry(
     return (
         moment_market_local.weekday() == 4
         and moment_market_local.time() >= friday_cutoff
+    )
+
+
+def is_entry_session_open(
+    moment_market_local: datetime,
+    *,
+    friday_cutoff: time,
+    rollover: time,
+    blackout_minutes: int,
+    sunday_open: time = time(18, 0),
+) -> bool:
+    """Return True when the weekly session and rollover allow a new entry.
+
+    The live data provider and the backtester both use this rule, so they
+    cannot drift apart. Exits are never gated by it.
+    """
+    weekday = moment_market_local.weekday()
+    if weekday == 5:
+        return False
+    if weekday == 6 and moment_market_local.time() < sunday_open:
+        return False
+    if is_friday_no_entry(moment_market_local, friday_cutoff):
+        return False
+    return not is_rollover_blackout(
+        moment_market_local, rollover, blackout_minutes,
     )
 
 

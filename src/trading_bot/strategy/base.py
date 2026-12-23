@@ -54,6 +54,8 @@ class Signal:
     strategy_name: str = "unknown"
     strength: float = 1.0
     metadata: Dict[str, Any] = field(default_factory=dict)
+    # True: may close an opposite position but must not open a new one.
+    exit_only: bool = False
 
     def __post_init__(self) -> None:
         """Validate and normalize the signal fields."""
@@ -87,6 +89,7 @@ class Signal:
             "strategy_name": self.strategy_name,
             "strength": self.strength,
             "metadata": dict(self.metadata),
+            "exit_only": self.exit_only,
         }
 
 
@@ -155,6 +158,7 @@ class Strategy:
         signal_id: Optional[str] = None,
         strength: float = 1.0,
         metadata: Optional[Dict[str, Any]] = None,
+        exit_only: bool = False,
     ) -> Signal:
         return Signal(
             symbol=str(symbol).upper(),
@@ -168,4 +172,5 @@ class Strategy:
             strategy_name=self.name,
             strength=strength,
             metadata=dict(metadata or {}),
+            exit_only=exit_only,
         )
