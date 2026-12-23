@@ -310,11 +310,7 @@ class Mt5DataProvider:
         try:
             tick = self._get_latest_tick(symbol)
             if not self.server_clock.is_known:
-                logger.warning(
-                    "No live tick for %s yet, so the broker clock is unknown; "
-                    "treating data as stale (normal while the market is closed)",
-                    symbol,
-                )
+                logger.warning("%s", self._clock_unknown_reason(symbol, tick))
             elif tick is not None and tick.get("timestamp"):
                 bar_ts = datetime.fromisoformat(tick["timestamp"])
                 if bar_ts.tzinfo is None:
@@ -328,6 +324,47 @@ class Mt5DataProvider:
 
         self._freshness_cache.set(cache_key, fresh)
         return fresh
+
+    def _clock_unknown_reason(
+        self, symbol: str, tick: Optional[dict[str, Any]],
+    ) -> str:
+        """Explain, precisely, why the broker-server clock is unknown.
+
+        The three causes need three different remedies (terminal/feed,
+        closed market, PC clock skew), so the log must tell them apart
+        instead of always blaming a missing tick.
+        """
+        clock = self.server_clock
+        epoch = clock.last_tick_epoch
+        if tick is None:
+            return (
+                f"MT5 returns no tick for {symbol}: the terminal may be "
+                "offline or not logged in, or the symbol is not subscribed "
+                "(open Market Watch and select it). Broker clock unknown; "
+                "treating data as stale"
+            )
+        if not epoch:
+            return (
+                f"The latest {symbol} tick carries no timestamp, so the "
+                "broker clock cannot be learned; treating data as stale"
+            )
+        shown = datetime.fromtimestamp(
+            epoch, tz=timezone.utc,
+        ).isoformat(timespec="seconds")
+        if not clock.tick_advancing:
+            return (
+                f"Latest {symbol} tick is frozen at broker-server time "
+                f"{shown} (market closed or price feed stalled); broker "
+                "clock unknown until the tick advances. Treating data as "
+                "stale — no trades on a closed market"
+            )
+        return (
+            f"{symbol} ticks are advancing (latest broker-server time "
+            f"{shown}) but the broker clock offset cannot be resolved: "
+            "this PC's clock likely differs from true UTC by more than "
+            "2 minutes — check Windows time synchronisation, or set "
+            "MT5_SERVER_UTC_OFFSET in .env. Treating data as stale"
+        )
 
     # ------------------------------------------------------------------
     # Internals

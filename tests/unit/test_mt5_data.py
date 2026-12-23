@@ -4,6 +4,7 @@ No live MT5 terminal or credentials are used; the ``mt5`` module is mocked.
 The provider clock is fixed so timestamp/freshness assertions are deterministic.
 """
 
+import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -14,6 +15,7 @@ import pytest
 from trading_bot.config.settings import Settings
 from trading_bot.data.mt5_provider import Mt5DataProvider
 from trading_bot.exceptions import MarketDataError
+from trading_bot.mt5_time import ServerClock
 
 
 # ---------------------------------------------------------------------------
@@ -208,6 +210,76 @@ def test_is_data_fresh_stale():
     with patch("trading_bot.data.mt5_provider.mt5", new=fake_mt):
         provider = Mt5DataProvider(_make_settings(), clock=clock)
         assert provider.is_data_fresh("XAUUSD", max_age_minutes=5.0) is False
+
+
+def _unresolved_provider(fake_mt, clock):
+    """Provider whose broker clock offset must be detected from ticks."""
+    return Mt5DataProvider(
+        _make_settings(mt5_server_utc_offset=None), clock=clock,
+    )
+
+
+def test_unknown_clock_no_tick_is_reported_precisely(caplog):
+    fake_mt = _build_fake_mt()  # symbol_info_tick -> None
+    with patch("trading_bot.data.mt5_provider.mt5", new=fake_mt):
+        provider = _unresolved_provider(fake_mt, _fixed_clock())
+        with caplog.at_level(
+            logging.WARNING, logger="trading_bot.data.mt5_provider",
+        ):
+            assert provider.is_data_fresh("XAUUSD") is False
+    assert "returns no tick for XAUUSD" in caplog.text
+    assert "Market Watch" in caplog.text
+
+
+def test_unknown_clock_frozen_tick_is_reported_precisely(caplog):
+    fake_mt = _build_fake_mt()
+    frozen = _fixed_clock()() - timedelta(hours=3)
+    fake_mt.symbol_info_tick.return_value = _tick(ts=frozen)
+    with patch("trading_bot.data.mt5_provider.mt5", new=fake_mt):
+        provider = _unresolved_provider(fake_mt, _fixed_clock())
+        provider._get_latest_tick("XAUUSD")
+        provider._get_latest_tick("XAUUSD")  # same tick: never advances
+        with caplog.at_level(
+            logging.WARNING, logger="trading_bot.data.mt5_provider",
+        ):
+            assert provider.is_data_fresh("XAUUSD") is False
+    assert "frozen at broker-server time" in caplog.text
+    assert "market closed or price feed stalled" in caplog.text
+
+
+def test_unknown_clock_advancing_ticks_blame_pc_clock_skew(caplog):
+    fake_mt = _build_fake_mt()
+    base = _fixed_clock()()
+    # Advancing ticks, but 10 minutes of residual skew: the offset stays
+    # unresolved (detection tolerates only ~2 minutes of PC clock error).
+    start = base + timedelta(hours=2, minutes=10)
+    fake_mt.symbol_info_tick.side_effect = [
+        _tick(ts=start + timedelta(seconds=i)) for i in range(4)
+    ]
+    with patch("trading_bot.data.mt5_provider.mt5", new=fake_mt):
+        provider = _unresolved_provider(fake_mt, _fixed_clock())
+        provider._get_latest_tick("XAUUSD")
+        provider._get_latest_tick("XAUUSD")
+        assert provider.server_clock.tick_advancing is True
+        assert provider.server_clock.is_known is False
+        with caplog.at_level(
+            logging.WARNING, logger="trading_bot.data.mt5_provider",
+        ):
+            assert provider.is_data_fresh("XAUUSD") is False
+    assert "ticks are advancing" in caplog.text
+    assert "MT5_SERVER_UTC_OFFSET" in caplog.text
+
+
+def test_server_clock_tracks_tick_advancement():
+    clock = ServerClock()
+    assert clock.tick_advancing is False
+    assert clock.last_tick_epoch is None
+    clock.observe(1_700_000_100.0)
+    clock.observe(1_700_000_100.0)  # frozen
+    assert clock.tick_advancing is False
+    clock.observe(1_700_000_105.0)  # advanced
+    assert clock.tick_advancing is True
+    assert clock.last_tick_epoch == 1_700_000_105.0
 
 
 # ---------------------------------------------------------------------------
