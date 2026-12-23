@@ -348,9 +348,11 @@ class Mt5DataProvider:
                 f"The latest {symbol} tick carries no timestamp, so the "
                 "broker clock cannot be learned; treating data as stale"
             )
+        # The epoch is broker-server wall time; printing it naive (no UTC
+        # suffix) avoids implying a UTC conversion we cannot make yet.
         shown = datetime.fromtimestamp(
             epoch, tz=timezone.utc,
-        ).isoformat(timespec="seconds")
+        ).replace(tzinfo=None).isoformat(timespec="seconds")
         if not clock.tick_advancing:
             return (
                 f"Latest {symbol} tick is frozen at broker-server time "
