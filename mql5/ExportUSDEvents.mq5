@@ -101,14 +101,18 @@ string Clean(string text)
 void OnStart()
   {
    Print("=== ExportUSDEvents.mq5 ===");
-   Print("Terminal build: ", TerminalInfoString(TERMINAL_BUILD));
+   Print("Terminal build: ", TerminalInfoInteger(TERMINAL_BUILD));
    Print("Terminal name:  ", TerminalInfoString(TERMINAL_NAME));
 
    // ---- Server-time sanity check (sign matters) ----
    // offset = server_now - UTC_now. Compare with the configured rule
    // evaluated at server_now; warn loudly on a mismatch.
-   long actual_offset = (long)(TimeCurrent() - TimeGMT());
-   long expected_now  = ServerOffsetSeconds(TimeCurrent());
+   // TimeCurrent() is the time of the last tick, so it lags the clock, and
+   // by hours on a closed market. TimeTradeServer() keeps running; rounding
+   // to half an hour removes the remaining seconds of clock difference.
+   datetime server_now = TimeTradeServer();
+   long actual_offset  = (long)MathRound((double)(server_now - TimeGMT()) / 1800.0) * 1800;
+   long expected_now   = ServerOffsetSeconds(server_now);
    Print("Server offset from UTC now: actual ", actual_offset / 3600.0,
          "h, configured rule ", expected_now / 3600.0, "h");
    if(actual_offset != expected_now)
