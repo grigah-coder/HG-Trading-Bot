@@ -245,6 +245,28 @@ class Mt5BrokerAdapter:
         volume_max = _as_float(getattr(info, "volume_max", None))
         if min(value, volume_min, volume_step, volume_max) <= 0:
             raise BrokerError(f"incomplete contract specification for {name}")
+        # Swap (deposit currency per lot per night, signed) and commission.
+        swap_long = _as_float(getattr(info, "swap_long", None))
+        swap_short = _as_float(getattr(info, "swap_short", None))
+        rollover_mt5 = getattr(info, "swap_rollover3days", None)
+        try:
+            # MT5 counts 0=Sunday..6=Saturday; convert to Python Mon=0.
+            rollover_weekday = (int(float(rollover_mt5)) - 1) % 7  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            rollover_weekday = 2  # Wednesday
+        commission = _as_float(getattr(info, "trade_commission", None))
+        commission_type = int(
+            _as_float(getattr(info, "trade_commission_type", None))
+        )
+        commission_per_lot = 0.0
+        commission_per_fill = 0.0
+        if commission > 0:
+            if commission_type in (1, 2):
+                commission_per_lot = commission
+            elif commission_type == 3 and volume_min > 0:
+                commission_per_lot = commission / volume_min
+            elif commission_type == 4:
+                commission_per_fill = commission
         return InstrumentSpec(
             symbol=self._symbol if name == self._broker_symbol else name,
             value_per_lot=value,
@@ -256,13 +278,18 @@ class Mt5BrokerAdapter:
                 _as_float(getattr(info, "spread", None))
                 * _as_float(getattr(info, "point", None))
             ),
+            swap_long=swap_long,
+            swap_short=swap_short,
+            swap_rollover_weekday=rollover_weekday,
+            commission_per_lot=commission_per_lot,
+            commission_per_fill=commission_per_fill,
         )
 
     # ------------------------------------------------------------------
     # BrokerAdapter protocol
     # ------------------------------------------------------------------
     def is_connected(self) -> bool:
-        """True when the MT5 terminal is connected and logged in."""
+        """Return True when the MT5 terminal is connected and logged in."""
         try:
             info = mt5.terminal_info()
             return info is not None and bool(getattr(info, "connected", True))
@@ -274,7 +301,7 @@ class Mt5BrokerAdapter:
         try:
             info = mt5.account_info()
         except Exception as exc:  # noqa: BLE001
-            raise _mt5_error(exc, "get_account")
+            raise _mt5_error(exc, "get_account") from exc
         if info is None:
             return None
         return self._normalize_account(info)
@@ -304,7 +331,7 @@ class Mt5BrokerAdapter:
         try:
             raw = mt5.positions_get(symbol=self._mt5_name(symbol))
         except Exception as exc:  # noqa: BLE001
-            raise _mt5_error(exc, "get_positions")
+            raise _mt5_error(exc, "get_positions") from exc
         return self._rows(raw, "get_positions")
 
     def _is_own(self, item: Any) -> bool:
@@ -344,7 +371,7 @@ class Mt5BrokerAdapter:
                 since - margin, datetime.now(timezone.utc) + margin,
             )
         except Exception as exc:  # noqa: BLE001
-            raise _mt5_error(exc, "get_deals")
+            raise _mt5_error(exc, "get_deals") from exc
         trades = [
             d for d in self._rows(raw, "get_deals")
             if str(getattr(d, "symbol", "")) == self._broker_symbol
@@ -416,7 +443,7 @@ class Mt5BrokerAdapter:
         try:
             raw = mt5.orders_get(symbol=self._broker_symbol)
         except Exception as exc:  # noqa: BLE001
-            raise _mt5_error(exc, "get_orders")
+            raise _mt5_error(exc, "get_orders") from exc
         orders = [
             self._normalize_order(o)
             for o in self._rows(raw, "get_orders") if self._is_own(o)
@@ -431,7 +458,7 @@ class Mt5BrokerAdapter:
         try:
             raw = mt5.orders_get(ticket=ticket) or ()
         except Exception as exc:  # noqa: BLE001
-            raise _mt5_error(exc, f"get_order[{ticket}]")
+            raise _mt5_error(exc, f"get_order[{ticket}]") from exc
         if not raw:
             return None
         return self._normalize_order(raw[0])
@@ -446,7 +473,11 @@ class Mt5BrokerAdapter:
             raise OrderRejectedError(f"invalid order side {side!r}")
         if qty <= 0:
             raise OrderRejectedError(f"order quantity must be positive, got {qty!r}")
-        return self._submit_market(symbol, qty, side, order)
+        return self._submit_market(
+            symbol, qty, side, order,
+            stop=_as_float(order.get("stop_price")) or None,
+            limit=_as_float(order.get("limit_price")) or None,
+        )
 
     def submit_market_order(
         self,
@@ -455,62 +486,23 @@ class Mt5BrokerAdapter:
         side: str,
         *,
         client_order_id: Optional[str] = None,
-        time_in_force: str = "day",
-        extended_hours: bool = False,
-    ) -> Optional[dict[str, Any]]:
-        """Submit a market order (DEMO only)."""
-        self._require_demo()
-        symbol = str(symbol).upper()
-        return self._submit_market(
-            symbol, float(qty), str(side).lower(),
-            {"client_order_id": client_order_id},
-        )
-
-    def submit_limit_order(
-        self,
-        symbol: str,
-        qty: float,
-        side: str,
-        limit_price: float,
-        *,
-        client_order_id: Optional[str] = None,
-        time_in_force: str = "day",
-        extended_hours: bool = False,
-    ) -> Optional[dict[str, Any]]:
-        """Submit a limit order (DEMO only)."""
-        self._require_demo()
-        symbol = str(symbol).upper()
-        return self._submit_pending(
-            symbol, float(qty), str(side).lower(),
-            mt5.ORDER_TYPE_BUY_LIMIT if str(side).lower() == "buy" else mt5.ORDER_TYPE_SELL_LIMIT,
-            float(limit_price),
-        )
-
-    def submit_bracket_order(
-        self,
-        symbol: str,
-        qty: float,
-        side: str,
-        stop_price: float,
-        take_profit_price: Optional[float] = None,
-        *,
+        stop_price: Optional[float] = None,
         limit_price: Optional[float] = None,
-        client_order_id: Optional[str] = None,
         time_in_force: str = "day",
+        extended_hours: bool = False,
     ) -> Optional[dict[str, Any]]:
-        """Submit a market entry with attached stop-loss and take-profit (DEMO only).
+        """Submit a market order with optional attached SL/TP (DEMO only).
 
-        MT5 does not have native bracket orders; the entry is sent as a market
-        deal and the stop/take prices are attached via ``sl``/``tp`` on the
-        request. Protective orders are managed separately by the order manager.
+        MT5 has no native bracket orders: protective stop/take prices are
+        attached to the market deal itself via ``sl``/``tp``.
         """
         self._require_demo()
         symbol = str(symbol).upper()
-        tp = take_profit_price if take_profit_price is not None else limit_price
         return self._submit_market(
             symbol, float(qty), str(side).lower(),
             {"client_order_id": client_order_id},
-            stop=_as_float(stop_price), limit=_as_float(tp),
+            stop=_as_float(stop_price) or None,
+            limit=_as_float(limit_price) or None,
         )
 
     def cancel_order(self, ticket: int | str) -> bool:
@@ -519,56 +511,12 @@ class Mt5BrokerAdapter:
         try:
             result = mt5.order_send({"action": mt5.TRADE_ACTION_REMOVE, "order": int(ticket)})
         except Exception as exc:  # noqa: BLE001
-            raise _mt5_error(exc, f"cancel_order[{ticket}]")
+            raise _mt5_error(exc, f"cancel_order[{ticket}]") from exc
         if result is None:
             code, desc = mt5.last_error()
             logger.warning("cancel_order[%s] returned None (code=%s): %s", ticket, code, desc)
             return False
         return int(getattr(result, "retcode", 0)) in _ACCEPTED_RETCODES
-
-    def cancel_all_orders(self) -> int:
-        """Cancel all open orders for the symbol. Returns number cancelled."""
-        count = 0
-        for order in self.get_orders():
-            ticket = order.get("order_id")
-            if ticket is None:
-                continue
-            try:
-                if self.cancel_order(ticket):
-                    count += 1
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("cancel_all_orders: failed to cancel %s: %s", ticket, exc)
-        return count
-
-    def replace_order(
-        self, order_id: int | str, *, qty: float, limit_price: Optional[float] = None
-    ) -> Optional[dict[str, Any]]:
-        """Replace an open order (qty and/or limit price)."""
-        self._require_demo()
-        fields: dict[str, Any] = {
-            "action": mt5.TRADE_ACTION_MODIFY,
-            "order": int(order_id),
-            "volume": float(qty),
-        }
-        if limit_price is not None:
-            fields["price"] = float(limit_price)
-        try:
-            result = mt5.order_send(fields)
-        except Exception as exc:  # noqa: BLE001
-            raise _mt5_error(exc, f"replace_order[{order_id}]")
-        if result is None:
-            code, desc = mt5.last_error()
-            raise BrokerUnavailableError(f"replace_order[{order_id}] returned None (code={code}): {desc}")
-        self._check_retcode(result, f"replace_order[{order_id}]")
-        return self.get_order(int(order_id))
-
-    def close_position(self, symbol: str) -> Optional[dict[str, Any]]:
-        """Close this bot's position in ``symbol`` at market (DEMO only)."""
-        self._require_demo()
-        position = self.get_position(symbol)
-        if position is None:
-            return None
-        return self.close_position_ticket(position["ticket"])
 
     def close_position_ticket(self, ticket: int) -> Optional[dict[str, Any]]:
         """Close one position by ticket (DEMO only); ``None`` if already gone.
@@ -581,7 +529,7 @@ class Mt5BrokerAdapter:
         try:
             raw = mt5.positions_get(ticket=int(ticket))
         except Exception as exc:  # noqa: BLE001
-            raise _mt5_error(exc, context)
+            raise _mt5_error(exc, context) from exc
         rows = self._rows(raw, context)
         if not rows:
             return None
@@ -610,23 +558,6 @@ class Mt5BrokerAdapter:
         }, context)
         return self._order_send_result_to_dict(result, name, close_type, volume, price)
 
-    def close_all_positions(self, cancel_orders: bool = True) -> list[dict[str, Any]]:
-        """Close all open positions for the symbol. Returns close responses."""
-        closed: list[dict[str, Any]] = []
-        for position in self.get_positions():
-            try:
-                result = self.close_position_ticket(position["ticket"])
-                if result is not None:
-                    closed.append(result)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("close_all_positions: failed to close %s: %s", position.get("symbol"), exc)
-        if cancel_orders:
-            try:
-                self.cancel_all_orders()
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("close_all_positions: failed to cancel orders: %s", exc)
-        return closed
-
     # ------------------------------------------------------------------
     # DEMO guard
     # ------------------------------------------------------------------
@@ -635,7 +566,7 @@ class Mt5BrokerAdapter:
         try:
             info = mt5.account_info()
         except Exception as exc:  # noqa: BLE001
-            raise BrokerUnavailableError(f"could not read account_info(): {exc}")
+            raise BrokerUnavailableError(f"could not read account_info(): {exc}") from exc
         if info is None:
             raise BrokerUnavailableError("MT5 account_info() returned None; refusing to send orders")
         if int(getattr(info, "login", self._login)) != self._login:
@@ -668,7 +599,7 @@ class Mt5BrokerAdapter:
         try:
             result = mt5.order_send(request)
         except Exception as exc:  # noqa: BLE001
-            raise _mt5_error(exc, context)
+            raise _mt5_error(exc, context) from exc
         if result is None:
             code, desc = mt5.last_error()
             raise BrokerUnavailableError(f"{context} returned None (code={code}): {desc}")
@@ -752,35 +683,6 @@ class Mt5BrokerAdapter:
         if limit:
             request["tp"] = round(float(limit), spec.digits)
         result = self._send(request, context)
-        return self._order_send_result_to_dict(result, symbol, order_type, volume, price)
-
-    def _submit_pending(
-        self,
-        symbol: str,
-        qty: float,
-        side: str,
-        order_type: int,
-        price: float,
-    ) -> Optional[dict[str, Any]]:
-        if qty <= 0:
-            raise OrderRejectedError(f"order quantity must be positive, got {qty!r}")
-        if price <= 0:
-            raise OrderRejectedError(f"limit price must be positive, got {price!r}")
-        self._refuse_shared_position(symbol)
-        spec = self.get_instrument(symbol)
-        volume = self._tradable_volume(spec, qty)
-        result = self._send({
-            "action": mt5.TRADE_ACTION_PENDING,
-            "symbol": self._mt5_name(symbol),
-            "volume": volume,
-            "type": order_type,
-            "price": round(price, spec.digits),
-            "deviation": self._deviation,
-            "magic": self._magic,
-            "comment": "tb",
-            "type_time": mt5.ORDER_TIME_GTC,
-            "type_filling": mt5.ORDER_FILLING_RETURN,
-        }, f"submit_limit_order[{symbol}]")
         return self._order_send_result_to_dict(result, symbol, order_type, volume, price)
 
     def _order_send_result_to_dict(

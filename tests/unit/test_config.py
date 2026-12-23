@@ -5,7 +5,6 @@ import os
 import pytest
 
 from trading_bot.config.settings import (
-    BrokerMode,
     Settings,
     TradingMode,
     _load_dotenv,
@@ -130,21 +129,16 @@ def test_load_settings_defaults_when_no_env(monkeypatch):
     assert settings.watchlist == ["XAUUSD"]
 
 
-def test_market_open_validation():
-    # Non-zero-padded times are accepted and normalized.
-    assert Settings(market_open_time="9:30").market_open_time == "09:30"
-    assert Settings(market_open_time="9:3").market_open_time == "09:03"
+def test_filter_time_validation():
+    # Rollover / Friday no-entry times are validated and normalized.
+    assert Settings(rollover_time="17:00").rollover_time == "17:00"
+    assert Settings(friday_no_entry_time="17:00").friday_no_entry_time == "17:00"
     with pytest.raises(ValueError):
-        Settings(market_open_time="25:00")
+        Settings(rollover_time="25:00")
     with pytest.raises(ValueError):
-        Settings(market_open_time="abc")
+        Settings(rollover_time="abc")
     with pytest.raises(ValueError):
-        Settings(market_open_time="9:30:00")
-
-
-def test_broker_mode_enum():
-    assert BrokerMode.PAPER == "paper"
-    assert BrokerMode.LIVE == "live"
+        Settings(friday_no_entry_time="9:30:00")
 
 
 def test_default_dotenv_path_is_the_repo_root():

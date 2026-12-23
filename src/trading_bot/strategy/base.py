@@ -56,6 +56,7 @@ class Signal:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        """Validate and normalize the signal fields."""
         side = self.side.strip().lower()
         if side not in {"buy", "sell"}:
             raise StrategyError(f"invalid side {self.side!r}; use 'buy' or 'sell'")
@@ -138,7 +139,7 @@ class Strategy:
         if not symbol_bars:
             return None
         try:
-            return float(symbol_bars[-1].get("close"))
+            return float(symbol_bars[-1].get("close") or 0)
         except (TypeError, ValueError):
             return None
 

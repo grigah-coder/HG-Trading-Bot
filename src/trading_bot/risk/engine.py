@@ -56,10 +56,15 @@ class RiskEngine:
         settings: Settings,
         state: Optional[Any] = None,
         instruments: Optional[Callable[[str], InstrumentSpec]] = None,
+        clock: Optional[Callable[[], datetime]] = None,
     ) -> None:
         self.settings = settings
         self.state = state
         self._instruments = instruments
+        # Injectable clock: live trading uses real UTC; the backtester
+        # installs a simulated clock so the daily-loss day rolls over on
+        # simulated time instead of wall-clock time.
+        self._clock = clock
         self._lock = threading.RLock()
         self._halted = False
         self._halted_at: Optional[datetime] = None
@@ -77,7 +82,7 @@ class RiskEngine:
     # Protocol
     # ------------------------------------------------------------------
     def is_halted(self) -> bool:
-        """True when a circuit breaker has halted new entries."""
+        """Return True when a circuit breaker has halted new entries."""
         self._rollover_if_needed()
         with self._lock:
             return self._halted
@@ -132,7 +137,7 @@ class RiskEngine:
 
         # 1. Account must be tradable.
         ok, reason, detail = rules.check_account_tradable(account)
-        self._record_rule(decision, detail["name"] if "name" in detail else detail.get("rule"), ok, reason)
+        self._record_rule(decision, str(detail["name"] if "name" in detail else detail.get("rule") or ""), ok, reason)
         if not ok:
             decision["reason"] = reason
             decision["rejection_reason"] = reason
@@ -143,7 +148,7 @@ class RiskEngine:
         ok, reason, detail = rules.check_daily_loss_limit(
             self._daily_loss_usd, self.settings, equity,
         )
-        self._record_rule(decision, detail["rule"], ok, reason)
+        self._record_rule(decision, str(detail["rule"]), ok, reason)
         if not ok:
             self._halt(True, reason)
             decision["reason"] = reason
@@ -154,7 +159,7 @@ class RiskEngine:
         ok, reason, detail = rules.check_concurrent_positions(
             positions, self.settings,
         )
-        self._record_rule(decision, detail["rule"], ok, reason)
+        self._record_rule(decision, str(detail["rule"]), ok, reason)
         if not ok:
             decision["reason"] = reason
             decision["rejection_reason"] = reason
@@ -164,7 +169,7 @@ class RiskEngine:
         ok, reason, detail = rules.check_symbol_not_already_held(
             signal, positions,
         )
-        self._record_rule(decision, detail["rule"], ok, reason)
+        self._record_rule(decision, str(detail["rule"]), ok, reason)
         if not ok:
             decision["reason"] = reason
             decision["rejection_reason"] = reason
@@ -186,14 +191,14 @@ class RiskEngine:
         ok, reason, detail = rules.check_position_size(
             signal, account, self.settings, instrument,
         )
-        self._record_rule(decision, detail["rule"], ok, reason)
+        self._record_rule(decision, str(detail["rule"]), ok, reason)
         # check_position_size recomputes size; trust compute_position_size.
 
         # 6. Portfolio risk (per-trade risk vs equity).
         ok, reason, detail = rules.check_portfolio_risk(
             signal, account, qty, self.settings, instrument,
         )
-        self._record_rule(decision, detail["rule"], ok, reason)
+        self._record_rule(decision, str(detail["rule"]), ok, reason)
         if not ok:
             decision["reason"] = reason
             decision["rejection_reason"] = reason
@@ -201,7 +206,7 @@ class RiskEngine:
 
         # 7. Stop loss band.
         ok, reason, detail = rules.check_stop_loss_band(signal, self.settings)
-        self._record_rule(decision, detail["rule"], ok, reason)
+        self._record_rule(decision, str(detail["rule"]), ok, reason)
         if not ok:
             decision["reason"] = reason
             decision["rejection_reason"] = reason
@@ -209,7 +214,7 @@ class RiskEngine:
 
         # 8. Reward / risk ratio.
         ok, reason, detail = rules.check_reward_risk(signal, self.settings)
-        self._record_rule(decision, detail["rule"], ok, reason)
+        self._record_rule(decision, str(detail["rule"]), ok, reason)
         if not ok:
             decision["reason"] = reason
             decision["rejection_reason"] = reason
@@ -244,7 +249,7 @@ class RiskEngine:
             "limit_price": round(limit_price, instrument.digits),
             "time_in_force": "day",
             "signal_id": signal.get("signal_id"),
-            "created_at": datetime.now(timezone.utc).isoformat(),
+            "created_at": self._now().isoformat(),
             "risk_reason": "approved",
         }
         logger.info(
@@ -256,19 +261,28 @@ class RiskEngine:
     # ------------------------------------------------------------------
     # Mutable risk state (owned by engine)
     # ------------------------------------------------------------------
+    def set_clock(self, clock: Optional[Callable[[], datetime]]) -> None:
+        """Install a clock (used by the backtester for simulated time)."""
+        self._clock = clock
+
     def record_loss(
         self,
         usd: float,
         *,
         when: Optional[datetime] = None,
         ref: Optional[str] = None,
+        equity: Optional[float] = None,
     ) -> None:
-        """Record a realized loss (USD) and trip the breaker if the daily
-        limit is exceeded.
+        """Record a realized loss and trip the breaker at the daily limit.
+
+        ``usd`` is the loss amount in account currency.
 
         ``when`` is the time of the loss: one from an earlier market day does
         not use up today's budget. ``ref`` identifies the loss (the broker
         deal id) so it is never counted twice, even across restarts.
+        ``equity`` is the account equity the percentage limit applies to;
+        when omitted the equity the engine last saw on shared state is used
+        (the trading engine keeps it updated from the broker account).
         """
         loss = abs(rules._as_float(usd))
         self._rollover_if_needed()
@@ -280,14 +294,15 @@ class RiskEngine:
                     return
                 self._loss_refs.add(ref)
             self._daily_loss_usd += loss
-            equity = 0.0
-            if self.state is not None:
+            resolved_equity = rules._as_float(equity) if equity else 0.0
+            if resolved_equity <= 0 and self.state is not None:
                 try:
-                    equity = rules._as_float(
+                    resolved_equity = rules._as_float(
                         getattr(self.state, "equity", 0.0) or 0.0,
                     )
                 except Exception:  # noqa: BLE001
-                    equity = 0.0
+                    resolved_equity = 0.0
+            equity = resolved_equity
             if self._should_halt_daily_loss(equity):
                 self._halt(
                     True,
@@ -326,16 +341,23 @@ class RiskEngine:
                 f"no contract specification for {symbol}: {exc}"
             ) from exc
 
+    def _now(self) -> datetime:
+        """Return the current time from the (possibly simulated) clock."""
+        if self._clock is not None:
+            moment = self._clock()
+            return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+        return datetime.now(timezone.utc)
+
     def _market_today(self) -> str:
         """Return the current date in the configured market timezone."""
-        return self._market_day(datetime.now(timezone.utc))
+        return self._market_day(self._now())
 
     def _market_day(self, when: datetime) -> str:
         tz_name = str(
             getattr(self.settings, "market_timezone", "") or "UTC"
         )
         try:
-            tz = ZoneInfo(tz_name)
+            tz: Any = ZoneInfo(tz_name)
         except Exception:  # noqa: BLE001 - unknown tz falls back to UTC
             tz = timezone.utc
         return when.astimezone(tz).date().isoformat()
@@ -375,7 +397,7 @@ class RiskEngine:
             self._persist_locked()
 
         if self._halted:
-            self._halted_at = datetime.now(timezone.utc)
+            self._halted_at = self._now()
             if self.state is not None:
                 try:
                     self.state.trip_circuit_breaker(self._halted_at)
@@ -393,7 +415,7 @@ class RiskEngine:
             "loss_refs": sorted(self._loss_refs),
             "halted": self._halted,
             "reason": self._halt_reason,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at": self._now().isoformat(),
         }
         directory = os.path.dirname(os.path.abspath(self._state_path)) or "."
         tmp_path = ""
@@ -435,7 +457,7 @@ class RiskEngine:
             self._halted = halted
             self._halt_reason = reason
             self._halted_at = (
-                datetime.now(timezone.utc) if halted else None
+                self._now() if halted else None
             )
             if self.state is not None:
                 try:

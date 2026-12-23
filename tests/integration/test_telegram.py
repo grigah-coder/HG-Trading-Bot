@@ -47,7 +47,12 @@ class Phone:
 
 @pytest.fixture
 def bot(settings, terminal):  # noqa: F811
-    return Bot(settings, terminal)
+    # Message-format tests: long-only (no flip into a short) and no daily-loss
+    # halt noise; position size is risk-based (0.22 lots at these prices).
+    long_only = settings.model_copy(
+        update={"allow_short": False, "daily_loss_limit_enabled": False}
+    )
+    return Bot(long_only, terminal)
 
 
 # ---------------------------------------------------------------------------
@@ -58,17 +63,17 @@ def test_buy_message(bot, terminal):  # noqa: F811
     terminal.bid = 3650.0
     (message,) = phone.after(CROSS_UP)
     lines = message.splitlines()
-    assert lines[0] == "BUY XAUUSD: 0.02 lots at 3,650.23"
-    assert lines[1] == "Stop-loss: 3,606.20 (about -$88.06)"
-    assert lines[2] == "Take-profit: 3,796.00 (about +$291.54)"
+    assert lines[0] == "BUY XAUUSD (long): 0.22 lots at 3,650.23"
+    assert lines[1] == "Stop-loss: 3,606.20 (about -$968.66)"
+    assert lines[2] == "Take-profit: 3,796.00 (about +$3,206.94)"
     assert phone.after(CROSS_UP) == []  # reported once
 
 
 @pytest.mark.parametrize(("event", "reason", "result"), [
-    ("stop", "stop-loss hit", "-$88.06"),
-    ("target", "take-profit hit", "+$291.54"),
-    ("hand", "closed by hand in MT5", "-$0.46"),
-    ("signal", "sell signal", "-$0.46"),
+    ("stop", "stop-loss hit", "-$968.66"),
+    ("target", "take-profit hit", "+$3,206.94"),
+    ("hand", "closed by hand in MT5", "-$5.06"),
+    ("signal", "sell signal", "-$5.06"),
 ])
 def test_sell_message(bot, terminal, event, reason, result):  # noqa: F811
     phone = Phone(bot)
@@ -81,7 +86,7 @@ def test_sell_message(bot, terminal, event, reason, result):  # noqa: F811
         terminal.close_by_hand(position)
     messages = phone.after(*([CROSS_DOWN] if event == "signal" else []))
     assert len(messages) == 1
-    assert "(bought at 3,650.23)" in messages[0]
+    assert "(entered at 3,650.23)" in messages[0]
     assert f"Result: {result}" in messages[0]
     assert f"Reason: {reason}" in messages[0]
 
@@ -90,8 +95,11 @@ def test_trades_while_off_are_reported_once(bot, settings, terminal):  # noqa: F
     bot.buy()
     terminal.move_price(3600.0)
     sent = []
+    quiet = settings.model_copy(
+        update={"allow_short": False, "daily_loss_limit_enabled": False}
+    )
     for _ in range(2):
-        restarted = Bot(settings, terminal)
+        restarted = Bot(quiet, terminal)
         sent += [a["message"] for a in restarted.parts["monitoring"].recent_alerts()]
     assert [m.split()[0] for m in sent] == ["SELL"]
 
@@ -123,7 +131,8 @@ def test_skipped_buy_says_why(settings, terminal):  # noqa: F811
     assert "skipped" in message and len(message.splitlines()) == 2
 
 
-def test_loss_limit_pause_and_resume(bot, monkeypatch):
+def test_loss_limit_pause_and_resume(settings, terminal, monkeypatch):  # noqa: F811
+    bot = Bot(settings.model_copy(update={"allow_short": False}), terminal)
     phone = Phone(bot, TUESDAY)
     risk = bot.parts["risk_engine"]
     risk.record_loss(10_000.0)
@@ -176,7 +185,7 @@ def test_daily_summary_adds_up_and_is_sent_once(bot, settings, terminal):  # noq
     phone = Phone(bot, datetime.now(timezone.utc))
     # Due one minute from now, so the simulated trades fall in its 24 hours.
     due = phone.now + timedelta(minutes=1)
-    settings.daily_summary_time = f"{due:%H:%M}"
+    bot.engine.settings.daily_summary_time = f"{due:%H:%M}"
     bot.engine.reporter._summary_done = None
     bot.buy()
     terminal.move_price(3800.0)
@@ -189,16 +198,16 @@ def test_daily_summary_adds_up_and_is_sent_once(bot, settings, terminal):  # noq
     assert not any("summary" in m for m in phone.after())
 
     summary = next(m for m in phone.after(minutes=2) if m.startswith("Daily"))
-    # 291.54 won; 200.00 lost plus two commissions of 0.10.
-    assert "Result: +$91.34" in summary
+    # 3,206.94 won; 200.00 lost plus two commissions of 0.10.
+    assert "Result: +$3,006.74" in summary
     assert "Opened: 2, closed: 2" in summary
     assert "Won: 1, lost: 1" in summary
-    assert "Best: +$291.54, worst: -$200.10" in summary
+    assert "Best: +$3,206.94, worst: -$200.10" in summary
     assert "Open positions: none" in summary
-    assert "All trades so far: 2 closed, +$91.34" in summary
+    assert "All trades so far: 2 closed, +$3,006.74" in summary
 
     assert phone.after(minutes=1) == []
-    again = Phone(Bot(settings, terminal), phone.now)
+    again = Phone(Bot(bot.engine.settings, terminal), phone.now)
     assert again.after(minutes=1) == []
 
 
@@ -228,7 +237,7 @@ def test_no_summary_on_a_weekend_without_trades(bot):
 
 
 def test_summary_can_be_turned_off(bot, settings):  # noqa: F811
-    settings.daily_summary_time = ""
+    bot.engine.settings.daily_summary_time = ""
     phone = Phone(bot, TUESDAY)
     assert phone.after() + phone.after(days=1) == []
 

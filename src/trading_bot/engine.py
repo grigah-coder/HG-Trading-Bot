@@ -17,12 +17,16 @@ in Phases 3–8.
 
 from __future__ import annotations
 
+import json
+import os
+import tempfile
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
 from trading_bot.config.settings import Settings
+from trading_bot.data.events import UsdEventCalendar, events_file_is_fresh
 from trading_bot.exceptions import (
     ConfigurationError,
     RiskDataUnavailableError,
@@ -83,6 +87,10 @@ class RiskEngine(Protocol):
         positions: List[Dict[str, Any]],
     ) -> Dict[str, Any]: ...
     def is_halted(self) -> bool: ...
+    def record_loss(
+        self, usd: float, *, when: Any = None, ref: Any = None,
+        equity: Any = None,
+    ) -> None: ...
 
 
 @runtime_checkable
@@ -174,8 +182,20 @@ class TradingEngine:
         # Broker deals already recorded, and when they were last read.
         self._processed_deals: set[str] = set()
         self._deals_synced_at: Optional[datetime] = None
-        # Symbols whose exit signal has not been executed yet.
-        self._pending_exits: set[str] = set()
+        # (symbol, closing side) exits not executed yet. Persisted to
+        # ``pending_exits_file`` so a failed exit survives a restart.
+        self._pending_exits: set[tuple[str, str]] = set()
+        self._pending_exits_path = str(
+            getattr(settings, "pending_exits_file", "") or ""
+        )
+        self._load_pending_exits()
+        # High-impact USD news calendar (CSV from the MQL5 calendar export;
+        # the Python MT5 package has no calendar API).
+        self._news_calendar = UsdEventCalendar.load(
+            str(getattr(settings, "news_events_file", "") or ""),
+            before_minutes=int(getattr(settings, "news_blackout_before_minutes", 15) or 0),
+            after_minutes=int(getattr(settings, "news_blackout_after_minutes", 30) or 0),
+        )
 
     # ------------------------------------------------------------------
     # Initialization / validation
@@ -293,20 +313,59 @@ class TradingEngine:
                     "New entries suppressed: halted, broker state unknown, "
                     "market closed or opening blackout"
                 )
+            allow_short = bool(getattr(self.settings, "allow_short", True))
             for signal in signals:
                 side = str(signal.get("side", "buy")).strip().lower()
-                if side == "sell":
-                    # Long-only: a sell is an exit, never a new short entry.
-                    # Exits are allowed even when entries are filtered out.
-                    self._pending_exits.add(str(signal.get("symbol", "")).upper())
+                symbol_u = str(signal.get("symbol", "")).upper()
+                held = [
+                    pp for pp in positions
+                    if str(pp.get("symbol", "")).upper() == symbol_u
+                    and float(pp.get("qty") or 0) != 0
+                ]
+                held_long = any(
+                    str(pp.get("side", "long")).lower() != "short" for pp in held
+                )
+                held_short = any(
+                    str(pp.get("side", "long")).lower() == "short" for pp in held
+                )
+                # Opposite position: close it first (exits always allowed),
+                # then flip into the signal direction when entries are.
+                if side == "sell" and held_long:
+                    self._add_pending_exit(symbol_u, "sell")
                     if known_positions is None:
                         continue  # retried once positions are known
-                    self._handle_sell(
+                    closed_ok = self._handle_close(
                         signal, positions, assess_positions, closed_symbols,
-                        summary,
+                        summary, position_side="long",
+                    )
+                    if not closed_ok or not allow_short or not entries_allowed:
+                        continue
+                    # fall through: open the short in the same pass
+                elif side == "buy" and held_short:
+                    self._add_pending_exit(symbol_u, "buy")
+                    if known_positions is None:
+                        continue
+                    closed_ok = self._handle_close(
+                        signal, positions, assess_positions, closed_symbols,
+                        summary, position_side="short",
+                    )
+                    if not closed_ok or not entries_allowed:
+                        continue
+                    # fall through: open the long in the same pass
+                elif side == "sell" and held_short:
+                    self._discard_pending_exit(symbol_u, "sell")
+                    summary["ignored_sells"] += 1
+                    logger.info("Ignoring sell signal for %s (already short)", symbol_u)
+                    continue
+                elif side == "sell" and not allow_short:
+                    self._discard_pending_exit(symbol_u, "sell")
+                    summary["ignored_sells"] += 1
+                    logger.info(
+                        "Ignoring sell signal for %s (shorts disabled, flat)",
+                        symbol_u,
                     )
                     continue
-                self._pending_exits.discard(str(signal.get("symbol", "")).upper())
+                self._discard_pending_exit(symbol_u, side)
                 if not entries_allowed:
                     summary["entries_blocked"] += 1
                     logger.debug(
@@ -314,7 +373,16 @@ class TradingEngine:
                         signal.get("symbol"),
                     )
                     continue
+                filter_reason = self._entry_filter_reason(symbol_u)
+                if filter_reason is not None:
+                    summary["entries_blocked"] += 1
+                    logger.info(
+                        "Entry for %s %s blocked: %s", side, symbol_u, filter_reason,
+                    )
+                    self.reporter.entry_skipped(symbol_u, side, filter_reason)
+                    continue
                 try:
+                    assert self.risk_engine is not None
                     decision = self.risk_engine.assess(
                         signal, account, assess_positions,
                     )
@@ -453,12 +521,28 @@ class TradingEngine:
                     data_stale = True
                     continue
                 bars[symbol] = symbol_bars
+                self._load_htf_bars(symbol)
             except Exception as exc:  # noqa: BLE001
                 summary["errors"].append(f"data error for {symbol}: {exc}")
                 data_stale = True
         # Stale only when at least one symbol failed this pass.
         self.state.set_data_stale(data_stale)
         return bars
+
+    def _load_htf_bars(self, symbol: str) -> None:
+        """Push closed higher-timeframe bars to a trend-filter strategy."""
+        setter = getattr(self.strategy, "set_higher_timeframe_bars", None)
+        htf_timeframe = str(getattr(self.settings, "htf_timeframe", "") or "")
+        if not callable(setter) or not htf_timeframe or self.data_provider is None:
+            return
+        try:
+            htf_bars = self.data_provider.get_historical_bars(
+                symbol, self.settings.indicator_lookback, htf_timeframe,
+            ) or []
+        except Exception as exc:  # noqa: BLE001 - filter fails closed
+            logger.warning("HTF bars unavailable for %s: %s", symbol, exc)
+            htf_bars = []
+        setter(symbol, htf_bars)
 
     def _with_pending_exits(
         self,
@@ -471,12 +555,169 @@ class TradingEngine:
         rejected close would leave the position open until the next cross.
         """
         fresh = {str(symbol).upper() for symbol in bars}
-        signalled = {str(s.get("symbol", "")).upper() for s in signals}
+        signalled = {
+            (str(s.get("symbol", "")).upper(),
+             str(s.get("side", "buy")).strip().lower())
+            for s in signals
+        }
         retries = [
-            {"symbol": symbol, "side": "sell"}
-            for symbol in sorted((self._pending_exits & fresh) - signalled)
+            {"symbol": symbol, "side": side}
+            for symbol, side in sorted(self._pending_exits)
+            if symbol in fresh and (symbol, side) not in signalled
         ]
         return retries + list(signals)
+
+    # -- pending-exit persistence ----------------------------------------
+    def _add_pending_exit(self, symbol: str, side: str) -> None:
+        key = (str(symbol).upper(), str(side).strip().lower())
+        if key[0] and key not in self._pending_exits:
+            self._pending_exits.add(key)
+            self._persist_pending_exits()
+
+    def _discard_pending_exit(self, symbol: str, side: str) -> None:
+        key = (str(symbol).upper(), str(side).strip().lower())
+        if key in self._pending_exits:
+            self._pending_exits.discard(key)
+            self._persist_pending_exits()
+
+    def _load_pending_exits(self) -> None:
+        path = getattr(self, "_pending_exits_path", "")
+        if not path or not os.path.exists(path):
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except Exception as exc:  # noqa: BLE001 - corrupt state is non-fatal
+            logger.warning("Could not read pending exits %s: %s", path, exc)
+            return
+        entries = payload.get("pending_exits") if isinstance(payload, dict) else payload
+        for entry in entries or ():
+            if isinstance(entry, dict):
+                symbol = str(entry.get("symbol", "")).upper()
+                side = str(entry.get("side", "sell")).strip().lower()
+            elif isinstance(entry, (list, tuple)) and len(entry) == 2:
+                symbol, side = str(entry[0]).upper(), str(entry[1]).strip().lower()
+            else:
+                continue
+            if symbol and side in {"buy", "sell"}:
+                self._pending_exits.add((symbol, side))
+        if self._pending_exits:
+            logger.info(
+                "Restored %d pending exit(s) from %s: %s",
+                len(self._pending_exits), path, sorted(self._pending_exits),
+            )
+
+    def _persist_pending_exits(self) -> None:
+        path = getattr(self, "_pending_exits_path", "")
+        if not path:
+            return
+        payload = {
+            "pending_exits": [
+                {"symbol": symbol, "side": side}
+                for symbol, side in sorted(self._pending_exits)
+            ],
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        tmp_path = ""
+        try:
+            directory = os.path.dirname(os.path.abspath(path)) or "."
+            os.makedirs(directory, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=".pending_exits.", suffix=".tmp", dir=directory,
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, path)
+        except Exception as exc:  # noqa: BLE001 - never break trading
+            logger.warning("Could not save pending exits %s: %s", path, exc)
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def _entry_filter_reason(self, symbol: str) -> Optional[str]:
+        """Reason to refuse a *new entry* for ``symbol``, or ``None``.
+
+        Covers the high-impact USD news blackout and the wide-spread
+        filter. Session/rollover/weekend gating lives in the data
+        provider's market-open check (``_new_entries_allowed``).
+        """
+        settings = self.settings
+        news_file = str(getattr(settings, "news_events_file", "") or "")
+        if news_file:
+            if self._news_calendar is None:
+                return "USD news calendar unavailable (run ExportUSDEvents.mq5)"
+            if not events_file_is_fresh(news_file):
+                return "USD news calendar is stale (re-run ExportUSDEvents.mq5)"
+            if self._news_calendar.in_blackout(datetime.now(timezone.utc)):
+                return "high-impact USD news window"
+        max_spread_pct = float(getattr(settings, "max_spread_pct", 0.0) or 0.0)
+        if max_spread_pct > 0 and self.data_provider is not None:
+            quote = None
+            getter = getattr(self.data_provider, "get_latest_quote", None)
+            if callable(getter):
+                try:
+                    quote = getter(symbol)
+                except Exception:  # noqa: BLE001
+                    quote = None
+            if quote:
+                try:
+                    bid_f, ask_f = float(quote.get("bid")), float(quote.get("ask"))
+                except (TypeError, ValueError):
+                    bid_f = ask_f = 0.0
+                mid = (bid_f + ask_f) / 2.0
+                if mid > 0 and (ask_f - bid_f) / mid > max_spread_pct:
+                    return f"spread too wide ({ask_f - bid_f:.2f})"
+        return None
+
+    def _review_positions_at_startup(self) -> None:
+        """Close or keep open positions per current strategy state.
+
+        A cross that happened while the bot was off never re-emits, so at
+        startup each held position is compared with the strategy's current
+        desired side (MA state on closed bars): opposite -> pending exit
+        (executed on the first pass), aligned -> the exit is cancelled.
+        """
+        if self.broker_adapter is None or self.strategy is None:
+            return
+        desired_fn = getattr(self.strategy, "desired_side", None)
+        if not callable(desired_fn):
+            return
+        summary: Dict[str, Any] = {"errors": []}
+        bars = self._load_bars(summary)
+        if not bars:
+            return
+        positions = self._fetch_positions(summary)
+        if not positions:
+            return
+        for position in positions:
+            symbol = str(position.get("symbol", "")).upper()
+            if not symbol or symbol not in bars:
+                continue
+            try:
+                desired = desired_fn(bars[symbol])
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Startup review failed for %s: %s", symbol, exc)
+                continue
+            is_short = str(position.get("side", "long")).lower() == "short"
+            if desired == "sell" and not is_short:
+                self._add_pending_exit(symbol, "sell")
+                logger.warning(
+                    "Startup review: %s is long but trend is down; "
+                    "closing on the first pass", symbol,
+                )
+            elif desired == "buy" and is_short:
+                self._add_pending_exit(symbol, "buy")
+                logger.warning(
+                    "Startup review: %s is short but trend is up; "
+                    "closing on the first pass", symbol,
+                )
+            elif desired == "buy" and not is_short:
+                self._discard_pending_exit(symbol, "sell")
+            elif desired == "sell" and is_short:
+                self._discard_pending_exit(symbol, "buy")
 
     def reconcile_startup(self) -> None:
         """Reconcile broker positions/orders before the first iteration.
@@ -493,6 +734,10 @@ class TradingEngine:
             logger.warning("Startup reconciliation failed: %s", exc)
         for message in summary.get("errors", ()):
             logger.warning("Startup reconciliation: %s", message)
+        try:
+            self._review_positions_at_startup()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Startup position review failed: %s", exc)
 
     def _finish(self, summary: Dict[str, Any]) -> Dict[str, Any]:
         """Record iteration errors on shared state and return the summary."""
@@ -552,10 +797,11 @@ class TradingEngine:
             logger.warning("Monitoring breaker sync failed: %s", exc)
 
     def _new_entries_allowed(self) -> bool:
-        """Return True when the session/opening rules permit new entries.
+        """Return True when the session rules permit new entries.
 
-        Exits and protection are never gated by this method. When the time
-        filter is disabled, only the opening blackout remains in force.
+        Exits and protection are never gated by this method. The provider's
+        market-open check covers the weekend close, the Sunday-evening open
+        and the daily-rollover blackout (all in market-local time).
         """
         provider = self.data_provider
         if provider is None:
@@ -569,14 +815,6 @@ class TradingEngine:
                 except Exception as exc:  # noqa: BLE001 - fail closed
                     logger.warning("Market-open check failed: %s", exc)
                     return False
-        blackout_check = getattr(provider, "is_in_opening_blackout", None)
-        if callable(blackout_check):
-            try:
-                if bool(blackout_check()):
-                    return False
-            except Exception as exc:  # noqa: BLE001 - fail closed
-                logger.warning("Opening-blackout check failed: %s", exc)
-                return False
         return True
 
     def _assessment_positions(
@@ -657,61 +895,56 @@ class TradingEngine:
         positions.append({
             "symbol": symbol,
             "qty": qty if qty > 0 else 1.0,
-            "side": "long",
+            "side": (
+                "short"
+                if str(signal.get("side", "buy")).strip().lower() == "sell"
+                else "long"
+            ),
             "pending": True,
         })
 
-    def _handle_sell(
+    def _handle_close(
         self,
         signal: Dict[str, Any],
         positions: List[Dict[str, Any]],
         assess_positions: List[Dict[str, Any]],
         closed_symbols: set[str],
         summary: Dict[str, Any],
-    ) -> None:
-        """Long-only exit path: flatten a held symbol, ignore sells when flat."""
+        *,
+        position_side: str,
+    ) -> bool:
+        """Close every held position of ``position_side`` for the symbol.
+
+        Returns True when all closes were accepted by the broker. MT5
+        stop-loss/take-profit are attached to the position itself (there
+        are no separate bracket-leg orders to cancel); closing by ticket
+        removes them with the position.
+        """
         symbol = str(signal.get("symbol", "")).upper()
+        want_short = position_side == "short"
         held = [
-            p for p in positions
-            if str(p.get("symbol", "")).upper() == symbol
-            and float(p.get("qty") or 0) != 0
+            pp for pp in positions
+            if str(pp.get("symbol", "")).upper() == symbol
+            and float(pp.get("qty") or 0) != 0
+            and (str(pp.get("side", "long")).lower() == "short") == want_short
         ]
         if not symbol or symbol in closed_symbols or not held:
-            self._pending_exits.discard(symbol)
-            summary["ignored_sells"] += 1
-            logger.info("Ignoring sell signal for %s (no open position)", symbol)
-            return
-
-        if self.order_manager is not None:
-            cancel_legs = getattr(
-                self.order_manager, "cancel_bracket_legs", None,
-            )
-            if callable(cancel_legs):
-                try:
-                    cancel_legs(symbol)
-                except Exception as exc:  # noqa: BLE001
-                    summary["errors"].append(
-                        f"failed to cancel bracket legs for {symbol}: {exc}"
-                    )
-                    logger.error(
-                        "Failed to cancel bracket legs for %s: %s",
-                        symbol, exc, exc_info=True,
-                    )
-                    return
+            return False
 
         # A hedging account can hold several positions in one symbol.
         results = [
             self._close_held(signal, position, summary) for position in held
         ]
         if not all(results):
-            return  # still pending; retried on the next pass
+            return False  # still pending; retried on the next pass
 
-        self._pending_exits.discard(symbol)
+        self._discard_pending_exit(symbol, "buy" if want_short else "sell")
         closed_symbols.add(symbol)
         assess_positions[:] = [
-            p for p in assess_positions
-            if str(p.get("symbol", "")).upper() != symbol
+            pp for pp in assess_positions
+            if str(pp.get("symbol", "")).upper() != symbol
         ]
+        return True
 
     def _close_held(
         self,
@@ -743,12 +976,12 @@ class TradingEngine:
             summary["failed"] += 1
             summary["errors"].append(f"exit order failed for {symbol}: {exc}")
             logger.error("Exit order failed for %s: %s", symbol, exc, exc_info=True)
-            self.reporter.sell_failed(symbol, ticket, str(exc))
+            self.reporter.close_failed(symbol, str(order.get("side") or "sell"), ticket, str(exc))
             return False
         if submitted is None:
             summary["failed"] += 1
             summary["errors"].append(f"exit order submission failed for {symbol}")
-            self.reporter.sell_failed(symbol, ticket, "MT5 did not accept the order.")
+            self.reporter.close_failed(symbol, str(order.get("side") or "sell"), ticket, "MT5 did not accept the order.")
             return False
 
         summary["orders"] += 1
@@ -767,6 +1000,10 @@ class TradingEngine:
             return {}
         try:
             account = self.broker_adapter.get_account()
+            if account:
+                setter = getattr(self.state, "set_equity", None)
+                if callable(setter):
+                    setter(account.get("equity"))
             return account or {}
         except Exception as exc:  # noqa: BLE001
             summary["errors"].append(f"account fetch failed: {exc}")
@@ -815,14 +1052,10 @@ class TradingEngine:
     def _iter_broker_orders(
         orders: List[Dict[str, Any]],
     ):
-        """Yield broker orders and their nested bracket legs."""
+        """Yield broker orders (MT5 has no nested bracket legs)."""
         for order in orders or ():
-            if not isinstance(order, dict):
-                continue
-            yield order
-            for leg in order.get("legs") or ():
-                if isinstance(leg, dict):
-                    yield leg
+            if isinstance(order, dict):
+                yield order
 
     def _reconcile(self, summary: Dict[str, Any]) -> None:
         if self.order_manager is None or self.broker_adapter is None:
@@ -902,10 +1135,10 @@ class TradingEngine:
         return True
 
     def _record_deal(self, deal: Dict[str, Any], summary: Dict[str, Any]) -> None:
-        # The bot is long-only: buys open, sells close.
-        long_trade = (deal["side"] == "sell") == bool(deal["is_exit"])
+        # Long and short alike: buy entries open longs / close shorts,
+        # sell entries open shorts / close longs.
         saved: Any = None
-        if self.database is not None and long_trade:
+        if self.database is not None:
             fill = {
                 "fill_id": f"deal-{deal['deal_id']}",
                 "order_id": deal["order_id"],
@@ -941,7 +1174,7 @@ class TradingEngine:
     def _process_fills(
         self, orders: List[Dict[str, Any]], summary: Dict[str, Any],
     ) -> None:
-        """Record newly-filled quantities (including bracket exit legs)."""
+        """Record newly-filled quantities from broker orders."""
         for order in self._iter_broker_orders(orders):
             order_id = str(order.get("order_id") or "")
             if not order_id:
@@ -1017,9 +1250,12 @@ class TradingEngine:
     def _apply_realized_pl(
         self, fill: Dict[str, Any], ledger_result: Any,
     ) -> None:
-        """Feed realized sell losses into the risk engine's daily counter."""
-        if str(fill.get("side", "")).lower() != "sell":
-            return
+        """Feed realized closing losses to the risk engine's daily counter.
+
+        Only closing fills produce a ``realized_pl`` ledger result (sell
+        closing a long, buy covering a short); entries return a dict
+        without one and are skipped.
+        """
         if not isinstance(ledger_result, dict):
             return
         realized = ledger_result.get("realized_pl")

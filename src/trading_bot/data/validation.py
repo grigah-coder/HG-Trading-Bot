@@ -18,7 +18,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 
 @dataclass(frozen=True)
@@ -92,7 +92,7 @@ def validate_bar(
     volume: float,
     symbol: str,
     timeframe: str,
-    clock: Optional[callable] = None,  # type: ignore[name-defined]
+    clock: Optional[Callable[[], datetime]] = None
 ) -> Bar:
     """Build and validate a :class:`Bar`.
 
@@ -135,7 +135,7 @@ def validate_bars(
     bars: list[dict[str, Any]],
     symbol: str,
     timeframe: str,
-    clock: Optional[callable] = None,  # type: ignore[name-defined]
+    clock: Optional[Callable[[], datetime]] = None
 ) -> list[Bar]:
     """Validate a list of raw bar dicts, returning :class:`Bar` objects.
 
@@ -148,10 +148,10 @@ def validate_bars(
         try:
             bar = validate_bar(
                 timestamp=raw.get("timestamp") or raw.get("t"),
-                open_price=raw.get("open") or raw.get("o"),
-                high=raw.get("high") or raw.get("h"),
-                low=raw.get("low") or raw.get("l"),
-                close=raw.get("close") or raw.get("c"),
+                open_price=float(raw.get("open") or raw.get("o") or 0),
+                high=float(raw.get("high") or raw.get("h") or 0),
+                low=float(raw.get("low") or raw.get("l") or 0),
+                close=float(raw.get("close") or raw.get("c") or 0),
                 volume=raw.get("volume") or raw.get("v", 0),
                 symbol=symbol,
                 timeframe=timeframe,

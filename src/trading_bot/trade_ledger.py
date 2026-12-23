@@ -1,11 +1,12 @@
 """Persistent trade ledger used by the end-of-day report.
 
-Alpaca does not expose realised P/L per filled order, so the system keeps its
-own small FIFO ledger:
+MT5 deal history carries the broker's own realised result, but the system
+also keeps its own small FIFO ledger (long and short):
 
-* every **buy** fill opens a lot (quantity + fill price),
-* every **sell** fill consumes lots for that symbol and records the realised
-  profit/loss of the matched shares.
+* a buy that does not cover a short opens a long lot,
+* a sell that does not close a long opens a short lot,
+* closing fills consume FIFO lots of the opposite direction and record
+  the realised profit/loss of the matched quantity.
 
 The ledger is written atomically to its JSON file so a restart during the day
 does not lose the trade outcomes. Open lots are *not* cleared at midnight: a
@@ -37,7 +38,7 @@ DEFAULT_KEEP_DAYS = 90
 
 
 def _enum_value(value: Any) -> str:
-    """Normalise ``OrderSide.BUY`` / ``"buy"`` / ``None`` to a bare string."""
+    """Normalise ``"buy"`` / ``"sell"`` / ``None`` to a bare string."""
     value = getattr(value, "value", value)
     return "" if value is None else str(value).strip().lower()
 
@@ -86,6 +87,7 @@ class TradeLedger:
     clock:
         Optional callable returning a timezone-aware ``datetime``; injectable
         for deterministic tests.
+
     """
 
     def __init__(
@@ -148,6 +150,7 @@ class TradeLedger:
                             "price": price,
                             "opened_at": lot.get("opened_at"),
                             "seeded": bool(lot.get("seeded", False)),
+                            "side": str(lot.get("side") or "long").lower(),
                         }
                     )
                 if cleaned:
@@ -236,17 +239,19 @@ class TradeLedger:
     ) -> Optional[Dict[str, Any]]:
         """Record one filled order and return a summary of the operation.
 
-        Buys append a lot. Sells consume FIFO lots and return the realised
-        P/L. If a sell exceeds the known lots (e.g. a position opened before
-        the ledger existed), the unmatched quantity is reported as
-        ``unknown_qty`` instead of fabricating a result.
+        Buys cover short lots FIFO first, then open long lots; sells close
+        long lots FIFO first, then open short lots. The returned summary
+        describes the closing part when any quantity matched, otherwise the
+        opening part. Unmatched closing quantity (e.g. a position opened
+        before the ledger existed) is reported as ``unknown_qty``.
 
-        ``realized_pl`` is the broker's own result for a sell. It takes
-        precedence because it includes contract size, swap and commission.
+        ``realized_pl`` is the broker's own result for a closing fill. It
+        takes precedence because it includes contract size, swap and
+        commission.
 
         ``fill_id`` is the broker order id. Supplying it makes the method
-        idempotent, so the real-time callback and the end-of-day reconciliation
-        can safely process the same fill twice.
+        idempotent, so the real-time callback and the end-of-day
+        reconciliation can safely process the same fill twice.
         """
         symbol = str(symbol or "").strip().upper()
         side = _enum_value(side)
@@ -263,71 +268,129 @@ class TradeLedger:
             if order_key and order_key in self._processed:
                 return None
 
-            if side == "buy":
-                self._lots.setdefault(symbol, []).append(
-                    {
-                        "qty": qty,
-                        "price": fill_price,
-                        "opened_at": moment.isoformat(),
-                        "seeded": False,
-                    }
-                )
-                if order_key:
-                    self._processed[order_key] = self._day_of(moment)
-                self._save()
-                return {
-                    "side": "buy",
-                    "symbol": symbol,
-                    "qty": qty,
-                    "price": fill_price,
-                    "date": self._day_of(moment),
-                }
-
+            closing_side = "short" if side == "buy" else "long"
+            opening_side = "long" if side == "buy" else "short"
+            lots = self._lots.get(symbol, [])
             remaining = qty
             matched: List[tuple] = []
-            lots = self._lots.get(symbol, [])
-            while remaining > _QTY_EPS and lots:
-                lot = lots[0]
-                take = min(remaining, lot["qty"])
-                matched.append((take, lot["price"]))
-                lot["qty"] -= take
-                remaining -= take
-                if lot["qty"] <= _QTY_EPS:
-                    lots.pop(0)
-            if not lots:
+            kept: List[Dict[str, Any]] = []
+            for lot in lots:
+                lot_side = str(lot.get("side") or "long").lower()
+                if remaining > _QTY_EPS and lot_side == closing_side:
+                    take = min(remaining, lot["qty"])
+                    matched.append((take, lot["price"]))
+                    lot = dict(lot)
+                    lot["qty"] -= take
+                    remaining -= take
+                    if lot["qty"] > _QTY_EPS:
+                        kept.append(lot)
+                else:
+                    kept.append(lot)
+            if kept:
+                self._lots[symbol] = kept
+            else:
                 self._lots.pop(symbol, None)
 
             matched_qty = qty - remaining
-            realised = (
-                sum((fill_price - entry) * part for part, entry in matched)
-                if matched_qty > _QTY_EPS
-                else 0.0
-            )
-            known_pl = realised if matched_qty > _QTY_EPS else None
+            if matched_qty > _QTY_EPS:
+                if closing_side == "long":
+                    realised = sum(
+                        (fill_price - entry) * part for part, entry in matched
+                    )
+                else:
+                    realised = sum(
+                        (entry - fill_price) * part for part, entry in matched
+                    )
+                known_pl = realised
+                if realized_pl is not None:
+                    known_pl = float(realized_pl)
+                trade = {
+                    "symbol": symbol,
+                    "side": side,
+                    "position_side": closing_side,
+                    "qty": matched_qty,
+                    "matched_qty": matched_qty,
+                    "unknown_qty": 0.0,
+                    "entry_price": (
+                        sum(part * entry for part, entry in matched) / matched_qty
+                    ),
+                    "exit_price": fill_price,
+                    "realized_pl": known_pl,
+                    "date": self._day_of(moment),
+                    "closed_at": moment.isoformat(),
+                }
+                self._closed.append(trade)
+                if order_key:
+                    self._processed[order_key] = self._day_of(moment)
+                self._prune_locked(moment)
+                self._save()
+                # Any remainder opens a new lot in the fill's direction;
+                # fall through to open it below by re-entering with the
+                # leftover quantity (without re-checking idempotency).
+                if remaining <= _QTY_EPS:
+                    return trade
+                self._append_lot(symbol, opening_side, remaining, fill_price, moment)
+                if order_key:
+                    self._processed[order_key] = self._day_of(moment)
+                self._save()
+                result = dict(trade)
+                result["opened_qty"] = remaining
+                result["opened_side"] = opening_side
+                return result
+
             if realized_pl is not None:
-                known_pl = float(realized_pl)
-            trade = {
-                "symbol": symbol,
-                "side": "sell",
-                "qty": qty,
-                "matched_qty": matched_qty,
-                "unknown_qty": max(0.0, remaining),
-                "entry_price": (
-                    sum(part * entry for part, entry in matched) / matched_qty
-                    if matched_qty > _QTY_EPS
-                    else None
-                ),
-                "exit_price": fill_price,
-                "realized_pl": known_pl,
-                "date": self._day_of(moment),
-                "closed_at": moment.isoformat(),
-            }
-            self._closed.append(trade)
+                # Broker reports a result but we hold no lots (position
+                # predates the ledger): record it as a closing trade.
+                trade = {
+                    "symbol": symbol,
+                    "side": side,
+                    "position_side": closing_side,
+                    "qty": qty,
+                    "matched_qty": 0.0,
+                    "unknown_qty": qty,
+                    "entry_price": None,
+                    "exit_price": fill_price,
+                    "realized_pl": float(realized_pl),
+                    "date": self._day_of(moment),
+                    "closed_at": moment.isoformat(),
+                }
+                self._closed.append(trade)
+                if order_key:
+                    self._processed[order_key] = self._day_of(moment)
+                self._prune_locked(moment)
+                self._save()
+                return trade
+
+            self._append_lot(symbol, opening_side, qty, fill_price, moment)
             if order_key:
                 self._processed[order_key] = self._day_of(moment)
-            self._prune_locked(moment)
             self._save()
-            return trade
+            return {
+                "side": side,
+                "position_side": opening_side,
+                "symbol": symbol,
+                "qty": qty,
+                "price": fill_price,
+                "date": self._day_of(moment),
+            }
+
+    def _append_lot(
+        self,
+        symbol: str,
+        position_side: str,
+        qty: float,
+        price: float,
+        moment,
+    ) -> None:
+        self._lots.setdefault(symbol, []).append(
+            {
+                "qty": qty,
+                "price": price,
+                "opened_at": moment.isoformat(),
+                "seeded": False,
+                "side": position_side,
+            }
+        )
 
     def seed_positions(
         self,
@@ -336,9 +399,9 @@ class TradeLedger:
     ) -> List[str]:
         """Seed lots for positions the ledger has never seen.
 
-        Called once per trading day. It only touches symbols with no tracked
-        open quantity, so it never overwrites fills recorded by the bot.
-        Returns the list of symbols that were seeded.
+        Called once per trading day. It only touches symbols/directions
+        with no tracked open quantity, so it never overwrites fills
+        recorded by the bot. Returns the list of symbols that were seeded.
         """
         moment = when or self._now()
         seeded: List[str] = []
@@ -355,17 +418,27 @@ class TradeLedger:
                     continue
                 if qty <= _QTY_EPS or entry <= 0:
                     continue
-                tracked = sum(lot["qty"] for lot in self._lots.get(symbol, []))
+                position_side = str(
+                    position.get("side") or "long"
+                ).strip().lower()
+                if position_side not in {"long", "short"}:
+                    position_side = "long"
+                tracked = sum(
+                    lot["qty"]
+                    for lot in self._lots.get(symbol, [])
+                    if str(lot.get("side") or "long").lower() == position_side
+                )
                 if tracked > _QTY_EPS:
                     continue
-                self._lots[symbol] = [
+                self._lots.setdefault(symbol, []).append(
                     {
                         "qty": qty,
                         "price": entry,
                         "opened_at": moment.isoformat(),
                         "seeded": True,
+                        "side": position_side,
                     }
-                ]
+                )
                 self._seed_times[symbol] = moment.isoformat()
                 seeded.append(symbol)
             if seeded:
@@ -373,11 +446,11 @@ class TradeLedger:
         return seeded
 
     def _is_before_seed(self, symbol: str, when: Optional[datetime]) -> bool:
-        """True when a fill predates the seeded snapshot for ``symbol``.
+        """Return True when a fill predates the seeded snapshot for ``symbol``.
 
         This prevents double counting when the bot starts mid-session: the
-        current position is seeded with its average entry, while Alpaca still
-        reports the buys that created it earlier in the day.
+        current position is seeded with its average entry, while MT5 still
+        reports the deals that created it earlier in the day.
         """
         if when is None:
             return False

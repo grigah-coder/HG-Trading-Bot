@@ -40,7 +40,7 @@ def _never_raise(method: Callable) -> Callable:
 
 
 def _weekend(now: datetime) -> bool:
-    """True while gold is closed: Friday 17:00 to Sunday 18:00 New York."""
+    """Return True while gold is closed: Fri 17:00 to Sun 18:00 New York."""
     local = now.astimezone(ZoneInfo(_NEW_YORK))
     day, hour = local.weekday(), local.hour
     return (day == 4 and hour >= 17) or day == 5 or (day == 6 and hour < 18)
@@ -120,9 +120,11 @@ class Reporter:
             self._opened(deal)
 
     def _opened(self, deal: Dict[str, Any]) -> None:
+        is_long = deal.get("side") == "buy"
+        verb = "BUY" if is_long else "SELL"
         lines = [
-            f"BUY {deal['symbol']}: {deal['quantity']:.2f} lots at "
-            f"{deal['price']:,.2f}",
+            f"{verb} {deal['symbol']} ({'long' if is_long else 'short'}): "
+            f"{deal['quantity']:.2f} lots at {deal['price']:,.2f}",
         ]
         try:
             position = next(
@@ -137,7 +139,8 @@ class Reporter:
                 ("Stop-loss", position["sl"]), ("Take-profit", position["tp"]),
             ):
                 if level:
-                    result = (level - deal["price"]) * deal["quantity"] * value
+                    direction = 1.0 if is_long else -1.0
+                    result = direction * (level - deal["price"]) * deal["quantity"] * value
                     lines.append(f"{label}: {level:,.2f} (about {self._signed(result)})")
                 else:
                     lines.append(f"{label}: NOT SET")
@@ -148,10 +151,11 @@ class Reporter:
     def _closed(self, deal: Dict[str, Any]) -> None:
         self._failed_exits.discard(deal["position_id"])
         entry = self._entry_prices.get(deal["position_id"])
-        bought = f" (bought at {entry:,.2f})" if entry else ""
+        entered = f" (entered at {entry:,.2f})" if entry else ""
+        verb = "SELL" if deal.get("side") == "sell" else "BUY"
         self._send([
-            f"SELL {deal['symbol']}: {deal['quantity']:.2f} lots at "
-            f"{deal['price']:,.2f}{bought}",
+            f"{verb} {deal['symbol']}: {deal['quantity']:.2f} lots at "
+            f"{deal['price']:,.2f}{entered}",
             f"Result: {self._signed(deal['net'])}",
             f"Reason: {deal.get('reason') or 'closed'}",
             self._when(deal["time"]),
@@ -162,19 +166,30 @@ class Reporter:
         self._send([f"BUY signal for {symbol} skipped", reason], "info")
 
     @_never_raise
+    def entry_skipped(self, symbol: str, side: str, reason: str) -> None:
+        """Report a new entry refused by a filter (either direction)."""
+        verb = "BUY" if str(side).lower() == "buy" else "SELL"
+        self._send([f"{verb} signal for {symbol} skipped", reason], "info")
+
+    def close_failed(self, symbol: str, side: str, ticket: Any, reason: str) -> None:
+        """Report once per position; the engine retries on every pass."""
+        if ticket in self._failed_exits:
+            return
+        self._failed_exits.add(ticket)
+        verb = "BUY" if str(side).lower() == "buy" else "SELL"
+        self._send([
+            f"{verb} {symbol} FAILED; the position is still open",
+            reason, "The bot keeps retrying.",
+        ], "error")
+
+    @_never_raise
     def buy_failed(self, symbol: str, reason: str) -> None:
         self._send([f"BUY {symbol} FAILED; no trade was opened", reason], "error")
 
     @_never_raise
     def sell_failed(self, symbol: str, ticket: Any, reason: str) -> None:
-        """Report once per position; the engine retries on every pass."""
-        if ticket in self._failed_exits:
-            return
-        self._failed_exits.add(ticket)
-        self._send([
-            f"SELL {symbol} FAILED; the position is still open",
-            reason, "The bot keeps retrying.",
-        ], "error")
+        """Report a failed sell-to-close once per position."""
+        self.close_failed(symbol, "sell", ticket, reason)
 
     # ------------------------------------------------------------------
     # Loss limit and problems

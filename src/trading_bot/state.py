@@ -39,6 +39,9 @@ class AppState:
         self.circuit_breaker_tripped_at: Optional[datetime] = None
         self.data_stale = False
         self.last_heartbeat: Optional[datetime] = None
+        # Last account equity reported by the broker (0.0 until known). The
+        # risk engine reads this to apply the percentage daily-loss limit.
+        self.equity: float = 0.0
         # Counters
         self.signals_generated = 0
         self.signals_approved = 0
@@ -89,6 +92,16 @@ class AppState:
         with self._lock:
             return self.circuit_breaker_tripped
 
+    def set_equity(self, equity: float) -> None:
+        """Record the latest broker equity (ignored when not positive)."""
+        try:
+            value = float(equity)
+        except (TypeError, ValueError):
+            return
+        if value > 0:
+            with self._lock:
+                self.equity = value
+
     def set_data_stale(self, stale: bool) -> None:
         with self._lock:
             self.data_stale = stale
@@ -138,6 +151,7 @@ class AppState:
                 ),
                 "circuit_breaker_tripped": self.circuit_breaker_tripped,
                 "data_stale": self.data_stale,
+                "equity": self.equity,
                 "signals_generated": self.signals_generated,
                 "signals_approved": self.signals_approved,
                 "signals_rejected": self.signals_rejected,

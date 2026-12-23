@@ -86,8 +86,9 @@ def bot(settings, terminal):
 # ---------------------------------------------------------------------------
 def test_buy_is_sized_in_lots_and_accepted(bot, terminal):
     position = bot.buy()
-    # $10,000 cap / ($3,650 * 100 oz) = 0.0274 lots, rounded down.
-    assert position.volume == 0.02
+    # Risk-based sizing: 1% of $100k equity = $1,000 budget at the stop;
+    # one lot risks $3,650 * 1.2% * 100 = $4,380, so 0.228 lots, floored to 0.22.
+    assert position.volume == 0.22
     assert position.sl == pytest.approx(3650.0 * 0.988, abs=0.01)
     assert position.tp == pytest.approx(3650.0 * 1.04, abs=0.01)
     assert terminal.requests[-1]["type_filling"] == terminal.ORDER_FILLING_FOK
@@ -159,7 +160,8 @@ def test_bars_exclude_the_forming_bar_and_use_utc(bot, terminal):
 # ---------------------------------------------------------------------------
 # Exit and loss tracking
 # ---------------------------------------------------------------------------
-def test_sell_closes_the_position_instead_of_opening_a_short(bot, terminal):
+def test_sell_closes_the_position_instead_of_opening_a_short(settings, terminal):
+    bot = Bot(settings.model_copy(update={"allow_short": False}), terminal)
     position = bot.buy()
     summary = bot.step(CROSS_DOWN)
     assert summary["exits"] == 1
@@ -176,7 +178,8 @@ def test_rejected_exit_is_retried_until_it_succeeds(bot, terminal):
     assert terminal.positions == []
 
 
-def test_other_positions_are_never_touched(bot, terminal):
+def test_other_positions_are_never_touched(settings, terminal):
+    bot = Bot(settings.model_copy(update={"allow_short": False}), terminal)
     terminal._open({"symbol": "XAUUSD", "type": 0, "volume": 1.0, "magic": 0}, 3600.0)
     bot.buy()  # not blocked by the manual position
     bot.step(CROSS_DOWN)
@@ -189,7 +192,7 @@ def test_stop_loss_hits_count_toward_the_daily_limit(bot, terminal):
     position = bot.buy()
     terminal.move_price(3600.0)
     bot.step()
-    expected = (position.price_open - position.sl) * 0.02 * 100
+    expected = (position.price_open - position.sl) * position.volume * 100
     risk = bot.parts["risk_engine"]
     assert risk._daily_loss_usd == pytest.approx(expected, abs=0.01)
     stats = bot.parts["database"].ledger_stats()
@@ -336,9 +339,12 @@ def test_backtest_trades_in_lots_and_closes_on_sells(settings, terminal, monkeyp
     assert len(result.trades) > 5
     assert {t.exit_reason for t in result.trades} >= {"sell_signal"}
     trade = result.trades[0]
-    assert trade.quantity == 0.02
+    # Risk-based size (see test_buy_is_sized_in_lots_and_accepted).
+    assert trade.quantity == 0.22
+    direction = 1.0 if trade.side == "buy" else -1.0
     assert trade.pnl == pytest.approx(
-        (trade.exit_price - trade.entry_price) * 0.02 * 100,
+        direction * (trade.exit_price - trade.entry_price) * trade.quantity * 100,
+        abs=0.01,
     )
     # Cash, positions and trade results must agree.
     assert result.final_equity - 100_000 == pytest.approx(

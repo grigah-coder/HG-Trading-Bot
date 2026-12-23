@@ -3,7 +3,7 @@
 Implements the :class:`trading_bot.engine.DataProvider` protocol using the
 MetaTrader5 Python package against a DEMO account. Provides OHLCV bars for the
 configured symbol (default XAUUSD) with validation, caching and freshness
-checks, mirroring the Alpaca data provider's look-ahead-bias prevention.
+checks, including look-ahead-bias prevention.
 
 Responsibilities:
 * historical bar retrieval (OHLCV) via ``mt5.copy_rates_from_pos``,
@@ -29,6 +29,7 @@ import MetaTrader5 as mt5  # pyright: ignore[reportMissingImports]  # noqa: N813
 
 from trading_bot.cache import TTLCache
 from trading_bot.config.settings import Settings
+from trading_bot.data.events import is_friday_no_entry, is_rollover_blackout
 from trading_bot.data.validation import DataValidationError, validate_bar, validate_bars
 from trading_bot.exceptions import MarketDataError
 from trading_bot.logging_config import get_logger
@@ -255,19 +256,45 @@ class Mt5DataProvider:
         }
 
     def is_market_open(self) -> bool:
-        """Return True when the market session is open (weekday check)."""
-        now = self._clock()
-        # XAUUSD trades near 24/5; treat weekends as closed.
-        return now.weekday() < 5
+        """Return True when *new entries* are allowed by the session rules.
 
-    def is_in_opening_blackout(self) -> bool:
-        """Return True inside the opening-volatility blackout window.
-
-        MT5 CFD trading runs near-continuously, so no opening blackout is
-        enforced by default (returns False). The engine gates on this only
-        when the provider exposes it.
+        XAUUSD trades near 24/5 in market-local time: closed Friday from
+        ``friday_no_entry_time``, all Saturday, and Sunday before the
+        evening open (18:00 market-local, broker-dependent). The daily
+        rollover blackout around ``rollover_time`` also blocks entries.
+        Exits are never gated by this check (the engine only applies it to
+        new entries).
         """
-        return False
+        from datetime import time as datetime_time
+        from zoneinfo import ZoneInfo
+
+        def _hhmm(value: Any, hour: int, minute: int) -> datetime_time:
+            try:
+                hh, mm = str(value or "").strip().split(":")[:2]
+                return datetime_time(int(hh), int(mm))
+            except Exception:  # noqa: BLE001
+                return datetime_time(hour, minute)
+
+        settings = self.settings
+        tz_name = str(getattr(settings, "market_timezone", "UTC") or "UTC")
+        try:
+            tz: Any = ZoneInfo(tz_name)
+        except Exception:  # noqa: BLE001
+            tz = timezone.utc
+        local = self._clock().astimezone(tz)
+        if local.weekday() == 5:  # Saturday
+            return False
+        if is_friday_no_entry(local, _hhmm(getattr(settings, "friday_no_entry_time", "17:00"), 17, 0)):
+            return False
+        if local.weekday() == 6 and local.time() < datetime_time(18, 0):
+            return False
+        if is_rollover_blackout(
+            local,
+            _hhmm(getattr(settings, "rollover_time", "17:00"), 17, 0),
+            int(getattr(settings, "rollover_blackout_minutes", 0) or 0),
+        ):
+            return False
+        return True
 
     def is_data_fresh(self, symbol: str, max_age_minutes: float = 5.0) -> bool:
         """Return True when the latest data for ``symbol`` is recent enough."""
@@ -327,7 +354,7 @@ class Mt5DataProvider:
             rates = mt5.copy_rates_from_pos(name, tf, start, count)
             has_both = rates is not None and len(rates) > 0 and bool(tick_time)
             # Both are on the broker clock, so no conversion is needed.
-            if not has_both or tick_time < (
+            if not has_both or float(tick_time or 0) < (
                 float(_rate_field(rates[-1], "time", 0)) + minutes * 60
             ):
                 self._lagging.discard(symbol)

@@ -1,0 +1,150 @@
+"""Unit tests for the research harness (scripts/research.py).
+
+Uses only synthetic bars generated here - never real market data, and never
+the held-out ``*_test.csv`` set (unless asserting the harness refuses it).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import random
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List
+
+import pytest
+
+_REPO = Path(__file__).resolve().parents[2]
+_spec = importlib.util.spec_from_file_location(
+    "research_harness", _REPO / "scripts" / "research.py"
+)
+assert _spec is not None and _spec.loader is not None
+research = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(research)
+
+
+def _bars(count: int = 1200, seed: int = 7) -> List[Dict[str, Any]]:
+    """Deterministic trending random-walk bars (dict form)."""
+    rng = random.Random(seed)
+    start = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    price = 2000.0
+    bars = []
+    for i in range(count):
+        price += rng.uniform(-1.5, 1.9)
+        bars.append({
+            "timestamp": (start + timedelta(hours=i)).isoformat(),
+            "open": price - 0.5,
+            "high": price + 1.5,
+            "low": price - 1.5,
+            "close": price,
+            "volume": 100.0,
+            "symbol": "XAUUSD",
+        })
+    return bars
+
+
+def _run(bars, **overrides):
+    kwargs: Dict[str, Any] = dict(
+        symbol="XAUUSD",
+        capital=10_000.0,
+        fast=10,
+        slow=30,
+        stop_pct=0.012,
+        take_profit_pct=0.04,
+        atr_period=0,
+        atr_stop_multiple=1.5,
+        atr_take_profit_multiple=3.0,
+        htf_timeframe="",
+        htf_period=30,
+        htf_bars=None,
+        allow_short=True,
+        spread_usd=0.25,
+        slippage_pct=0.00005,
+        commission_per_lot=0.0,
+        swap_long=0.0,
+        swap_short=0.0,
+        swap_rollover_weekday=2,
+        contract_size=100.0,
+        timeframe="1 hour",
+        events=None,
+        max_spread_pct=0.0,
+    )
+    kwargs.update(overrides)
+    return research.run_once(bars, **kwargs)
+
+
+def test_run_once_trades_and_reports_buy_and_hold():
+    report = _run(_bars())
+    assert report["trade_count"] > 0
+    assert "buy_and_hold" in report
+    assert report["buy_and_hold"]["net_return"] == pytest.approx(
+        _bars()[-1]["close"] / _bars()[0]["close"] * 0.9998 - 1, abs=0.01
+    )
+
+
+def test_no_look_ahead_future_bars_do_not_change_past_trades():
+    """Trades closed inside the prefix are identical when future bars follow.
+
+    This is the look-ahead failure test: if the engine peeked at forming or
+    future bars, extending the series would rewrite already-closed trades.
+    """
+    bars = _bars(1500)
+    cut = 1000
+    short = _run(bars[:cut])
+    full = _run(bars)
+    # The prefix run force-closes any open trade at its last bar
+    # (end_of_data); that synthetic exit is not comparable.
+    short_trades = [
+        (t["entry_index"], t["exit_index"], t["side"], t["entry_price"],
+         t["exit_price"], t["exit_reason"])
+        for t in short["trades"]
+        if t["exit_reason"] != "end_of_data"
+    ]
+    assert short_trades, "prefix run produced no trades to compare"
+    full_prefix = [
+        (t["entry_index"], t["exit_index"], t["side"], t["entry_price"],
+         t["exit_price"], t["exit_reason"])
+        for t in full["trades"]
+        if t["exit_index"] < cut - 1
+    ]
+    assert full_prefix[: len(short_trades)] == short_trades
+
+
+def test_slice_bars_bounds():
+    bars = _bars(48)
+    start = datetime(2020, 1, 2, tzinfo=timezone.utc)
+    end = datetime(2020, 1, 3, tzinfo=timezone.utc)
+    sliced = research.slice_bars(bars, start=start, end=end)
+    assert len(sliced) == 24
+
+
+def test_per_year_returns():
+    curve = [
+        {"timestamp": "2020-01-01T00:00:00+00:00", "equity": 100.0},
+        {"timestamp": "2020-12-31T00:00:00+00:00", "equity": 110.0},
+        {"timestamp": "2021-06-01T00:00:00+00:00", "equity": 99.0},
+        {"timestamp": "2021-12-31T00:00:00+00:00", "equity": 121.0},
+    ]
+    years = research.per_year_returns(curve)
+    assert years["2020"] == pytest.approx(0.10)
+    assert years["2021"] == pytest.approx(0.10)
+
+
+def test_load_bars_csv_skips_bad_rows(tmp_path):
+    path = tmp_path / "bars.csv"
+    path.write_text(
+        "timestamp,open,high,low,close,volume\n"
+        "2020-01-01T01:00:00+00:00,10,11,9,10,5\n"
+        "2020-01-01T00:00:00+00:00,10,11,9,11,5\n"
+        "not-a-row,,,,,\n",
+        encoding="utf-8",
+    )
+    bars = research.load_bars_csv(str(path))
+    assert [b["timestamp"] for b in bars] == [
+        "2020-01-01T00:00:00+00:00",
+        "2020-01-01T01:00:00+00:00",
+    ]
+
+
+def test_main_refuses_test_set():
+    assert research.main(["--data", "data/xauusd_h1_test.csv"]) == 2

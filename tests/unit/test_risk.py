@@ -300,7 +300,8 @@ class TestRiskEngineHappyPath:
         )
         assert decision["approved"] is True
         assert decision["order"] is not None
-        assert decision["qty"] == pytest.approx(10.0)  # 10% of equity
+        # Risk-based sizing: 1% of $10k = $100 budget / (100 * 1.2%) = 83.33
+        assert decision["qty"] == pytest.approx(83.3333, abs=0.01)
         assert decision["stop_price"] == pytest.approx(98.8)
         assert decision["limit_price"] == pytest.approx(104.0)
         assert all(r["passed"] for r in decision["rules"])
@@ -323,7 +324,7 @@ class TestRiskEngineHappyPath:
         assert decision["approved"] is False
 
     def test_rejects_already_held(self):
-        engine = RiskEngine(_settings())
+        engine = RiskEngine(_settings(max_concurrent_positions=5))
         decision = engine.assess(
             _signal(symbol="AAPL"), _account(),
             [_position("AAPL", 10)],

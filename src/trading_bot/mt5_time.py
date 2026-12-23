@@ -45,7 +45,7 @@ class ServerClock:
         self._sleep = sleep
         self._fixed = fixed_offset_hours is not None
         self._offset: Optional[float] = (
-            float(fixed_offset_hours) * 3600.0 if self._fixed else None
+            float(fixed_offset_hours or 0.0) * 3600.0 if self._fixed else None
         )
         self._last_tick: Optional[float] = None
         self._last_look: Optional[float] = None

@@ -81,8 +81,15 @@ def _parse_sleep_time(value: Any) -> float:
 def _build_strategy(settings: Settings) -> MovingAverageCrossStrategy:
     return MovingAverageCrossStrategy(
         settings=settings,
+        fast_period=settings.ma_fast_period,
+        slow_period=settings.ma_slow_period,
         stop_loss_pct=settings.stop_loss_pct,
         take_profit_pct=settings.take_profit_pct,
+        atr_period=settings.atr_period,
+        atr_stop_multiple=settings.atr_stop_multiple,
+        atr_take_profit_multiple=settings.atr_take_profit_multiple,
+        htf_timeframe=settings.htf_timeframe,
+        htf_trend_period=settings.htf_trend_period,
     )
 
 
@@ -163,7 +170,7 @@ def main(backtest: bool = False) -> int:
     configure_logging()
     settings = load_settings()
     logger.info(
-        "Starting trading bot (mode=%s, demo=%s, backtest=%s)",
+        "Starting HG Trading Bot (mode=%s, demo=%s, backtest=%s)",
         settings.trading_mode,
         settings.is_demo(),
         backtest,
@@ -302,8 +309,9 @@ def _run_backtest(settings: Settings) -> int:
             symbol_bars[0]["timestamp"], symbol_bars[-1]["timestamp"],
         )
     logger.info(
-        "Backtest costs: spread and slippage included; swap, commission and "
-        "the daily loss limit are not simulated"
+        "Backtest costs: full spread and slippage on every fill, plus "
+        "commission, swap (incl. triple-swap day) from the broker spec and "
+        "the simulated daily loss limit"
     )
     logger.info(
         "Backtest complete: final_equity=%.2f total_return=%.4f "

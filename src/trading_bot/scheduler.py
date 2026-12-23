@@ -12,7 +12,7 @@ from __future__ import annotations
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from trading_bot.logging_config import get_logger
 from trading_bot.state import AppState
@@ -47,7 +47,7 @@ class Scheduler:
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
-    def start(self, callback: Callable[[], None]) -> None:
+    def start(self, callback: Callable[[], Any]) -> None:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 raise RuntimeError("scheduler is already running")

@@ -23,11 +23,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 class TradingMode(str, Enum):
-    PAPER = "paper"
-    LIVE = "live"
+    """Operating mode (paper only; live is rejected by validation)."""
 
-
-class BrokerMode(str, Enum):
     PAPER = "paper"
     LIVE = "live"
 
@@ -56,7 +53,7 @@ def _load_dotenv(path: Optional[str | Path] = None) -> Dict[str, str]:
     }
 
 
-def _env_list(value: Optional[str], default: List[str]) -> List[str]:
+def _env_list(value: Optional[str], default: Optional[List[str]]) -> List[str]:
     if default is None:
         default = []
     if not value:
@@ -111,30 +108,60 @@ class Settings(BaseModel):
     indicator_lookback: int = Field(default=200, ge=1)
     # Bars requested by ``--backtest`` (20000 M5 bars is about 14 weeks).
     backtest_bars: int = Field(default=20000, ge=100)
+    # Dual-SMA crossover periods (baseline strategy).
+    ma_fast_period: int = Field(default=10, ge=1)
+    ma_slow_period: int = Field(default=30, ge=2)
+    # Long and short trading. When False the sell signal is an exit only
+    # (the original long-only baseline).
+    allow_short: bool = Field(default=True)
+    # ATR stops: 0 disables ATR stops (fixed stop_loss_pct/take_profit_pct).
+    atr_period: int = Field(default=0, ge=0)
+    atr_stop_multiple: float = Field(default=1.5, gt=0)
+    atr_take_profit_multiple: float = Field(default=3.0, gt=0)
+    # Higher-timeframe trend filter (closed bars only). Empty disables it.
+    htf_timeframe: str = Field(default="")
+    htf_trend_period: int = Field(default=30, ge=1)
 
     # ------------------------------------------------------------------
-    # Market session / time filter (America/New_York)
+    # Entry filters (new entries only; exits are never filtered)
     # ------------------------------------------------------------------
     time_filter_enabled: bool = Field(default=True)
-    market_open_time: str = Field(default="09:30")
-    opening_blackout_minutes: int = Field(default=30, ge=0)
     market_timezone: str = Field(default="America/New_York")
+    # Daily rollover blackout (market_timezone local time, e.g. 17:00 ET).
+    rollover_time: str = Field(default="17:00")
+    rollover_blackout_minutes: int = Field(default=15, ge=0)
+    # No new entries on Friday at/after this market-local time.
+    friday_no_entry_time: str = Field(default="17:00")
+    # Wide-spread filter: refuse entries when (ask-bid)/mid exceeds this
+    # fraction of price. 0 disables it.
+    max_spread_pct: float = Field(default=0.0005, ge=0)
+    # High-impact USD news blackout. ``news_events_file`` is the CSV written
+    # by mql5/ExportUSDEvents.mq5 (the Python MT5 package has no calendar
+    # API, so live events come from that export; re-run it weekly).
+    news_events_file: str = Field(default="")
+    news_blackout_before_minutes: int = Field(default=15, ge=0)
+    news_blackout_after_minutes: int = Field(default=30, ge=0)
 
     # ------------------------------------------------------------------
     # Risk controls
     # ------------------------------------------------------------------
     # Notional caps are full contract value (lots * contract size * price).
-    # The smallest XAUUSD trade (0.01 lot = 1 oz) must fit inside both.
-    position_size_pct: float = Field(default=0.10, ge=0, le=1)
-    max_position_notional: float = Field(default=10000.0, ge=0)
+    # Sizing is primarily by risk: quantity = (equity * per-trade risk) /
+    # stop distance, rounded down to the lot step (see risk rules). The
+    # notional caps remain as secondary ceilings; a max_position_notional
+    # of 0 means "no absolute cap".
+    position_size_pct: float = Field(default=1.0, ge=0, le=1)
+    max_position_notional: float = Field(default=0.0, ge=0)
     # Largest loss at the stop for one trade, as a fraction of equity.
     max_portfolio_risk_pct: float = Field(default=0.01, gt=0, le=1)
     max_shares_per_trade: int = Field(default=100, ge=0)
     max_lots_per_trade: Optional[float] = Field(default=None, ge=0)
-    max_concurrent_positions: int = Field(default=2, ge=0)
-    # All percentage values are fractions of price (0.012 == 1.2%).
-    stop_loss_min_pct: float = Field(default=0.010, gt=0, lt=1)
-    stop_loss_max_pct: float = Field(default=0.015, gt=0, lt=1)
+    max_concurrent_positions: int = Field(default=1, ge=0)
+    # All percentage values are fractions of price (0.012 == 1.2%). The band
+    # is a sanity guard against absurd stops; it must stay wide enough for
+    # ATR-based stops on M5 gold (well under the old 1% floor).
+    stop_loss_min_pct: float = Field(default=0.0005, gt=0, lt=1)
+    stop_loss_max_pct: float = Field(default=0.03, gt=0, lt=1)
     stop_loss_pct: float = Field(default=0.012, gt=0, lt=1)
     take_profit_pct: float = Field(default=0.04, gt=0, lt=1)
     min_reward_risk_ratio: float = Field(default=1.0, ge=0)
@@ -147,15 +174,6 @@ class Settings(BaseModel):
     # ------------------------------------------------------------------
     indicator_cache_ttl: float = Field(default=30.0, gt=0)
     cache_maxsize: int = Field(default=512, ge=1)
-
-    # ------------------------------------------------------------------
-    # Retry / backoff
-    # ------------------------------------------------------------------
-    retry_attempts: int = Field(default=4, ge=1)
-    retry_base_delay: float = Field(default=1.0, gt=0)
-    retry_max_delay: float = Field(default=30.0, gt=0)
-    retry_backoff_factor: float = Field(default=2.0, gt=1)
-    retry_jitter: bool = Field(default=True)
 
     # ------------------------------------------------------------------
     # Alerting
@@ -171,6 +189,7 @@ class Settings(BaseModel):
     # Persistence file paths (relative to project dir)
     # ------------------------------------------------------------------
     risk_state_file: str = Field(default="logs/risk_state.json")
+    pending_exits_file: str = Field(default="logs/pending_exits.json")
     trade_ledger_file: str = Field(default="logs/trade_ledger.json")
     db_path: str = Field(default="data/trading_bot.sqlite")
 
@@ -179,17 +198,17 @@ class Settings(BaseModel):
     # ------------------------------------------------------------------
     log_level: str = Field(default="INFO")
     log_dir: str = Field(default="logs")
-    log_file: str = Field(default="tradingbot.log")
+    log_file: str = Field(default="hg-trading-bot.log")
     log_max_bytes: int = Field(default=5_000_000, gt=0)
     log_backup_count: int = Field(default=5, ge=0)
 
     # ------------------------------------------------------------------
     # Validators
     # ------------------------------------------------------------------
-    @field_validator("market_open_time")
+    @field_validator("rollover_time", "friday_no_entry_time")
     @classmethod
-    def _validate_market_open(cls, value: str) -> str:
-        return cls._parse_hhmm("MARKET_OPEN_TIME", value)
+    def _validate_filter_times(cls, value: str) -> str:
+        return cls._parse_hhmm("HH:MM filter time", value)
 
     @field_validator("daily_summary_time")
     @classmethod
@@ -238,11 +257,11 @@ class Settings(BaseModel):
         return self
 
     def is_demo(self) -> bool:
-        """True when the system is restricted to MetaTrader5 demo accounts."""
+        """Return True when restricted to MetaTrader5 demo accounts."""
         return bool(self.mt5_demo_only)
 
     def is_paper(self) -> bool:
-        """True when only simulated money can be traded."""
+        """Return True when only simulated money can be traded."""
         return (
             self.is_demo()
             and not self.live_trading_enabled
@@ -300,20 +319,35 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         indicator_timeframe=os.getenv("INDICATOR_TIMEFRAME", "5 minutes"),
         indicator_lookback=int(os.getenv("INDICATOR_LOOKBACK", "200")),
         backtest_bars=int(os.getenv("BACKTEST_BARS", "20000")),
+        ma_fast_period=int(os.getenv("MA_FAST_PERIOD", "10")),
+        ma_slow_period=int(os.getenv("MA_SLOW_PERIOD", "30")),
+        allow_short=os.getenv("ALLOW_SHORT", "true").strip().lower() in {
+            "1", "true", "yes", "y", "on",
+        },
+        atr_period=int(os.getenv("ATR_PERIOD", "0")),
+        atr_stop_multiple=float(os.getenv("ATR_STOP_MULTIPLE", "1.5")),
+        atr_take_profit_multiple=float(os.getenv("ATR_TAKE_PROFIT_MULTIPLE", "3.0")),
+        htf_timeframe=os.getenv("HTF_TIMEFRAME", "").strip(),
+        htf_trend_period=int(os.getenv("HTF_TREND_PERIOD", "30")),
         time_filter_enabled=os.getenv("TIME_FILTER_ENABLED", "true").strip().lower() in {
             "1", "true", "yes", "y", "on",
         },
-        market_open_time=os.getenv("MARKET_OPEN_TIME", "09:30"),
-        opening_blackout_minutes=int(os.getenv("OPENING_BLACKOUT_MINUTES", "30")),
         market_timezone=os.getenv("MARKET_TIMEZONE", "America/New_York"),
-        position_size_pct=float(os.getenv("POSITION_SIZE_PCT", "0.10")),
-        max_position_notional=float(os.getenv("MAX_POSITION_NOTIONAL", "10000")),
+        rollover_time=os.getenv("ROLLOVER_TIME", "17:00"),
+        rollover_blackout_minutes=int(os.getenv("ROLLOVER_BLACKOUT_MINUTES", "15")),
+        friday_no_entry_time=os.getenv("FRIDAY_NO_ENTRY_TIME", "17:00"),
+        max_spread_pct=float(os.getenv("MAX_SPREAD_PCT", "0.0005")),
+        news_events_file=os.getenv("NEWS_EVENTS_FILE", "").strip(),
+        news_blackout_before_minutes=int(os.getenv("NEWS_BLACKOUT_BEFORE_MINUTES", "15")),
+        news_blackout_after_minutes=int(os.getenv("NEWS_BLACKOUT_AFTER_MINUTES", "30")),
+        position_size_pct=float(os.getenv("POSITION_SIZE_PCT", "1.0")),
+        max_position_notional=float(os.getenv("MAX_POSITION_NOTIONAL", "0")),
         max_portfolio_risk_pct=float(os.getenv("MAX_PORTFOLIO_RISK_PCT", "0.01")),
         max_shares_per_trade=int(os.getenv("MAX_SHARES_PER_TRADE", "100")),
         max_lots_per_trade=_env_optional_float("MT5_MAX_LOTS_PER_TRADE"),
-        max_concurrent_positions=int(os.getenv("MAX_CONCURRENT_POSITIONS", "2")),
-        stop_loss_min_pct=float(os.getenv("STOP_LOSS_MIN_PCT", "0.010")),
-        stop_loss_max_pct=float(os.getenv("STOP_LOSS_MAX_PCT", "0.015")),
+        max_concurrent_positions=int(os.getenv("MAX_CONCURRENT_POSITIONS", "1")),
+        stop_loss_min_pct=float(os.getenv("STOP_LOSS_MIN_PCT", "0.0005")),
+        stop_loss_max_pct=float(os.getenv("STOP_LOSS_MAX_PCT", "0.03")),
         stop_loss_pct=float(os.getenv("STOP_LOSS_PCT", "0.012")),
         take_profit_pct=float(os.getenv("TAKE_PROFIT_PCT", "0.04")),
         min_reward_risk_ratio=float(os.getenv("MIN_REWARD_RISK_RATIO", "1.0")),
@@ -324,13 +358,6 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         daily_loss_limit_pct=float(os.getenv("DAILY_LOSS_LIMIT_PCT", "0.0025")),
         indicator_cache_ttl=float(os.getenv("INDICATOR_CACHE_TTL", "30")),
         cache_maxsize=int(os.getenv("CACHE_MAXSIZE", "512")),
-        retry_attempts=int(os.getenv("RETRY_ATTEMPTS", "4")),
-        retry_base_delay=float(os.getenv("RETRY_BASE_DELAY", "1.0")),
-        retry_max_delay=float(os.getenv("RETRY_MAX_DELAY", "30.0")),
-        retry_backoff_factor=float(os.getenv("RETRY_BACKOFF_FACTOR", "2.0")),
-        retry_jitter=os.getenv("RETRY_JITTER", "true").strip().lower() in {
-            "1", "true", "yes", "y", "on",
-        },
         telegram_token=os.getenv("TELEGRAM_TOKEN", ""),
         telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", ""),
         telegram_enabled=os.getenv("TELEGRAM_ENABLED", "false").strip().lower() in {
@@ -339,6 +366,7 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         telegram_timeout=float(os.getenv("TELEGRAM_TIMEOUT", "5")),
         daily_summary_time=os.getenv("DAILY_SUMMARY_TIME", "22:00"),
         risk_state_file=os.getenv("RISK_STATE_FILE", "logs/risk_state.json"),
+        pending_exits_file=os.getenv("PENDING_EXITS_FILE", "logs/pending_exits.json"),
         trade_ledger_file=os.getenv("TRADE_LEDGER_FILE", "logs/trade_ledger.json"),
         db_path=os.getenv("DB_PATH", "data/trading_bot.sqlite"),
         log_level=os.getenv("LOG_LEVEL", "INFO"),
