@@ -93,6 +93,44 @@ class RiskEngine:
         with self._lock:
             return self._halt_reason
 
+    @property
+    def daily_loss_usd(self) -> float:
+        """Realized losses recorded against today's daily limit (USD)."""
+        with self._lock:
+            return self._daily_loss_usd
+
+    def daily_limit_usd(self, equity: float) -> float:
+        """Today's effective daily loss budget at ``equity`` (0 = disabled)."""
+        if not self.settings.daily_loss_limit_enabled:
+            return 0.0
+        return rules.effective_daily_limit_usd(self.settings, equity)
+
+    def _open_risk_usd(
+        self, positions: List[Dict[str, Any]], equity: float,
+    ) -> float:
+        """Planned stop-loss risk already reserved by open positions.
+
+        Positions whose stop/contract details are unavailable (e.g. entries
+        approved earlier in this same batch, not yet filled) reserve the
+        full per-trade risk budget each — unknown risk is never treated as
+        zero.
+        """
+        total = 0.0
+        fallback = equity * rules._as_float(
+            getattr(self.settings, "max_portfolio_risk_pct", 0.0025), 0.0025,
+        )
+        for position in positions or ():
+            if rules._as_float(position.get("qty")) == 0:
+                continue
+            symbol = str(position.get("symbol", ""))
+            try:
+                instrument = self._instrument(symbol)
+            except RiskDataUnavailableError:
+                instrument = UNIT_INSTRUMENT
+            risk = rules.position_risk_usd(position, instrument)
+            total += fallback if risk is None else risk
+        return total
+
     def assess(
         self,
         signal: Dict[str, Any],
@@ -175,10 +213,18 @@ class RiskEngine:
             decision["rejection_reason"] = reason
             return decision
 
-        # 5. Position sizing.
+        # 5. Position sizing. Open positions' planned risk and today's
+        # realized losses are reserved against the daily budget first, so
+        # aggregate planned risk stays within the daily limit (rule 2 only
+        # checks losses already realized; this reserves losses that would
+        # be realized if every open stop were hit).
         instrument = self._instrument(str(signal.get("symbol", "")))
+        with self._lock:
+            daily_loss_now = self._daily_loss_usd
+        open_risk = self._open_risk_usd(positions, equity)
         qty, size_reason = rules.compute_position_size(
             signal, account, self.settings, instrument,
+            open_risk_usd=open_risk, daily_loss_usd=daily_loss_now,
         )
         if qty is None:
             decision["reason"] = size_reason
@@ -194,9 +240,10 @@ class RiskEngine:
         self._record_rule(decision, str(detail["rule"]), ok, reason)
         # check_position_size recomputes size; trust compute_position_size.
 
-        # 6. Portfolio risk (per-trade risk vs equity).
+        # 6. Portfolio risk (per-trade risk vs equity and daily budget).
         ok, reason, detail = rules.check_portfolio_risk(
             signal, account, qty, self.settings, instrument,
+            open_risk_usd=open_risk, daily_loss_usd=daily_loss_now,
         )
         self._record_rule(decision, str(detail["rule"]), ok, reason)
         if not ok:
@@ -238,6 +285,12 @@ class RiskEngine:
 
         decision["approved"] = True
         decision["reason"] = "approved"
+        decision["planned_risk_usd"] = round(
+            rules.planned_risk_usd(signal, qty, self.settings, instrument), 2,
+        )
+        decision["open_risk_usd"] = round(open_risk, 2)
+        decision["daily_loss_usd"] = round(daily_loss_now, 2)
+        decision["daily_limit_usd"] = round(self.daily_limit_usd(equity), 2)
         decision["stop_price"] = round(stop_price, instrument.digits)
         decision["limit_price"] = round(limit_price, instrument.digits)
         decision["order"] = {
@@ -253,8 +306,11 @@ class RiskEngine:
             "risk_reason": "approved",
         }
         logger.info(
-            "Risk approved %s %s qty=%.4f stop=%.4f limit=%.4f",
+            "Risk approved %s %s qty=%.4f stop=%.4f limit=%.4f "
+            "planned_risk=$%.2f open_risk=$%.2f daily_loss=$%.2f/$%.2f",
             side, signal.get("symbol"), qty, stop_price, limit_price,
+            decision["planned_risk_usd"], open_risk, daily_loss_now,
+            decision["daily_limit_usd"],
         )
         return decision
 

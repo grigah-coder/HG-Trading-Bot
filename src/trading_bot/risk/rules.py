@@ -29,6 +29,80 @@ def _side(signal: Dict[str, Any]) -> str:
     return str(signal.get("side", "buy")).strip().lower()
 
 
+def effective_daily_limit_usd(settings: Any, equity: float) -> float:
+    """Return the daily loss budget in account currency.
+
+    The lower of the configured absolute amount and percentage-of-equity
+    limits (the percentage applies only when equity is known).
+    """
+    limit_usd = _as_float(getattr(settings, "daily_loss_limit_usd", 250.0))
+    pct = _as_float(getattr(settings, "daily_loss_limit_pct", 0.0))
+    if equity > 0 and pct > 0:
+        return min(limit_usd, equity * pct)
+    return limit_usd
+
+
+def daily_risk_remaining_usd(
+    settings: Any, equity: float, daily_loss_usd: float,
+    open_risk_usd: float = 0.0,
+) -> float:
+    """Daily budget left for a new trade's planned loss.
+
+    Realized losses today and the planned (stop-loss) risk of positions
+    already open are reserved first, so aggregate planned risk can never
+    exceed the daily limit. Returns infinity when the daily limit is off.
+    """
+    if not getattr(settings, "daily_loss_limit_enabled", True):
+        return float("inf")
+    limit = effective_daily_limit_usd(settings, equity)
+    return limit - _as_float(daily_loss_usd) - _as_float(open_risk_usd)
+
+
+def planned_risk_usd(
+    signal: Dict[str, Any], qty: float, settings: Any,
+    instrument: InstrumentSpec = UNIT_INSTRUMENT,
+) -> float:
+    """Worst-case planned loss of a trade in account currency.
+
+    Entry-to-stop distance plus the spread the entry pays, times the
+    contract value per lot (tick value / tick size, or contract size for
+    cash-quoted instruments), times the volume.
+    """
+    price = _as_float(signal.get("price"))
+    if price <= 0 or qty <= 0:
+        return 0.0
+    stop_pct = _as_float(signal.get("stop_loss_pct"), settings.stop_loss_pct)
+    risk_per_lot = (
+        abs(price * stop_pct) + instrument.spread
+    ) * instrument.value_per_lot
+    return risk_per_lot * qty
+
+
+def position_risk_usd(
+    position: Dict[str, Any], instrument: InstrumentSpec,
+) -> Optional[float]:
+    """Planned stop-loss risk of an open position, or ``None`` if unknown.
+
+    Uses the position's own stop when the broker reports one; falls back to
+    a fractional stop distance when present. ``None`` means the caller must
+    reserve a conservative amount instead of pretending the risk is zero.
+    """
+    qty = abs(_as_float(position.get("qty")))
+    if qty <= 0:
+        return 0.0
+    entry = _as_float(
+        position.get("avg_entry_price") or position.get("price_open"),
+    )
+    stop = _as_float(position.get("sl") or position.get("stop_price"))
+    if entry > 0 and stop > 0:
+        distance = abs(entry - stop)
+    elif entry > 0 and _as_float(position.get("stop_loss_pct")) > 0:
+        distance = entry * _as_float(position.get("stop_loss_pct"))
+    else:
+        return None
+    return (distance + instrument.spread) * instrument.value_per_lot * qty
+
+
 def check_account_tradable(account: Dict[str, Any]) -> RuleResult:
     """Return True when the account may trade."""
     if not account:
@@ -81,6 +155,9 @@ def check_symbol_not_already_held(
 def compute_position_size(
     signal: Dict[str, Any], account: Dict[str, Any], settings: Any,
     instrument: InstrumentSpec = UNIT_INSTRUMENT,
+    *,
+    open_risk_usd: float = 0.0,
+    daily_loss_usd: float = 0.0,
 ) -> Tuple[Optional[float], str]:
     """Compute the maximum allowable quantity for the signal.
 
@@ -90,6 +167,12 @@ def compute_position_size(
     (``position_size_pct`` share of equity and ``max_position_notional``,
     where 0 means no absolute cap) and the per-trade count cap remain as
     secondary ceilings and the smallest of all of them wins.
+
+    The risk budget is additionally capped at what remains of the daily
+    loss limit after today's realized losses and the planned risk of open
+    positions (``open_risk_usd``), so one trade can never plan to lose more
+    than the whole daily budget — the per-trade percentage and the daily
+    limit stay compatible even if the percentage is configured higher.
 
     Returns ``(qty, reason)``. ``qty`` is ``None`` when the trade cannot be
     sized (e.g. no price, no equity, or the caps are below the minimum lot).
@@ -122,7 +205,20 @@ def compute_position_size(
     risk_per_unit = (
         abs(price * stop_pct) + instrument.spread
     ) * instrument.value_per_lot
-    risk_budget = base * _as_float(settings.max_portfolio_risk_pct, 0.01)
+    risk_budget = base * _as_float(settings.max_portfolio_risk_pct, 0.0025)
+    # Never plan to lose more than today's remaining daily budget; open
+    # positions' planned risk is reserved against it first.
+    remaining_daily = daily_risk_remaining_usd(
+        settings, base, daily_loss_usd, open_risk_usd,
+    )
+    capped_by_daily = remaining_daily < risk_budget
+    if capped_by_daily:
+        risk_budget = max(0.0, remaining_daily)
+    if risk_budget <= 0:
+        return None, (
+            "daily loss/risk budget exhausted: no room for this trade's "
+            "planned risk today"
+        )
     by_risk = risk_budget / risk_per_unit if risk_per_unit > 0 else max_by_count
 
     wanted = min(max_notional / value_per_unit, max_by_count, by_risk)
@@ -131,13 +227,15 @@ def compute_position_size(
     qty = instrument.round_volume(wanted)
     if qty <= 0:
         minimum = max(instrument.volume_min, instrument.volume_step)
+        budget_note = "daily/per-trade risk budget" if capped_by_daily else "allowed risk"
         return None, (
             f"smallest tradable size {minimum:g} lots is worth "
             f"${minimum * value_per_unit:,.2f} notional / "
             f"${minimum * risk_per_unit:,.2f} at risk, above the allowed "
-            f"${wanted * value_per_unit:,.2f} / ${risk_budget:,.2f}"
+            f"${wanted * value_per_unit:,.2f} / ${risk_budget:,.2f} {budget_note}"
         )
-    return qty, f"sized to {qty:.4f} {count_label} by risk"
+    suffix = " (daily loss budget)" if capped_by_daily else ""
+    return qty, f"sized to {qty:.4f} {count_label} by risk{suffix}"
 
 
 def check_position_size(
@@ -157,27 +255,39 @@ def check_position_size(
 def check_portfolio_risk(
     signal: Dict[str, Any], account: Dict[str, Any], qty: float,
     settings: Any, instrument: InstrumentSpec = UNIT_INSTRUMENT,
+    *,
+    open_risk_usd: float = 0.0,
+    daily_loss_usd: float = 0.0,
 ) -> RuleResult:
-    """Return True when stop-distance risk is within the limit."""
+    """Return True when stop-distance risk is within every risk budget.
+
+    The proposed trade's planned loss must fit both the per-trade limit
+    (``max_portfolio_risk_pct`` of equity) and today's remaining daily
+    budget after realized losses and open positions' planned risk.
+    """
     price = _as_float(signal.get("price"))
     equity = _as_float(account.get("equity"))
     if price <= 0 or equity <= 0 or qty <= 0:
         return False, "no usable price/equity/qty for portfolio risk", {
             "rule": "portfolio_risk",
         }
-    stop_pct = _as_float(signal.get("stop_loss_pct"), settings.stop_loss_pct)
-    stop_price = (
-        price * (1.0 - stop_pct) if _side(signal) == "buy"
-        else price * (1.0 + stop_pct)
+    risk_usd = planned_risk_usd(signal, qty, settings, instrument)
+    per_trade_max = equity * _as_float(
+        getattr(settings, "max_portfolio_risk_pct", 0.0025), 0.0025,
     )
-    # The entry pays the spread, so a stop-out loses it on top of the stop.
-    risk_per_lot = (
-        (abs(price - stop_price) + instrument.spread) * instrument.value_per_lot
+    remaining_daily = daily_risk_remaining_usd(
+        settings, equity, daily_loss_usd, open_risk_usd,
     )
-    risk_usd = risk_per_lot * qty
-    max_risk_usd = equity * settings.max_portfolio_risk_pct
+    max_risk_usd = min(per_trade_max, remaining_daily)
     # Sizing rounds to the risk budget, so allow float epsilon at the cap.
     if risk_usd > max_risk_usd * (1.0 + 1e-9) + 1e-9:
+        if remaining_daily < per_trade_max:
+            return False, (
+                f"trade risk ${risk_usd:.2f} exceeds remaining daily "
+                f"risk budget ${max(0.0, remaining_daily):.2f} "
+                f"(daily loss ${daily_loss_usd:,.2f} + open risk "
+                f"${open_risk_usd:,.2f} already reserved)"
+            ), {"rule": "portfolio_risk"}
         return False, (
             f"trade risk ${risk_usd:.2f} exceeds max ${max_risk_usd:.2f}"
         ), {"rule": "portfolio_risk"}
@@ -235,9 +345,7 @@ def check_daily_loss_limit(
     """Return True when today's loss is under the limit."""
     if not settings.daily_loss_limit_enabled:
         return True, "daily loss limit disabled", {"rule": "daily_loss_limit"}
-    limit_usd = settings.daily_loss_limit_usd
-    limit_pct_usd = equity * settings.daily_loss_limit_pct
-    effective_limit = min(limit_usd, limit_pct_usd) if equity > 0 else limit_usd
+    effective_limit = effective_daily_limit_usd(settings, equity)
     if daily_loss_usd >= effective_limit:
         return False, (
             f"daily loss limit reached (${daily_loss_usd:.2f} >= "

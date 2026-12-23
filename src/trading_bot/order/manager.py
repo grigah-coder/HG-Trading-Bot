@@ -73,6 +73,9 @@ class OrderManager:
         # Entries are dropped after ``submission_failure_window`` reconciles
         # so a transient failure cannot block a symbol forever.
         self._failed_submissions: Dict[str, int] = {}
+        # order_id -> broker failure message (incl. MT5 retcode), so callers
+        # can report/notify the real reason instead of a generic failure.
+        self._submission_failure_texts: Dict[str, str] = {}
         # order_id -> consecutive reconciles missing from the broker list
         self._vanished_counts: Dict[str, int] = {}
         self._submission_failure_window = max(0, int(submission_failure_window))
@@ -178,6 +181,7 @@ class OrderManager:
             # Broker acknowledged: adopt its ids/status and clear any failure
             # marker (an uncertain timeout may have been resolved here).
             self._failed_submissions.pop(pending.order_id, None)
+            self._submission_failure_texts.pop(pending.order_id, None)
             broker_id = str(
                 submitted.get("order_id")
                 or submitted.get("id")
@@ -244,11 +248,21 @@ class OrderManager:
             time_in_force=pending.time_in_force,
         )
 
+    def submission_failure(self, order_id: str) -> Optional[str]:
+        """Return the broker's failure message for a recent submission.
+
+        ``None`` when this manager has no recorded failure for the order
+        (e.g. the broker returned no result rather than raising).
+        """
+        with self._lock:
+            return self._submission_failure_texts.get(str(order_id))
+
     def _record_submission_failure(
         self, order_id: str, exc: BaseException,
     ) -> None:
         """Track a failed submission without holding the caller's lock."""
         with self._lock:
+            self._submission_failure_texts[str(order_id)] = str(exc)
             self._record_submission_failure_locked(order_id)
         logger.warning(
             "Order submission failed for %s (%s): %s",
@@ -525,6 +539,7 @@ class OrderManager:
         ]
         for order_id in expired:
             self._failed_submissions.pop(order_id, None)
+            self._submission_failure_texts.pop(order_id, None)
             order = self._orders.get(order_id)
             if order is None:
                 continue
