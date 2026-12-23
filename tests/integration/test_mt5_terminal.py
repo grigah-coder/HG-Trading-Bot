@@ -46,6 +46,8 @@ def settings(tmp_path):
         db_path=str(tmp_path / "bot.sqlite"),
         trade_ledger_file=str(tmp_path / "ledger.json"),
         risk_state_file=str(tmp_path / "risk.json"),
+        pending_exits_file=str(tmp_path / "pending_exits.json"),
+        telegram_state_file=str(tmp_path / "notified.json"),
     )
 
 
@@ -86,9 +88,10 @@ def bot(settings, terminal):
 # ---------------------------------------------------------------------------
 def test_buy_is_sized_in_lots_and_accepted(bot, terminal):
     position = bot.buy()
-    # Risk-based sizing: 1% of $100k equity = $1,000 budget at the stop;
-    # one lot risks $3,650 * 1.2% * 100 = $4,380, so 0.228 lots, floored to 0.22.
-    assert position.volume == 0.22
+    # Risk-based sizing: the budget is the lower of the per-trade limit
+    # (0.25% of $100k = $250) and the daily loss limit ($250); one lot
+    # risks $3,650 * 1.2% * 100 = $4,380, so 0.057 lots, floored to 0.05.
+    assert position.volume == 0.05
     assert position.sl == pytest.approx(3650.0 * 0.988, abs=0.01)
     assert position.tp == pytest.approx(3650.0 * 1.04, abs=0.01)
     assert terminal.requests[-1]["type_filling"] == terminal.ORDER_FILLING_FOK
@@ -218,9 +221,11 @@ def test_loss_while_the_bot_was_off_is_counted_once(bot, settings, terminal):
 
 
 def test_daily_limit_blocks_entries_but_not_exits(settings, terminal):
-    bot = Bot(settings.model_copy(update={"daily_loss_limit_usd": 10.0}), terminal)
+    # A $100 daily budget still sizes the first trade (0.02 lots); a $150
+    # realized loss then trips the breaker.
+    bot = Bot(settings.model_copy(update={"daily_loss_limit_usd": 100.0}), terminal)
     bot.buy()
-    bot.parts["risk_engine"].record_loss(50.0)
+    bot.parts["risk_engine"].record_loss(150.0)
     assert bot.step(CROSS_DOWN)["exits"] == 1
     assert terminal.positions == []
     bot.parts["strategy"]._seen_ids.clear()  # same bar, so same signal id
@@ -340,7 +345,7 @@ def test_backtest_trades_in_lots_and_closes_on_sells(settings, terminal, monkeyp
     assert {t.exit_reason for t in result.trades} >= {"sell_signal"}
     trade = result.trades[0]
     # Risk-based size (see test_buy_is_sized_in_lots_and_accepted).
-    assert trade.quantity == 0.22
+    assert trade.quantity == 0.05
     direction = 1.0 if trade.side == "buy" else -1.0
     assert trade.pnl == pytest.approx(
         direction * (trade.exit_price - trade.entry_price) * trade.quantity * 100,

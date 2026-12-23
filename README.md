@@ -145,6 +145,7 @@ buy-and-hold gold on the same capital:
 
 ```bash
 # Baseline (original MA crossover, long-only, fixed % stops) — the reference
+# variant only; the live bot defaults to long+short via ALLOW_SHORT (below).
 python scripts/research.py --data data/xauusd_h1_train.csv --baseline     --walk-forward --events data/USD_high_impact_events.csv --log variants.jsonl
 
 # Upgraded switches: ATR stops, H4 closed-bar trend filter, long+short
@@ -161,12 +162,23 @@ results and the buy-and-hold comparison.
 ## Strategy and risk (current)
 
 * MA crossover (default 10/30) on closed bars; long **and** short
-  (`ALLOW_SHORT`), one open trade at a time, flip = close then open.
+  (`ALLOW_SHORT`, default `true`), one open trade at a time, flip = close
+  then open. With `ALLOW_SHORT=false` a sell cross only closes a long and
+  is ignored when flat — selling to close is never a short entry.
 * Optional higher-timeframe trend filter using **closed** HTF bars only.
 * Stops: ATR-based when `ATR_PERIOD > 0`, otherwise fixed percentages with a
   sanity band. Take-profit likewise.
-* Sizing by risk: quantity whose loss at the stop equals
-  `MAX_PORTFOLIO_RISK_PCT` of equity, rounded **down** to the broker lot step.
+* Sizing by risk: quantity whose loss at the stop equals the risk budget,
+  rounded **down** to the broker lot step. The budget is the *lower* of the
+  per-trade limit (`MAX_PORTFOLIO_RISK_PCT` of equity, default 0.25%) and
+  what remains of the daily loss limit after today's realized losses **and**
+  the planned risk of positions already open. A single trade therefore can
+  never plan to lose more than the whole daily budget (`DAILY_LOSS_LIMIT_USD`
+  or `DAILY_LOSS_LIMIT_PCT` of equity, whichever is lower — $250 at $100k with
+  the defaults), even if `MAX_PORTFOLIO_RISK_PCT` is configured higher in an
+  existing `.env`; matching the two percentages (both 0.0025 by default)
+  avoids silently smaller sizes. If the smallest tradable lot no longer fits
+  the remaining daily budget, the trade is rejected with that reason.
 * Entry filters: high-impact USD news blackout, wide-spread cap, daily
   rollover blackout, Friday-evening no-entry cut-off — the same data live and
   in backtests. Exits are never blocked by these filters.
@@ -176,11 +188,19 @@ results and the buy-and-hold comparison.
 ## Verification status
 
 Unit/integration tests, `ruff check src tests` and `mypy src` are enforced in
-CI (Python 3.10/3.12, Windows/Linux). Not verifiable from a Linux sandbox
-without a MetaTrader5 terminal: re-exporting bars from a real demo account,
-compiling `ExportUSDEvents.mq5` in MetaEditor, and live fill behaviour. The
-walk-forward and final test-set evaluations require the exported CSVs above;
-no results are claimed for them until those runs exist.
+CI (Python 3.10/3.12, Windows/Linux); the tests mock MT5 and Telegram, so no
+real account or chat is needed. Not verifiable from a Linux sandbox without a
+MetaTrader5 terminal: re-exporting bars from a real demo account, compiling
+`ExportUSDEvents.mq5` in MetaEditor, and live fill behaviour on a real demo
+account — a demo-account smoke run (start the bot, confirm the startup
+Telegram, watch one signal/blocked/opened cycle in the logs) is still required
+before trusting any deployment. The walk-forward and final test-set
+evaluations require the exported CSVs above; no results are claimed for them
+until those runs exist.
+
+Passing tests, receiving signals and seeing fills do **not** establish that
+the strategy is profitable. Treat Telegram notifications as an operations
+signal, not evidence of an edge.
 
 The engine runs until interrupted. `SIGINT`/`SIGTERM` trigger a graceful
 shutdown: the scheduler stops, open work is reconciled and monitoring is
@@ -188,11 +208,27 @@ closed.
 
 ## Telegram messages
 
-The bot can message you when it buys or sells (price, size, stop-loss,
-take-profit, result and reason), when an order fails or a signal is skipped, when
-the daily loss limit pauses buying, when MT5 is disconnected for 5 minutes or
-sends no prices for 75, and when it starts or stops. Once a day it sends a
-summary of the last 24 hours.
+Telegram messages always describe **real, broker-confirmed events** — the bot
+never invents a trade to look busy. Delivery runs on a background worker with
+a bounded timeout, so a Telegram outage can neither stall trading nor cause a
+duplicate order; messages queued while the internet is down are sent when it
+returns. Deal notifications are idempotent: broker deal ids already reported
+are persisted (`TELEGRAM_STATE_FILE`), so restarts, reconnects and history
+backfills never resend an old "TRADE OPENED"/"TRADE CLOSED".
+
+| Message | Meaning |
+|---|---|
+| `Bot started` / `Bot stopped` | Process started/stopped (DEMO mode, masked account, balance/equity, open positions). |
+| `📊 SIGNAL` | The strategy produced a signal. **Not a trade** — no order has been confirmed. |
+| `TRADE BLOCKED` | Risk/filter rejection with the exact reason; no order was sent. Rate-limited per symbol/side/reason. |
+| `ORDER FAILED` | MT5 rejected the order (retcode shown); no position was opened. |
+| `🟢 TRADE OPENED` / `🔴 TRADE OPENED` | MT5 confirmed the opening deal (BUY long / SELL short), with entry, stop-loss, take-profit and ticket. |
+| `⚪ TRADE CLOSED` | MT5 confirmed the closing deal, with entry/exit, realized P/L from broker deal data (gross, commission, swap, net), reason (`Stop Loss`/`Take Profit`/`Manual`/`Signal exit`/`Unknown` — never guessed) and duration. `🟡 TRADE PARTIALLY CLOSED` for partial closes; cumulative P/L follows until the final close. |
+| `HEARTBEAT` | Periodic health line (see below). |
+| Problems / pauses | MT5 disconnected ~5 minutes, no new prices ~75 minutes (after the daily break), daily-loss-limit pause/resume. |
+| `Daily summary` | Last-24-hours totals: opened (BUY/SELL) and closed positions, wins/losses, gross/commission/swap/net P/L, balance/equity, open positions, daily-limit status. |
+
+Setup:
 
 1. In Telegram, message `@BotFather`, send `/newbot` and copy the token into
    `TELEGRAM_TOKEN` in `.env`. Anyone with the token can control your Telegram
@@ -202,25 +238,78 @@ summary of the last 24 hours.
    `TELEGRAM_CHAT_ID` and set `TELEGRAM_ENABLED=true`.
 4. Run the same command again. A test message should arrive.
 
+Useful settings (all require `TELEGRAM_ENABLED=true`; startup fails fast with
+a clear error if it is enabled without token/chat id):
+
+```env
+TELEGRAM_NOTIFY_SIGNALS=true          # SIGNAL messages
+TELEGRAM_NOTIFY_TRADES=true           # TRADE OPENED / CLOSED (deals only)
+TELEGRAM_NOTIFY_RISK_REJECTIONS=true  # TRADE BLOCKED (cooldown-limited)
+TELEGRAM_NOTIFY_ORDER_FAILURES=true   # ORDER FAILED / close failures
+TELEGRAM_NOTIFY_HEARTBEAT=false       # HEARTBEAT messages to Telegram
+TELEGRAM_HEARTBEAT_INTERVAL_MINUTES=5
+TELEGRAM_RISK_REJECTION_COOLDOWN_MINUTES=30
+DAILY_SUMMARY_TIME=22:00
+```
+
+The heartbeat is logged locally every `TELEGRAM_HEARTBEAT_INTERVAL_MINUTES`
+regardless; it is sent to Telegram only when `TELEGRAM_NOTIFY_HEARTBEAT=true`.
+It reports the truthful state (`HEARTBEAT — OK` only when MT5 is connected,
+data is fresh and the pass had no errors; otherwise `DEGRADED`), including the
+last bar, last strategy evaluation, last signal result, open-position count and
+last order attempt. Persistent problems still raise their own alerts.
+
 `DAILY_SUMMARY_TIME` is in the PC's local time (default `22:00`; empty turns it
-off). If the bot was off at that time, the summary is sent when it next starts.
-Messages written while the internet is down are sent when it returns. The bot
-cannot message you if the PC is off or its window is closed with the X.
+off) and covers the 24 hours up to that time; the daily *loss-limit* day is
+`MARKET_TIMEZONE` (default `America/New_York`), as shown in the summary. If the
+bot was off at the summary time, it is sent when it next starts. The bot cannot
+message you if the PC is off or its window is closed with the X.
 
 ## How positions are handled
 
-* The bot is long-only. A sell signal closes its own position by ticket; it never
-  opens a short.
+* Entries are long and short when `ALLOW_SHORT=true` (the default): a buy cross
+  opens/keeps a long, a sell cross opens a short, and an opposite cross closes
+  the held position first, then flips. With `ALLOW_SHORT=false`, a sell cross
+  only closes a long (by ticket) and is ignored while flat. A sell-to-close is
+  never reported as a short entry.
 * It only sees positions it opened itself (matched by magic number, which is the
   account login). Manual trades and other robots are left alone.
-* Size is capped by `POSITION_SIZE_PCT` and `MAX_POSITION_NOTIONAL`, both in full
-  contract value (lots x 100 oz x price), then rounded down to the lot step. If
-  the caps are below 0.01 lot the trade is refused and the reason is logged.
+* Size is set by risk (see "Strategy and risk" above) with `POSITION_SIZE_PCT`
+  and `MAX_POSITION_NOTIONAL` as secondary full-contract-value ceilings
+  (lots x 100 oz x price), rounded down to the lot step. If even the minimum
+  lot breaches the risk/daily budget, the trade is refused (`TRADE BLOCKED`)
+  and the reason is logged.
 * Realized losses, including stop-loss hits and manual closes, are read from MT5
   deal history. At `DAILY_LOSS_LIMIT_USD` or `DAILY_LOSS_LIMIT_PCT`, whichever is
   lower, new entries stop until the next market day. Exits keep working.
 * Stopping the bot leaves open positions in place with their stop-loss and
   take-profit.
+
+## Why didn't it trade? (diagnosing quiet periods)
+
+A healthy bot with no crossover looks exactly like a broken one unless you read
+the per-pass logs. Each scheduler pass logs its stages (set `LOG_LEVEL=DEBUG`
+for the per-bar detail):
+
+1. `Market data XAUUSD 5 minutes: N bars, latest=..., fresh=True` (DEBUG) —
+   or a `stale/missing` warning with the bar count.
+2. `Strategy ma_cross XAUUSD: HOLD (no crossover) fast=... slow=...` (DEBUG),
+   `insufficient bars`, or the cross itself (INFO). `Strategy evaluated: 0
+   signal(s) [HOLD (no crossover)]` (INFO) summarises every pass.
+3. A `📊 SIGNAL` Telegram message (when enabled) means a real cross occurred —
+   it is **not** a filled trade.
+4. `Risk approved/rejected ... planned_risk=$...` or a `TRADE BLOCKED` message
+   with the exact rule that refused the trade (daily budget, already held,
+   spread/news filter, smallest-lot sizing, …).
+5. `Order request BUY XAUUSD qty=... stop=...` followed by the MT5 result
+   (`retcode=... comment=...`) or an `ORDER FAILED` message.
+6. `TRADE OPENED`/`TRADE CLOSED` Telegram messages arrive only when MT5 deal
+   history confirms the fills — the authoritative record.
+
+If the log stops at stage 1–2 for hours, that is usually correct behaviour:
+the 10/30 MA simply has not crossed on closed M5 bars. The heartbeat line
+(every 5 minutes by default) confirms MT5 connectivity, data freshness, the
+last evaluation and the last signal result at a glance.
 
 ## Testing and linting
 
@@ -228,14 +317,15 @@ The tests run on any system: without the Windows package they use the simulated
 terminal in `tests/fake_mt5.py`.
 
 ```bash
-# Tests
+# Tests (mocked MT5/Telegram; no real account needed)
 pytest -q
 
 # Tests with coverage
 pytest -q --cov=trading_bot
 
-# Lint
+# Lint and type check (same commands as CI)
 ruff check src tests
+mypy src
 ```
 
 ## Operating mode

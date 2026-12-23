@@ -300,8 +300,11 @@ class TestRiskEngineHappyPath:
         )
         assert decision["approved"] is True
         assert decision["order"] is not None
-        # Risk-based sizing: 1% of $10k = $100 budget / (100 * 1.2%) = 83.33
-        assert decision["qty"] == pytest.approx(83.3333, abs=0.01)
+        # Risk-based sizing: budget is the lower of the per-trade limit
+        # (0.25% of $10k = $25) and the remaining daily budget
+        # (min($250, 0.25% of $10k) = $25): $25 / (100 * 1.2%) = 20.83
+        assert decision["qty"] == pytest.approx(20.8333, abs=0.01)
+        assert decision["planned_risk_usd"] == pytest.approx(25.0, abs=0.01)
         assert decision["stop_price"] == pytest.approx(98.8)
         assert decision["limit_price"] == pytest.approx(104.0)
         assert all(r["passed"] for r in decision["rules"])
@@ -451,3 +454,102 @@ class TestRiskStatePersistence:
         reloaded = RiskEngine(_settings(risk_state_file=str(path)))
         assert reloaded._daily_loss_usd == 120.0
         assert reloaded.is_halted() is True
+
+
+# ---------------------------------------------------------------------------
+# Per-trade risk vs daily loss limit (aggregate budget enforcement)
+# ---------------------------------------------------------------------------
+
+def _gold_spec():
+    from trading_bot.instrument import InstrumentSpec
+
+    # XAUUSD-like: $100 per $1 move per lot, 0.01 lot minimum/step.
+    return InstrumentSpec(
+        symbol="XAUUSD", value_per_lot=100.0, volume_min=0.01,
+        volume_step=0.01, volume_max=100.0, digits=2, spread=0.0,
+    )
+
+
+def _gold_signal(price=3650.0, stop_pct=0.012):
+    return {
+        "symbol": "XAUUSD", "side": "buy", "price": price,
+        "stop_loss_pct": stop_pct, "take_profit_pct": 0.04,
+        "signal_id": "gold-1",
+    }
+
+
+def _gold_account(equity=100000.0):
+    account = _account(equity=equity, cash=equity)
+    account["status"] = "demo"
+    return account
+
+
+class TestDailyBudgetCompatibility:
+    """A single trade must never plan to lose more than the daily budget."""
+
+    def test_defaults_are_compatible(self):
+        settings = _settings()
+        assert settings.max_portfolio_risk_pct <= settings.daily_loss_limit_pct
+
+    def test_sizing_capped_by_daily_limit(self):
+        # $100k equity: per-trade 0.25% = $250 and daily limit min($250,
+        # 0.25% of equity) = $250. One lot risks 3650*1.2%*100 = $4,380,
+        # so the size is floored to 0.05 lots ($219 planned risk).
+        spec = _gold_spec()
+        engine = RiskEngine(_settings(), instruments=lambda symbol: spec)
+        decision = engine.assess(_gold_signal(), _gold_account(), [])
+        assert decision["approved"] is True
+        assert decision["qty"] == pytest.approx(0.05)
+        assert decision["planned_risk_usd"] <= 250.0
+        assert decision["daily_limit_usd"] == pytest.approx(250.0)
+
+    def test_trade_breaching_remaining_daily_budget_is_rejected(self):
+        # $240 of today's $250 budget already lost: the smallest lot risks
+        # $43.80 at the stop, which no longer fits, so the trade is refused.
+        spec = _gold_spec()
+        engine = RiskEngine(_settings(), instruments=lambda symbol: spec)
+        engine.record_loss(240.0)
+        assert engine.is_halted() is False  # under the limit, just nearly
+        decision = engine.assess(_gold_signal(), _gold_account(), [])
+        assert decision["approved"] is False
+        assert "daily" in decision["rejection_reason"]
+
+    def test_aggregate_open_risk_is_reserved(self):
+        # An open position already risks $219 of the $250 daily budget; a
+        # second trade's minimum-lot risk ($43.80) no longer fits.
+        spec = _gold_spec()
+        settings = _settings(max_concurrent_positions=5)
+        engine = RiskEngine(settings, instruments=lambda symbol: spec)
+        open_position = {
+            "symbol": "OTHER", "qty": 0.05, "side": "long",
+            "avg_entry_price": 3650.0, "sl": 3650.0 * 0.988,
+        }
+        decision = engine.assess(
+            _gold_signal(), _gold_account(), [open_position],
+        )
+        assert decision["approved"] is False
+        assert "daily" in decision["rejection_reason"]
+
+    def test_pending_position_without_stop_reserves_full_budget(self):
+        # Approved-but-unfilled entries have no SL yet; they reserve the
+        # full per-trade budget rather than counting as zero risk.
+        spec = _gold_spec()
+        settings = _settings(max_concurrent_positions=5)
+        engine = RiskEngine(settings, instruments=lambda symbol: spec)
+        pending = {"symbol": "OTHER", "qty": 0.05, "side": "long",
+                   "pending": True}
+        decision = engine.assess(
+            _gold_signal(), _gold_account(), [pending],
+        )
+        assert decision["approved"] is False
+        assert "daily" in decision["rejection_reason"]
+
+    def test_portfolio_risk_rule_reports_daily_budget(self):
+        spec = _gold_spec()
+        ok, reason, _ = rules.check_portfolio_risk(
+            _gold_signal(), _gold_account(), 0.02, _settings(), spec,
+            open_risk_usd=200.0, daily_loss_usd=0.0,
+        )
+        # 0.02 lots risks $87.60 but only $50 of the daily budget remains.
+        assert ok is False
+        assert "remaining daily" in reason

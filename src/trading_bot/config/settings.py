@@ -153,7 +153,13 @@ class Settings(BaseModel):
     position_size_pct: float = Field(default=1.0, ge=0, le=1)
     max_position_notional: float = Field(default=0.0, ge=0)
     # Largest loss at the stop for one trade, as a fraction of equity.
-    max_portfolio_risk_pct: float = Field(default=0.01, gt=0, le=1)
+    # The default matches the daily loss limit percentage below (0.25%):
+    # a single trade planned at 1% could stop out beyond the whole daily
+    # budget. The risk engine additionally caps every trade's planned loss
+    # at the daily budget remaining after realized losses and the planned
+    # risk of positions already open, so even a larger configured value
+    # cannot breach the daily limit (see risk rules).
+    max_portfolio_risk_pct: float = Field(default=0.0025, gt=0, le=1)
     max_shares_per_trade: int = Field(default=100, ge=0)
     max_lots_per_trade: Optional[float] = Field(default=None, ge=0)
     max_concurrent_positions: int = Field(default=1, ge=0)
@@ -182,6 +188,20 @@ class Settings(BaseModel):
     telegram_chat_id: str = Field(default="")
     telegram_enabled: bool = Field(default=False)
     telegram_timeout: float = Field(default=5.0, gt=0)
+    # Which real events are worth a Telegram message. Trade messages are
+    # only ever sent for broker-confirmed events (deals), never for signals
+    # or submissions alone. All of these require TELEGRAM_ENABLED=true.
+    telegram_notify_signals: bool = Field(default=True)
+    telegram_notify_trades: bool = Field(default=True)
+    telegram_notify_risk_rejections: bool = Field(default=True)
+    telegram_notify_order_failures: bool = Field(default=True)
+    # Heartbeat is off by default: it repeats on a fixed cadence whether or
+    # not anything happened. Local heartbeat log lines are always written.
+    telegram_notify_heartbeat: bool = Field(default=False)
+    telegram_heartbeat_interval_minutes: int = Field(default=5, gt=0, le=1440)
+    # Minimum minutes between identical TRADE BLOCKED messages (same symbol,
+    # side and reason), so a persistent rejection cannot spam the chat.
+    telegram_risk_rejection_cooldown_minutes: int = Field(default=30, ge=0)
     # Local time (HH:MM) of the daily summary; empty turns it off.
     daily_summary_time: str = Field(default="22:00")
 
@@ -190,6 +210,10 @@ class Settings(BaseModel):
     # ------------------------------------------------------------------
     risk_state_file: str = Field(default="logs/risk_state.json")
     pending_exits_file: str = Field(default="logs/pending_exits.json")
+    # Broker deal ids already reported to Telegram; persisted so a restart
+    # or a history backfill never resends old trade notifications. Empty
+    # disables the file (in-memory tracking only).
+    telegram_state_file: str = Field(default="logs/notified_deals.json")
     trade_ledger_file: str = Field(default="logs/trade_ledger.json")
     db_path: str = Field(default="data/trading_bot.sqlite")
 
@@ -277,6 +301,13 @@ class Settings(BaseModel):
         }
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    text = os.getenv(name, "").strip().lower()
+    if not text:
+        return default
+    return text in {"1", "true", "yes", "y", "on"}
+
+
 def _env_login(value: Optional[str]) -> int:
     """Parse ``MT5_LOGIN``; blank or placeholder text means "not set" (0)."""
     text = str(value or "").strip()
@@ -342,7 +373,7 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         news_blackout_after_minutes=int(os.getenv("NEWS_BLACKOUT_AFTER_MINUTES", "30")),
         position_size_pct=float(os.getenv("POSITION_SIZE_PCT", "1.0")),
         max_position_notional=float(os.getenv("MAX_POSITION_NOTIONAL", "0")),
-        max_portfolio_risk_pct=float(os.getenv("MAX_PORTFOLIO_RISK_PCT", "0.01")),
+        max_portfolio_risk_pct=float(os.getenv("MAX_PORTFOLIO_RISK_PCT", "0.0025")),
         max_shares_per_trade=int(os.getenv("MAX_SHARES_PER_TRADE", "100")),
         max_lots_per_trade=_env_optional_float("MT5_MAX_LOTS_PER_TRADE"),
         max_concurrent_positions=int(os.getenv("MAX_CONCURRENT_POSITIONS", "1")),
@@ -364,9 +395,27 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
             "1", "true", "yes", "y", "on",
         },
         telegram_timeout=float(os.getenv("TELEGRAM_TIMEOUT", "5")),
+        telegram_notify_signals=_env_bool("TELEGRAM_NOTIFY_SIGNALS", True),
+        telegram_notify_trades=_env_bool("TELEGRAM_NOTIFY_TRADES", True),
+        telegram_notify_risk_rejections=_env_bool(
+            "TELEGRAM_NOTIFY_RISK_REJECTIONS", True,
+        ),
+        telegram_notify_order_failures=_env_bool(
+            "TELEGRAM_NOTIFY_ORDER_FAILURES", True,
+        ),
+        telegram_notify_heartbeat=_env_bool("TELEGRAM_NOTIFY_HEARTBEAT", False),
+        telegram_heartbeat_interval_minutes=int(
+            os.getenv("TELEGRAM_HEARTBEAT_INTERVAL_MINUTES", "5"),
+        ),
+        telegram_risk_rejection_cooldown_minutes=int(
+            os.getenv("TELEGRAM_RISK_REJECTION_COOLDOWN_MINUTES", "30"),
+        ),
         daily_summary_time=os.getenv("DAILY_SUMMARY_TIME", "22:00"),
         risk_state_file=os.getenv("RISK_STATE_FILE", "logs/risk_state.json"),
         pending_exits_file=os.getenv("PENDING_EXITS_FILE", "logs/pending_exits.json"),
+        telegram_state_file=os.getenv(
+            "TELEGRAM_STATE_FILE", "logs/notified_deals.json",
+        ),
         trade_ledger_file=os.getenv("TRADE_LEDGER_FILE", "logs/trade_ledger.json"),
         db_path=os.getenv("DB_PATH", "data/trading_bot.sqlite"),
         log_level=os.getenv("LOG_LEVEL", "INFO"),

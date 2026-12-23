@@ -363,8 +363,14 @@ def _tradable_account():
 
 
 def test_concurrent_position_cap_limits_a_single_batch():
-    """Approved-but-unfilled entries count toward the concurrency cap."""
-    settings = _make_settings(max_concurrent_positions=2)
+    """Approved-but-unfilled entries count toward the concurrency cap.
+
+    The daily loss limit is disabled here so the concurrency cap (not the
+    aggregate daily-risk reservation) is what limits the batch to two.
+    """
+    settings = _make_settings(
+        max_concurrent_positions=2, daily_loss_limit_enabled=False,
+    )
     risk = RiskEngine(settings)
     strategy = _MockStrategy(signals=[
         _risk_signal("AAPL"),

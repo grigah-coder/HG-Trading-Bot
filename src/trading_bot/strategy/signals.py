@@ -246,27 +246,58 @@ class MovingAverageCrossStrategy(Strategy):
                 closes.append(None)
 
         if len(closes) < self.slow_period:
+            logger.debug(
+                "Strategy %s %s: HOLD (insufficient bars: %d < %d)",
+                self.name, symbol, len(closes), self.slow_period,
+            )
             return None
 
         fast = sma(closes, self.fast_period)
         slow = sma(closes, self.slow_period)
         if fast[-1] is None or slow[-1] is None:
+            logger.debug(
+                "Strategy %s %s: HOLD (MA not ready: fast=%s slow=%s)",
+                self.name, symbol, fast[-1] if fast else None,
+                slow[-1] if slow else None,
+            )
             return None
 
         last_bar = symbol_bars[-1]
         # Signals are priced at the last close, not at the fast SMA value.
         price = closes[-1]
         if price is None or price <= 0:
+            logger.debug(
+                "Strategy %s %s: HOLD (no usable close on last bar)",
+                self.name, symbol,
+            )
             return None
 
         last_ts = str(last_bar.get("timestamp", ""))
+        prev_fast = fast[-2] if len(fast) >= 2 else None
+        prev_slow = slow[-2] if len(slow) >= 2 else None
         # Crossover -> buy; crossunder -> sell.
         if crossover(fast, slow)[-1]:
             side = "buy"
         elif crossunder(fast, slow)[-1]:
             side = "sell"
         else:
+            logger.debug(
+                "Strategy %s %s: HOLD (no crossover) fast=%.4f slow=%.4f "
+                "prev_fast=%s prev_slow=%s bar=%s",
+                self.name, symbol, fast[-1], slow[-1],
+                f"{prev_fast:.4f}" if prev_fast is not None else "n/a",
+                f"{prev_slow:.4f}" if prev_slow is not None else "n/a",
+                last_ts,
+            )
             return None
+        logger.debug(
+            "Strategy %s %s: %s fast=%.4f slow=%.4f prev_fast=%s "
+            "prev_slow=%s bar=%s price=%.4f",
+            self.name, symbol, side.upper(), fast[-1], slow[-1],
+            f"{prev_fast:.4f}" if prev_fast is not None else "n/a",
+            f"{prev_slow:.4f}" if prev_slow is not None else "n/a",
+            last_ts, price,
+        )
 
         if not self._htf_allows(symbol, side, last_bar):
             logger.info(

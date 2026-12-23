@@ -420,10 +420,14 @@ class Mt5BrokerAdapter:
         return "sell signal" if self._is_own(deal) else "closed in MT5"
 
     def _normalize_deal(self, deal: Any) -> dict[str, Any]:
-        net = sum(
-            _as_float(getattr(deal, field, None))
+        # MT5 reports commission and swap as negative charges; ``net`` is
+        # the realized result including all of them. The parts are carried
+        # separately so notifications/summaries can show gross P/L,
+        # commission and swap instead of only the net figure.
+        parts = {
+            field: _as_float(getattr(deal, field, None))
             for field in ("profit", "commission", "swap", "fee")
-        )
+        }
         return {
             "deal_id": str(int(deal.ticket)),
             "order_id": str(int(deal.order)),
@@ -433,7 +437,11 @@ class Mt5BrokerAdapter:
             "is_exit": int(deal.entry) != mt5.DEAL_ENTRY_IN,
             "quantity": _as_float(deal.volume),
             "price": _as_float(deal.price),
-            "net": net,
+            "profit": parts["profit"],
+            "commission": parts["commission"],
+            "swap": parts["swap"],
+            "fee": parts["fee"],
+            "net": sum(parts.values()),
             "reason": self._close_reason(deal),
             "time": self.server_clock.to_utc(deal.time),
         }
@@ -590,6 +598,10 @@ class Mt5BrokerAdapter:
         if retcode in _ACCEPTED_RETCODES:
             return
         hint = _RETCODE_HINTS.get(retcode) or str(getattr(result, "comment", "") or "")
+        logger.warning(
+            "MT5 rejected %s: retcode=%s %s; no position was opened by "
+            "this request", context, retcode, hint,
+        )
         raise OrderRejectedError(
             f"{context} rejected (retcode={retcode}{': ' + hint if hint else ''})"
         )
@@ -682,7 +694,18 @@ class Mt5BrokerAdapter:
             request["sl"] = round(float(stop), spec.digits)
         if limit:
             request["tp"] = round(float(limit), spec.digits)
+        logger.info(
+            "MT5 order request %s %s volume=%s price=%.2f sl=%s tp=%s",
+            side.upper(), symbol, volume, price,
+            request.get("sl"), request.get("tp"),
+        )
         result = self._send(request, context)
+        logger.info(
+            "MT5 order_send result %s %s retcode=%s comment=%r order=%s deal=%s",
+            side.upper(), symbol, int(getattr(result, "retcode", 0) or 0),
+            str(getattr(result, "comment", "") or ""),
+            getattr(result, "order", 0), getattr(result, "deal", 0),
+        )
         return self._order_send_result_to_dict(result, symbol, order_type, volume, price)
 
     def _order_send_result_to_dict(
@@ -742,6 +765,10 @@ class Mt5BrokerAdapter:
         trade_mode = int(getattr(info, "trade_mode", -1))
         return {
             "account_id": str(getattr(info, "login", "")),
+            "login": int(getattr(info, "login", 0) or 0),
+            # The server name is connection configuration, not account_info;
+            # it is safe to show (unlike the password) and useful in logs.
+            "server": self._server,
             "trade_mode": trade_mode,
             "trade_mode_demo": trade_mode == int(mt5.ACCOUNT_TRADE_MODE_DEMO),
             "status": (

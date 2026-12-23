@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
@@ -49,6 +51,17 @@ _HALTED = "circuit breaker halted; no new trades"
 _DEAL_LOOKBACK = timedelta(days=30)
 # Overlap between two deal queries; duplicates are skipped by deal id.
 _DEAL_OVERLAP = timedelta(days=1)
+# On a first-ever run (no notified-deals file yet), deals older than this
+# are recorded silently instead of flooding Telegram with history. Deals
+# from the last day — e.g. a stop-loss hit while the bot was briefly off —
+# are still reported once.
+_DEAL_SEED_AGE = timedelta(days=1)
+
+
+def _retcode_of(text: Any) -> Optional[int]:
+    """Extract an MT5 retcode from an error message, if present."""
+    match = re.search(r"retcode=(\d+)", str(text or ""))
+    return int(match.group(1)) if match else None
 
 
 # ---------------------------------------------------------------------------
@@ -168,12 +181,12 @@ class TradingEngine:
         self.monitoring = monitoring
         self.reporter = Reporter(
             settings=settings, monitoring=monitoring,
-            broker=broker_adapter, database=database,
+            broker=broker_adapter, database=database, risk=risk_engine,
         )
 
         self._iteration = 0
         self._lock = threading.Lock()
-        # broker order id -> cumulative filled qty already processed
+        # Broker order id -> cumulative filled qty already processed.
         self._processed_fills: Dict[str, float] = {}
         self._halt_reported = False
         # Last status line logged, and the iteration it was logged on.
@@ -182,6 +195,23 @@ class TradingEngine:
         # Broker deals already recorded, and when they were last read.
         self._processed_deals: set[str] = set()
         self._deals_synced_at: Optional[datetime] = None
+        # Deal ids already reported to Telegram, persisted across restarts
+        # (``telegram_state_file``) so a restart/backfill cannot resend.
+        self._constructed_at = datetime.now(timezone.utc)
+        self._telegram_state_path = str(
+            getattr(settings, "telegram_state_file", "") or ""
+        )
+        self._notified_deals: Dict[str, str] = {}
+        self._notified_file_existed = False
+        self._load_notified_deals()
+        # Heartbeat / diagnostics snapshot (see _maybe_heartbeat).
+        self._heartbeat_last_mono = time.monotonic()
+        self._last_evaluation_at: Optional[datetime] = None
+        self._last_signal_result = "not evaluated yet"
+        self._last_order_attempt = "none"
+        self._last_bar_times: Dict[str, str] = {}
+        self._last_data_fresh = True
+        self._last_open_positions = 0
         # (symbol, closing side) exits not executed yet. Persisted to
         # ``pending_exits_file`` so a failed exit survives a restart.
         self._pending_exits: set[tuple[str, str]] = set()
@@ -227,6 +257,22 @@ class TradingEngine:
             raise ConfigurationError(
                 "risk engine is required; trades cannot proceed without it"
             )
+        # Telegram credentials are validated at startup when enabled, so a
+        # typo fails fast here instead of silently never messaging. (The
+        # --telegram-test helper deliberately bypasses this check: its job
+        # is to discover the chat id.)
+        if bool(getattr(self.settings, "telegram_enabled", False)):
+            token = str(getattr(self.settings, "telegram_token", "") or "").strip()
+            chat_id = str(getattr(self.settings, "telegram_chat_id", "") or "").strip()
+            if (
+                not token or token.startswith("your_")
+                or not chat_id or chat_id.startswith("your_")
+            ):
+                raise ConfigurationError(
+                    "TELEGRAM_ENABLED=true but TELEGRAM_TOKEN / "
+                    "TELEGRAM_CHAT_ID are missing or still placeholder "
+                    "values; run: python -m trading_bot --telegram-test"
+                )
         logger.info(
             "Engine validated (paper=%s, watchlist=%d symbols)",
             self.settings.is_paper(),
@@ -244,6 +290,7 @@ class TradingEngine:
         iteration continues with a safe (no-trade) outcome.
         """
         self._iteration += 1
+        logger.debug("Scheduler iteration %d started", self._iteration)
         summary: Dict[str, Any] = {
             "iteration": self._iteration,
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -278,6 +325,7 @@ class TradingEngine:
             # A halt blocks new entries only; open positions can still exit.
             halted = self._check_halt(summary)
             if bars is None:
+                self._last_signal_result = "not evaluated (no market data)"
                 return self._finish(summary)
 
             # 2. Strategy -> signals
@@ -288,6 +336,26 @@ class TradingEngine:
                 except Exception as exc:  # noqa: BLE001
                     summary["errors"].append(f"strategy error: {exc}")
                     logger.error("Strategy failed: %s", exc, exc_info=True)
+                    self._last_signal_result = "strategy error"
+            else:
+                self._last_signal_result = "no strategy configured"
+            self._last_evaluation_at = datetime.now(timezone.utc)
+            if signals:
+                self._last_signal_result = ", ".join(
+                    f"{str(s.get('side', 'buy')).upper()} "
+                    f"{str(s.get('symbol', '')).upper()}"
+                    for s in signals
+                )
+            elif self._last_signal_result != "strategy error":
+                self._last_signal_result = "HOLD (no crossover)"
+            logger.info(
+                "Strategy evaluated: %d signal(s) [%s]",
+                len(signals), self._last_signal_result,
+            )
+            # A signal is not a trade: notify it as SIGNAL (when enabled)
+            # before any risk check or order submission happens.
+            for signal in signals:
+                self.reporter.signal_detected(signal)
             signals = self._with_pending_exits(signals, bars)
             summary["signals"] = len(signals)
             self.state.increment("signals_generated", len(signals))
@@ -416,7 +484,9 @@ class TradingEngine:
                     logger.info(
                         "Risk rejected %s %s: %s", side, signal.get("symbol"), reason,
                     )
-                    self.reporter.buy_skipped(signal.get("symbol"), reason)
+                    self.reporter.trade_blocked(
+                        str(signal.get("symbol") or ""), side, reason,
+                    )
                     self.state.increment("signals_rejected")
                     self._save_risk_event({
                         "event_type": "rejected",
@@ -429,25 +499,86 @@ class TradingEngine:
                     })
 
             # 5-7. Order management -> broker execution -> fills
+            # NOTE: a submission result is not a filled trade. TRADE OPENED
+            # notifications come only from broker-confirmed deals in
+            # _sync_deals, never from this loop.
             for signal, decision in approved:
                 order = self._build_order(signal, decision)
+                logger.info(
+                    "Order request %s %s qty=%s price=%s stop=%s take_profit=%s "
+                    "planned_risk=%s",
+                    str(order.get("side") or "").upper(), order.get("symbol"),
+                    order.get("quantity"), signal.get("price"),
+                    order.get("stop_price"), order.get("limit_price"),
+                    decision.get("planned_risk_usd"),
+                )
+                self._last_order_attempt = (
+                    f"{str(order.get('side') or '').upper()} "
+                    f"{order.get('symbol')} requested"
+                )
                 try:
                     submitted = self._submit_order(order, summary)
                 except Exception as exc:  # noqa: BLE001
                     summary["failed"] += 1
                     summary["errors"].append(f"order submission failed: {exc}")
                     logger.error("Order submission failed: %s", exc, exc_info=True)
-                    self.reporter.buy_failed(order.get("symbol"), str(exc))
+                    retcode = _retcode_of(exc)
+                    self._last_order_attempt = (
+                        f"{str(order.get('side') or '').upper()} "
+                        f"{order.get('symbol')} FAILED"
+                        + (f" (retcode {retcode})" if retcode is not None else "")
+                    )
+                    self.reporter.order_failed(
+                        str(order.get("symbol") or ""),
+                        str(order.get("side") or "buy"), str(exc),
+                        retcode=retcode,
+                    )
                     continue
                 if submitted is None:
                     summary["failed"] += 1
                     summary["errors"].append(
                         f"order submission failed for {order.get('symbol')}"
                     )
-                    self.reporter.buy_failed(
-                        order.get("symbol"), "MT5 did not accept the order.",
+                    # The order manager converts broker rejections to None
+                    # but keeps the failure text (with the MT5 retcode).
+                    failure_text = ""
+                    lookup = getattr(
+                        self.order_manager, "submission_failure", None,
+                    )
+                    if callable(lookup):
+                        try:
+                            failure_text = str(
+                                lookup(str(order.get("order_id"))) or ""
+                            )
+                        except Exception:  # noqa: BLE001
+                            failure_text = ""
+                    retcode = _retcode_of(failure_text)
+                    self._last_order_attempt = (
+                        f"{str(order.get('side') or '').upper()} "
+                        f"{order.get('symbol')} FAILED"
+                        + (f" (retcode {retcode})" if retcode is not None else "")
+                    )
+                    self.reporter.order_failed(
+                        str(order.get("symbol") or ""),
+                        str(order.get("side") or "buy"),
+                        failure_text
+                        or "MT5 did not accept the order; no confirmation received.",
+                        retcode=retcode,
                     )
                     continue
+                retcode = submitted.get("retcode")
+                self._last_order_attempt = (
+                    f"{str(order.get('side') or '').upper()} "
+                    f"{order.get('symbol')} submitted "
+                    f"order={submitted.get('order_id')}"
+                    + (f" retcode={retcode}" if retcode is not None else "")
+                )
+                logger.info(
+                    "Order submitted %s %s retcode=%s comment=%r status=%s "
+                    "(TRADE OPENED is reported when the broker deal confirms)",
+                    str(order.get("side") or "").upper(), order.get("symbol"),
+                    retcode, submitted.get("comment"), submitted.get("status"),
+                )
                 summary["orders"] += 1
                 self.state.increment("orders_submitted")
                 if self.database is not None:
@@ -507,6 +638,7 @@ class TradingEngine:
         if self.data_provider is None:
             summary["errors"].append("no data provider")
             self.state.set_data_stale(True)
+            self._last_data_fresh = False
             return None
         bars: Dict[str, List[Dict[str, Any]]] = {}
         data_stale = False
@@ -519,14 +651,27 @@ class TradingEngine:
                 if not symbol_bars or not self.data_provider.is_data_fresh(symbol):
                     summary["errors"].append(f"stale/missing data for {symbol}")
                     data_stale = True
+                    logger.warning(
+                        "Market data %s %s: stale/missing (%d bars)",
+                        symbol, self.settings.indicator_timeframe,
+                        len(symbol_bars or []),
+                    )
                     continue
                 bars[symbol] = symbol_bars
+                latest = str(symbol_bars[-1].get("timestamp", "unknown"))
+                self._last_bar_times[str(symbol).upper()] = latest
+                logger.debug(
+                    "Market data %s %s: %d bars, latest=%s, fresh=True",
+                    symbol, self.settings.indicator_timeframe,
+                    len(symbol_bars), latest,
+                )
                 self._load_htf_bars(symbol)
             except Exception as exc:  # noqa: BLE001
                 summary["errors"].append(f"data error for {symbol}: {exc}")
                 data_stale = True
         # Stale only when at least one symbol failed this pass.
         self.state.set_data_stale(data_stale)
+        self._last_data_fresh = not data_stale and bool(bars)
         return bars
 
     def _load_htf_bars(self, symbol: str) -> None:
@@ -630,6 +775,73 @@ class TradingEngine:
             os.replace(tmp_path, path)
         except Exception as exc:  # noqa: BLE001 - never break trading
             logger.warning("Could not save pending exits %s: %s", path, exc)
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    # -- notified-deals persistence (Telegram idempotency) ----------------
+    def _load_notified_deals(self) -> None:
+        path = self._telegram_state_path
+        if not path or not os.path.exists(path):
+            return
+        self._notified_file_existed = True
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except Exception as exc:  # noqa: BLE001 - corrupt state is non-fatal
+            logger.warning("Could not read notified deals %s: %s", path, exc)
+            return
+        entries = (
+            payload.get("notified_deals") if isinstance(payload, dict)
+            else payload
+        )
+        if isinstance(entries, dict):
+            self._notified_deals = {
+                str(k): str(v) for k, v in entries.items() if str(k)
+            }
+        elif isinstance(entries, list):
+            self._notified_deals = {
+                str(item): "" for item in entries if str(item)
+            }
+        if self._notified_deals:
+            logger.info(
+                "Loaded %d already-notified deal id(s) from %s",
+                len(self._notified_deals), path,
+            )
+
+    def _persist_notified_deals(self) -> None:
+        path = self._telegram_state_path
+        if not path:
+            return
+        # Keep only what deal history can still return (lookback + overlap,
+        # plus a day of slack), so the file stays bounded forever.
+        cutoff = (
+            datetime.now(timezone.utc) - _DEAL_LOOKBACK - _DEAL_OVERLAP
+        ).isoformat()
+        self._notified_deals = {
+            deal_id: when
+            for deal_id, when in self._notified_deals.items()
+            if not when or when >= cutoff
+        }
+        payload = {
+            "notified_deals": self._notified_deals,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        tmp_path = ""
+        try:
+            directory = os.path.dirname(os.path.abspath(path)) or "."
+            os.makedirs(directory, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=".notified_deals.", suffix=".tmp", dir=directory,
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, path)
+        except Exception as exc:  # noqa: BLE001 - never break trading
+            logger.warning("Could not save notified deals %s: %s", path, exc)
         finally:
             if tmp_path and os.path.exists(tmp_path):
                 try:
@@ -751,7 +963,78 @@ class TradingEngine:
         self._report_status(summary["errors"])
         self.reporter.status([e for e in summary["errors"] if e != _HALTED])
         self.reporter.daily_summary()
+        self._maybe_heartbeat(summary)
         return summary
+
+    def _heartbeat_snapshot(self, summary: Dict[str, Any]) -> Dict[str, Any]:
+        """Truthful health snapshot for the heartbeat line."""
+        connected: Optional[bool] = None
+        checker = getattr(self.broker_adapter, "is_connected", None)
+        if callable(checker):
+            try:
+                connected = bool(checker())
+            except Exception:  # noqa: BLE001 - report unknown, not OK
+                connected = False
+        # Refresh the open-position count when the broker can answer.
+        counter = getattr(self.broker_adapter, "get_positions", None)
+        if callable(counter):
+            try:
+                self._last_open_positions = len(counter() or [])
+            except Exception:  # noqa: BLE001 - keep last known count
+                pass
+        errors = [e for e in summary.get("errors", []) if e != _HALTED]
+        data_fresh = bool(getattr(self, "_last_data_fresh", True))
+        ok = connected is not False and data_fresh and not errors
+        watchlist = list(getattr(self.settings, "watchlist", []) or [])
+        symbol = watchlist[0] if watchlist else ""
+        return {
+            "ok": ok,
+            "mt5_connected": bool(connected),
+            "data_fresh": data_fresh,
+            "symbol": symbol,
+            "timeframe": str(
+                getattr(self.settings, "indicator_timeframe", "") or ""
+            ),
+            "last_bar": self._last_bar_times.get(str(symbol).upper(), "unknown"),
+            "last_evaluation": (
+                self._last_evaluation_at.isoformat(timespec="seconds")
+                if self._last_evaluation_at else "unknown"
+            ),
+            "last_signal": self._last_signal_result,
+            "open_positions": self._last_open_positions,
+            "last_order_attempt": self._last_order_attempt,
+            "iteration": self._iteration,
+            "errors": errors,
+        }
+
+    def _maybe_heartbeat(self, summary: Dict[str, Any]) -> None:
+        """Log a heartbeat every configured interval; Telegram if enabled.
+
+        The local log line is always written (so "is it alive?" is answerable
+        from the log file), while the Telegram copy is sent only when
+        ``TELEGRAM_NOTIFY_HEARTBEAT=true``. An unhealthy state is reported
+        as DEGRADED here and by the persistent-problem alerts separately.
+        """
+        try:
+            interval_minutes = int(
+                getattr(self.settings, "telegram_heartbeat_interval_minutes", 5)
+                or 5
+            )
+        except (TypeError, ValueError):
+            interval_minutes = 5
+        now_mono = time.monotonic()
+        if now_mono - self._heartbeat_last_mono < interval_minutes * 60:
+            return
+        self._heartbeat_last_mono = now_mono
+        snapshot = self._heartbeat_snapshot(summary)
+        lines = self.reporter.heartbeat(snapshot)
+        if not lines:
+            lines = self.reporter.heartbeat_lines(snapshot)
+        text = " | ".join(lines)
+        if snapshot["ok"]:
+            logger.info("%s", text)
+        else:
+            logger.warning("%s", text)
 
     def _report_status(self, errors: List[str]) -> None:
         """Log whether the bot can trade: on every change, then periodically.
@@ -981,7 +1264,18 @@ class TradingEngine:
         if submitted is None:
             summary["failed"] += 1
             summary["errors"].append(f"exit order submission failed for {symbol}")
-            self.reporter.close_failed(symbol, str(order.get("side") or "sell"), ticket, "MT5 did not accept the order.")
+            failure_text = ""
+            lookup = getattr(self.order_manager, "submission_failure", None)
+            if callable(lookup):
+                try:
+                    failure_text = str(lookup(str(order.get("order_id"))) or "")
+                except Exception:  # noqa: BLE001
+                    failure_text = ""
+            self._last_order_attempt = f"CLOSE {symbol} FAILED"
+            self.reporter.close_failed(
+                symbol, str(order.get("side") or "sell"), ticket,
+                failure_text or "MT5 did not accept the order.",
+            )
             return False
 
         summary["orders"] += 1
@@ -1017,7 +1311,9 @@ class TradingEngine:
         if self.broker_adapter is None:
             return []
         try:
-            return self.broker_adapter.get_positions() or []
+            positions = self.broker_adapter.get_positions() or []
+            self._last_open_positions = len(positions)
+            return positions
         except Exception as exc:  # noqa: BLE001
             summary["errors"].append(f"position fetch failed: {exc}")
             self.state.set_data_stale(True)
@@ -1062,6 +1358,7 @@ class TradingEngine:
             return
         try:
             positions = self.broker_adapter.get_positions() or []
+            self._last_open_positions = len(positions)
             orders = self.broker_adapter.get_orders() or []
 
             # Detect new fills/terminal states before the manager reconciles
@@ -1159,7 +1456,31 @@ class TradingEngine:
                 logger.warning("Could not save deal %s: %s", deal["deal_id"], exc)
         if saved is not None:  # not already recorded before a restart
             self.state.increment("orders_filled")
-            self.reporter.deal(deal)
+        # Telegram notification, exactly once per broker deal. The persisted
+        # notified set (plus the DB's own dedup) makes restarts, reconnects
+        # and history backfills safe: an already-reported deal is never
+        # resent, and a deal already in the DB from an earlier run is only
+        # marked, not resent. On a first-ever run, deals older than a day
+        # are seeded silently (still recorded above and counted for risk).
+        deal_id = str(deal.get("deal_id") or "")
+        if deal_id and deal_id not in self._notified_deals:
+            deal_time = deal.get("time")
+            if isinstance(deal_time, datetime) and deal_time.tzinfo is None:
+                deal_time = deal_time.replace(tzinfo=timezone.utc)
+            seeded = (
+                not self._notified_file_existed
+                and isinstance(deal_time, datetime)
+                and deal_time < self._constructed_at - _DEAL_SEED_AGE
+            )
+            already_in_db = saved is None and self.database is not None
+            if seeded:
+                logger.debug("Seeded old deal %s without notifying", deal_id)
+            elif not already_in_db:
+                self.reporter.deal(deal)
+            self._notified_deals[deal_id] = (
+                deal_time.isoformat() if isinstance(deal_time, datetime) else ""
+            )
+            self._persist_notified_deals()
         # An entry deal can also cost money (commission).
         if deal["net"] < 0 and self.risk_engine is not None:
             self.risk_engine.record_loss(
@@ -1169,6 +1490,13 @@ class TradingEngine:
             logger.info(
                 "Position %s closed at %.2f, result %.2f",
                 deal["position_id"], deal["price"], deal["net"],
+            )
+        else:
+            logger.info(
+                "Broker deal confirmed %s %s qty=%s price=%s position=%s",
+                str(deal.get("side") or "").upper(), deal.get("symbol"),
+                deal.get("quantity"), deal.get("price"),
+                deal.get("position_id"),
             )
 
     def _process_fills(

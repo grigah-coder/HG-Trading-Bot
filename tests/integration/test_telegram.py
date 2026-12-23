@@ -48,7 +48,7 @@ class Phone:
 @pytest.fixture
 def bot(settings, terminal):  # noqa: F811
     # Message-format tests: long-only (no flip into a short) and no daily-loss
-    # halt noise; position size is risk-based (0.22 lots at these prices).
+    # halt noise; position size is risk-based (0.05 lots at these prices).
     long_only = settings.model_copy(
         update={"allow_short": False, "daily_loss_limit_enabled": False}
     )
@@ -61,21 +61,31 @@ def bot(settings, terminal):  # noqa: F811
 def test_buy_message(bot, terminal):  # noqa: F811
     phone = Phone(bot)
     terminal.bid = 3650.0
-    (message,) = phone.after(CROSS_UP)
+    signal, message = phone.after(CROSS_UP)
+    # The signal is reported as a SIGNAL first — it is not a trade yet.
+    assert signal.startswith("📊 SIGNAL — XAUUSD")
+    assert "Direction: BUY" in signal
+    assert "not an executed trade" in signal
+    # The broker-confirmed deal then reports the opened trade (0.05 lots:
+    # the $250 daily risk budget over $4,380 risk per lot, floored).
     lines = message.splitlines()
-    assert lines[0] == "BUY XAUUSD (long): 0.22 lots at 3,650.23"
-    assert lines[1] == "Stop-loss: 3,606.20 (about -$968.66)"
-    assert lines[2] == "Take-profit: 3,796.00 (about +$3,206.94)"
+    assert lines[0] == "🟢 TRADE OPENED — XAUUSD"
+    assert "Side: BUY (long)" in message
+    assert "Volume: 0.05 lots" in message
+    assert "Entry: 3,650.23" in message
+    assert "Stop-loss: 3,606.20 (about -$220.15)" in message
+    assert "Take-profit: 3,796.00 (about +$728.85)" in message
+    assert "Mode: DEMO" in message
     assert phone.after(CROSS_UP) == []  # reported once
 
 
-@pytest.mark.parametrize(("event", "reason", "result"), [
-    ("stop", "stop-loss hit", "-$968.66"),
-    ("target", "take-profit hit", "+$3,206.94"),
-    ("hand", "closed by hand in MT5", "-$5.06"),
-    ("signal", "sell signal", "-$5.06"),
+@pytest.mark.parametrize(("event", "label", "result"), [
+    ("stop", "Stop Loss", "-$220.15"),
+    ("target", "Take Profit", "+$728.85"),
+    ("hand", "Manual", "-$1.15"),
+    ("signal", "Signal exit", "-$1.15"),
 ])
-def test_sell_message(bot, terminal, event, reason, result):  # noqa: F811
+def test_sell_message(bot, terminal, event, label, result):  # noqa: F811
     phone = Phone(bot)
     position = bot.buy()
     if event == "stop":
@@ -85,10 +95,13 @@ def test_sell_message(bot, terminal, event, reason, result):  # noqa: F811
     elif event == "hand":
         terminal.close_by_hand(position)
     messages = phone.after(*([CROSS_DOWN] if event == "signal" else []))
-    assert len(messages) == 1
-    assert "(entered at 3,650.23)" in messages[0]
-    assert f"Result: {result}" in messages[0]
-    assert f"Reason: {reason}" in messages[0]
+    closed = next(m for m in messages if "TRADE CLOSED" in m)
+    assert "TRADE PARTIALLY CLOSED" not in closed
+    assert "⚪ TRADE CLOSED — XAUUSD" in closed
+    assert "Entry: 3,650.23" in closed
+    assert f"Realized P/L: {result}" in closed
+    assert f"Reason: {label}" in closed
+    assert "Mode: DEMO" in closed
 
 
 def test_trades_while_off_are_reported_once(bot, settings, terminal):  # noqa: F811
@@ -101,34 +114,45 @@ def test_trades_while_off_are_reported_once(bot, settings, terminal):  # noqa: F
     for _ in range(2):
         restarted = Bot(quiet, terminal)
         sent += [a["message"] for a in restarted.parts["monitoring"].recent_alerts()]
-    assert [m.split()[0] for m in sent] == ["SELL"]
+    assert len(sent) == 1
+    assert "TRADE CLOSED" in sent[0]
 
 
 def test_failed_orders(bot, terminal):  # noqa: F811
     phone = Phone(bot)
     terminal.bid, terminal.next_retcode = 3650.0, terminal.TRADE_RETCODE_REJECT
-    (message,) = phone.after(CROSS_UP)
-    assert "BUY XAUUSD FAILED" in message
+    signal, message = phone.after(CROSS_UP)
+    assert signal.startswith("📊 SIGNAL")
+    # A rejected order is an ORDER FAILED with the MT5 retcode — never a
+    # fake TRADE OPENED.
+    assert "ORDER FAILED — XAUUSD" in message
+    assert "MT5 retcode: 10006" in message
+    assert "No position was opened." in message
+    assert "TRADE OPENED" not in message
 
     terminal._open({"symbol": "XAUUSD", "type": 0, "volume": 0.02,
                     "magic": terminal.login}, 3650.0)
     bot.step()
     sent = []
-    for _ in range(3):  # retried on every pass, reported once
+    for _ in range(3):  # retried on every pass, failure reported once
         terminal.next_retcode = terminal.TRADE_RETCODE_REQUOTE
         sent += phone.after(CROSS_DOWN)
-    assert len(sent) == 1
-    assert "SELL XAUUSD FAILED" in sent[0]
+    failed = [m for m in sent if "FAILED; the position is still open" in m]
+    assert len(failed) == 1
+    assert "SELL XAUUSD FAILED" in failed[0]
     (message,) = phone.after()
-    assert message.startswith("SELL XAUUSD: 0.02 lots")
+    assert "TRADE CLOSED — XAUUSD" in message
 
 
 def test_skipped_buy_says_why(settings, terminal):  # noqa: F811
     small = settings.model_copy(update={"max_position_notional": 2500.0})
     phone = Phone(Bot(small, terminal))
     terminal.bid = 3650.0
-    (message,) = phone.after(CROSS_UP)
-    assert "skipped" in message and len(message.splitlines()) == 2
+    messages = phone.after(CROSS_UP)
+    assert any(m.startswith("📊 SIGNAL") for m in messages)
+    blocked = next(m for m in messages if "TRADE BLOCKED" in m)
+    assert "Signal: BUY" in blocked
+    assert "No order was sent." in blocked
 
 
 def test_loss_limit_pause_and_resume(settings, terminal, monkeypatch):  # noqa: F811
@@ -198,13 +222,16 @@ def test_daily_summary_adds_up_and_is_sent_once(bot, settings, terminal):  # noq
     assert not any("summary" in m for m in phone.after())
 
     summary = next(m for m in phone.after(minutes=2) if m.startswith("Daily"))
-    # 3,206.94 won; 200.00 lost plus two commissions of 0.10.
-    assert "Result: +$3,006.74" in summary
-    assert "Opened: 2, closed: 2" in summary
+    # 728.85 won (0.05 lots); 200.00 lost plus two commissions of 0.10.
+    assert "Result: +$528.65" in summary
+    assert "Opened: 2 (BUY 2, SELL 0), closed: 2" in summary
+    assert "Gross P/L: +$528.85" in summary
+    assert "commission: -$0.20" in summary
     assert "Won: 1, lost: 1" in summary
-    assert "Best: +$3,206.94, worst: -$200.10" in summary
+    assert "Best: +$728.85, worst: -$200.10" in summary
+    assert "Daily loss limit:" in summary
     assert "Open positions: none" in summary
-    assert "All trades so far: 2 closed, +$3,006.74" in summary
+    assert "All trades so far: 2 closed, +$528.65" in summary
 
     assert phone.after(minutes=1) == []
     again = Phone(Bot(bot.engine.settings, terminal), phone.now)
