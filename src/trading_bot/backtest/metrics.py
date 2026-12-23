@@ -42,6 +42,7 @@ def returns_from_equity(equity: Sequence[float]) -> List[float]:
 
 
 def total_return(equity: Sequence[float]) -> float:
+    """Return the total return across an equity curve."""
     eq = _as_floats(equity)
     if len(eq) < 2 or eq[0] <= 0:
         return 0.0

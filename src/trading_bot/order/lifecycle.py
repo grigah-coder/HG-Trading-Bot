@@ -1,6 +1,6 @@
 """Order lifecycle state machine.
 
-Defines canonical order statuses (normalized from Alpaca's varying strings),
+Defines canonical order statuses (normalized from broker status strings),
 the :class:`Order` dataclass that tracks a single order through its life, and
 transition validation so an order can only move through states the broker
 actually permits.
@@ -19,10 +19,6 @@ from typing import Any, Dict, Optional
 from trading_bot.logging_config import get_logger
 
 logger = get_logger(__name__)
-
-# Protective bracket leg kinds.
-STOP_LOSS = "stop_loss"
-TAKE_PROFIT = "take_profit"
 
 # ---------------------------------------------------------------------------
 # Canonical statuses
@@ -47,47 +43,42 @@ TERMINAL_STATES = frozenset(
     {"filled", "canceled", "cancelled", "expired", "rejected", "error", "done_for_day"}
 )
 
-# Protective-leg statuses that bracket an entry order.
-PROTECTIVE_STATES = frozenset({STOP_LOSS, TAKE_PROFIT})
-
 # Transitions the broker permits, keyed by current status -> allowed next.
 # A status may transition to itself (e.g. repeated fill reports).
 _TRANSITIONS: Dict[str, frozenset[str]] = {
-    "pending": {"pending_new", "new", "rejected", "canceled", "cancelled"},
-    "pending_new": {"new", "partially_filled", "filled", "canceled", "cancelled", "rejected"},
-    "pending_replace": {"new", "partially_filled", "filled", "canceled", "cancelled"},
-    "submitted": {"new", "accepted", "partially_filled", "filled", "canceled", "cancelled", "rejected"},
-    "new": {"partially_filled", "filled", "canceled", "cancelled", "rejected"},
-    "accepted": {"partially_filled", "filled", "canceled", "cancelled"},
-    "accepted_for_bidding": {"filled", "canceled", "cancelled", "expired", "done_for_day"},
-    "open": {"partially_filled", "filled", "canceled", "cancelled"},
-    "held": {"new", "canceled", "cancelled", "expired"},
-    "partially_filled": {"filled", "canceled", "cancelled"},
+    "pending": frozenset({"pending_new", "new", "rejected", "canceled", "cancelled"}),
+    "pending_new": frozenset({"new", "partially_filled", "filled", "canceled", "cancelled", "rejected"}),
+    "pending_replace": frozenset({"new", "partially_filled", "filled", "canceled", "cancelled"}),
+    "submitted": frozenset({"new", "accepted", "partially_filled", "filled", "canceled", "cancelled", "rejected"}),
+    "new": frozenset({"partially_filled", "filled", "canceled", "cancelled", "rejected"}),
+    "accepted": frozenset({"partially_filled", "filled", "canceled", "cancelled"}),
+    "accepted_for_bidding": frozenset({"filled", "canceled", "cancelled", "expired", "done_for_day"}),
+    "open": frozenset({"partially_filled", "filled", "canceled", "cancelled"}),
+    "held": frozenset({"new", "canceled", "cancelled", "expired"}),
+    "partially_filled": frozenset({"filled", "canceled", "cancelled"}),
     # Terminal states: self-loop only.
-    "filled": {"filled"},
-    "canceled": {"canceled"},
-    "cancelled": {"cancelled"},
-    "expired": {"expired"},
-    "rejected": {"rejected"},
-    "error": {"error"},
-    "done_for_day": {"done_for_day"},
+    "filled": frozenset({"filled"}),
+    "canceled": frozenset({"canceled"}),
+    "cancelled": frozenset({"cancelled"}),
+    "expired": frozenset({"expired"}),
+    "rejected": frozenset({"rejected"}),
+    "error": frozenset({"error"}),
+    "done_for_day": frozenset({"done_for_day"}),
 }
 
 
 def is_open(status: str) -> bool:
+    """Return True when ``status`` is a working (non-terminal) state."""
     return status.lower() in OPEN_STATES
 
 
 def is_terminal(status: str) -> bool:
+    """Return True when ``status`` is a terminal state."""
     return status.lower() in TERMINAL_STATES
 
 
-def is_protective_leg(kind: str) -> bool:
-    return kind.lower() in PROTECTIVE_STATES
-
-
 def valid_transition(from_status: str, to_status: str) -> bool:
-    """True when ``to_status`` is a legal next state for ``from_status``."""
+    """Return True when ``to_status`` may follow ``from_status``."""
     frm = from_status.lower()
     to = to_status.lower()
     if frm == to:
@@ -101,6 +92,7 @@ def valid_transition(from_status: str, to_status: str) -> bool:
 
 
 def normalize_status(value: Any) -> str:
+    """Return the canonical lowercase form of a broker status."""
     return str(getattr(value, "value", value) or value).strip().lower()
 
 
@@ -133,12 +125,12 @@ class Order:
     signal_id: Optional[str] = None
     # Set when this order closes an existing broker position.
     position_ticket: Optional[int] = None
-    bracket_legs: Dict[str, str] = field(default_factory=dict)  # kind -> order_id
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     raw: Any = None
 
     def __post_init__(self) -> None:
+        """Normalize symbol and side."""
         self.symbol = str(self.symbol).strip().upper()
         self.side = str(self.side or "buy").strip().lower()
 
@@ -222,7 +214,6 @@ class Order:
             "limit_price": self.limit_price,
             "time_in_force": self.time_in_force,
             "signal_id": self.signal_id,
-            "bracket_legs": dict(self.bracket_legs),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "remaining_qty": self.remaining_qty,

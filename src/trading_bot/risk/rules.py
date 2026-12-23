@@ -30,6 +30,7 @@ def _side(signal: Dict[str, Any]) -> str:
 
 
 def check_account_tradable(account: Dict[str, Any]) -> RuleResult:
+    """Return True when the account may trade."""
     if not account:
         return False, "account unavailable", {"rule": "account_tradable"}
     if account.get("account_blocked"):
@@ -48,6 +49,7 @@ def check_account_tradable(account: Dict[str, Any]) -> RuleResult:
 def check_concurrent_positions(
     positions: List[Dict[str, Any]], settings: Any,
 ) -> RuleResult:
+    """Return True when under the position cap."""
     open_positions = [
         p for p in positions
         if _as_float(p.get("qty")) != 0
@@ -65,6 +67,7 @@ def check_concurrent_positions(
 def check_symbol_not_already_held(
     signal: Dict[str, Any], positions: List[Dict[str, Any]],
 ) -> RuleResult:
+    """Return True when the symbol is not held."""
     symbol = str(signal.get("symbol", "")).upper()
     for position in positions:
         if str(position.get("symbol", "")).upper() == symbol:
@@ -81,8 +84,12 @@ def compute_position_size(
 ) -> Tuple[Optional[float], str]:
     """Compute the maximum allowable quantity for the signal.
 
-    Caps are on the full contract value (lots * contract size * price) and
-    the result is rounded *down* to a volume the broker accepts.
+    Sizing is by **risk**: the quantity whose loss at the stop price (plus
+    the spread the entry pays) equals ``max_portfolio_risk_pct`` of equity,
+    rounded *down* to a volume the broker accepts. The notional caps
+    (``position_size_pct`` share of equity and ``max_position_notional``,
+    where 0 means no absolute cap) and the per-trade count cap remain as
+    secondary ceilings and the smallest of all of them wins.
 
     Returns ``(qty, reason)``. ``qty`` is ``None`` when the trade cannot be
     sized (e.g. no price, no equity, or the caps are below the minimum lot).
@@ -96,10 +103,10 @@ def compute_position_size(
         return None, "no usable equity/cash in account"
     base = equity if equity > 0 else cash
 
-    max_notional = min(
-        base * settings.position_size_pct,  # share of equity
-        settings.max_position_notional,     # absolute cap
-    )
+    notional_caps = [base * settings.position_size_pct]
+    if _as_float(settings.max_position_notional) > 0:
+        notional_caps.append(float(settings.max_position_notional))
+    max_notional = min(notional_caps)
     value_per_unit = price * instrument.value_per_lot
     # Lot / share count cap (MT5 trades in lots; fall back to shares).
     max_lots = getattr(settings, "max_lots_per_trade", None)
@@ -110,7 +117,15 @@ def compute_position_size(
         max_by_count = float(settings.max_shares_per_trade)
         count_label = "shares"
 
-    wanted = min(max_notional / value_per_unit, max_by_count)
+    # Risk-based size: risk budget divided by the loss per unit at the stop.
+    stop_pct = _as_float(signal.get("stop_loss_pct"), settings.stop_loss_pct)
+    risk_per_unit = (
+        abs(price * stop_pct) + instrument.spread
+    ) * instrument.value_per_lot
+    risk_budget = base * _as_float(settings.max_portfolio_risk_pct, 0.01)
+    by_risk = risk_budget / risk_per_unit if risk_per_unit > 0 else max_by_count
+
+    wanted = min(max_notional / value_per_unit, max_by_count, by_risk)
     if wanted <= 0:
         return None, "computed quantity is zero or negative"
     qty = instrument.round_volume(wanted)
@@ -118,16 +133,18 @@ def compute_position_size(
         minimum = max(instrument.volume_min, instrument.volume_step)
         return None, (
             f"smallest tradable size {minimum:g} lots is worth "
-            f"${minimum * value_per_unit:,.2f}, above the allowed "
-            f"${wanted * value_per_unit:,.2f}"
+            f"${minimum * value_per_unit:,.2f} notional / "
+            f"${minimum * risk_per_unit:,.2f} at risk, above the allowed "
+            f"${wanted * value_per_unit:,.2f} / ${risk_budget:,.2f}"
         )
-    return qty, f"sized to {qty:.4f} {count_label}"
+    return qty, f"sized to {qty:.4f} {count_label} by risk"
 
 
 def check_position_size(
     signal: Dict[str, Any], account: Dict[str, Any], settings: Any,
     instrument: InstrumentSpec = UNIT_INSTRUMENT,
 ) -> RuleResult:
+    """Return True when the computed size is tradable."""
     qty, reason = compute_position_size(signal, account, settings, instrument)
     if qty is None:
         return False, reason, {"rule": "position_size"}
@@ -141,6 +158,7 @@ def check_portfolio_risk(
     signal: Dict[str, Any], account: Dict[str, Any], qty: float,
     settings: Any, instrument: InstrumentSpec = UNIT_INSTRUMENT,
 ) -> RuleResult:
+    """Return True when stop-distance risk is within the limit."""
     price = _as_float(signal.get("price"))
     equity = _as_float(account.get("equity"))
     if price <= 0 or equity <= 0 or qty <= 0:
@@ -158,7 +176,8 @@ def check_portfolio_risk(
     )
     risk_usd = risk_per_lot * qty
     max_risk_usd = equity * settings.max_portfolio_risk_pct
-    if risk_usd > max_risk_usd:
+    # Sizing rounds to the risk budget, so allow float epsilon at the cap.
+    if risk_usd > max_risk_usd * (1.0 + 1e-9) + 1e-9:
         return False, (
             f"trade risk ${risk_usd:.2f} exceeds max ${max_risk_usd:.2f}"
         ), {"rule": "portfolio_risk"}
@@ -166,6 +185,7 @@ def check_portfolio_risk(
 
 
 def check_stop_loss_band(signal: Dict[str, Any], settings: Any) -> RuleResult:
+    """Return True when the stop pct is inside the sanity band."""
     price = _as_float(signal.get("price"))
     stop_pct = _as_float(signal.get("stop_loss_pct"), settings.stop_loss_pct)
     if price <= 0:
@@ -186,6 +206,7 @@ def check_stop_loss_band(signal: Dict[str, Any], settings: Any) -> RuleResult:
 
 
 def check_reward_risk(signal: Dict[str, Any], settings: Any) -> RuleResult:
+    """Return True when reward/risk meets the minimum."""
     price = _as_float(signal.get("price"))
     stop_pct = _as_float(signal.get("stop_loss_pct"), settings.stop_loss_pct)
     take_pct = _as_float(signal.get("take_profit_pct"), settings.take_profit_pct)
@@ -211,6 +232,7 @@ def check_reward_risk(signal: Dict[str, Any], settings: Any) -> RuleResult:
 def check_daily_loss_limit(
     daily_loss_usd: float, settings: Any, equity: float = 0.0,
 ) -> RuleResult:
+    """Return True when today's loss is under the limit."""
     if not settings.daily_loss_limit_enabled:
         return True, "daily loss limit disabled", {"rule": "daily_loss_limit"}
     limit_usd = settings.daily_loss_limit_usd

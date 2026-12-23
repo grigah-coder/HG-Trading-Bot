@@ -1,4 +1,4 @@
-# Trading Bot
+# HG Trading Bot
 
 A reliable, maintainable, risk-controlled algorithmic trading system built for
 **MetaTrader5 DEMO accounts only (XAUUSD)**.
@@ -24,7 +24,7 @@ this repository; the broker adapter refuses to send orders unless
 ## Project structure
 
 ```text
-Trading-Bot/
+HG-Trading-Bot/
 ├── .env.example              # Copy to `.env` and fill in your own values
 ├── .gitignore
 ├── LICENSE                   # MIT
@@ -116,8 +116,71 @@ python -m trading_bot --backtest
 ```
 
 The backtest uses the last `BACKTEST_BARS` closed bars from the terminal and
-includes spread and slippage. It does not simulate swap, commission or the daily
-loss limit, so treat its result as optimistic.
+includes the full cost model: spread and slippage on every fill, commission
+(per-lot and per-fill), swap including the triple-swap day, and the simulated
+daily loss limit on simulated time.
+
+## Data export (Windows + MT5 terminal)
+
+Bars must be exported in UTC — broker server time is converted using the
+broker's timezone (with historical DST) before anything is written:
+
+```bash
+python scripts/export_xauusd_bars.py --server-tz Europe/Athens     --symbol XAUUSD --timeframes "1 hour" "4 hour" --start 2018-01-01 --end 2026-12-01
+python scripts/generate_splits.py   # train / val / *_test.csv (test stays held out)
+python scripts/dump_broker_specs.py # contract size, swap, commission -> docs/BROKER_SPECS.md
+```
+
+High-impact USD events come from the terminal itself (the Python MT5 package
+has no calendar API): compile `mql5/ExportUSDEvents.mq5` in MetaEditor, attach
+it to any chart, and it writes `USD_high_impact_events.csv`. Point
+`NEWS_EVENTS_FILE` at it; entries are then blocked around those events, and a
+missing/stale file blocks entries (fail closed).
+
+## Research harness
+
+One command backtests exported CSVs through the *same* strategy and risk code
+as live trading, with all costs and lot rounding, and compares against
+buy-and-hold gold on the same capital:
+
+```bash
+# Baseline (original MA crossover, long-only, fixed % stops) — the reference
+python scripts/research.py --data data/xauusd_h1_train.csv --baseline     --walk-forward --events data/USD_high_impact_events.csv --log variants.jsonl
+
+# Upgraded switches: ATR stops, H4 closed-bar trend filter, long+short
+python scripts/research.py --data data/xauusd_h1_train.csv --htf-data data/xauusd_h4_train.csv     --atr-period 14 --htf "4 hour" --walk-forward --per-year
+```
+
+Walk-forward uses 2018–2024 data only and refuses later years; `*_test.csv`
+(the held-out 2025–2026 set) is refused unless `--allow-test-set` is passed
+for the single final evaluation. Every variant tried is appended to the
+`--log` file (JSON lines). Reports include net return, max drawdown, Sharpe,
+profit factor, trade count, average trade after costs, exposure, per-year
+results and the buy-and-hold comparison.
+
+## Strategy and risk (current)
+
+* MA crossover (default 10/30) on closed bars; long **and** short
+  (`ALLOW_SHORT`), one open trade at a time, flip = close then open.
+* Optional higher-timeframe trend filter using **closed** HTF bars only.
+* Stops: ATR-based when `ATR_PERIOD > 0`, otherwise fixed percentages with a
+  sanity band. Take-profit likewise.
+* Sizing by risk: quantity whose loss at the stop equals
+  `MAX_PORTFOLIO_RISK_PCT` of equity, rounded **down** to the broker lot step.
+* Entry filters: high-impact USD news blackout, wide-spread cap, daily
+  rollover blackout, Friday-evening no-entry cut-off — the same data live and
+  in backtests. Exits are never blocked by these filters.
+* Pending exits survive restarts (persisted to `PENDING_EXITS_FILE`); at
+  startup held positions are reviewed against the strategy's current state.
+
+## Verification status
+
+Unit/integration tests, `ruff check src tests` and `mypy src` are enforced in
+CI (Python 3.10/3.12, Windows/Linux). Not verifiable from a Linux sandbox
+without a MetaTrader5 terminal: re-exporting bars from a real demo account,
+compiling `ExportUSDEvents.mq5` in MetaEditor, and live fill behaviour. The
+walk-forward and final test-set evaluations require the exported CSVs above;
+no results are claimed for them until those runs exist.
 
 The engine runs until interrupted. `SIGINT`/`SIGTERM` trigger a graceful
 shutdown: the scheduler stops, open work is reconciled and monitoring is

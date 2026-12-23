@@ -363,18 +363,22 @@ def test_submit_order_rejected_retcode_raises():
             adapter.submit_market_order("XAUUSD", 0.1, "buy")
 
 
-def test_submit_limit_order_sends_when_demo():
+def test_submit_order_attaches_stop_and_limit_when_demo():
     fake = _build_fake_mt()
     _enter_demo(fake)
     fake.order_send.return_value = _order_send_result()
+    fake.symbol_info_tick.return_value = _tick()
     with patch("trading_bot.broker.mt5_adapter.mt5", new=fake):
         adapter = Mt5BrokerAdapter(_make_settings())
-        result = adapter.submit_limit_order("XAUUSD", 0.1, "buy", 1990.0)
+        result = adapter.submit_order({
+            "symbol": "XAUUSD", "side": "buy", "qty": 0.1, "order_type": "market",
+            "stop_price": 1975.0, "limit_price": 2010.0,
+        })
         assert result is not None
         req = fake.order_send.call_args.args[0]
-        assert req["action"] == mt5.TRADE_ACTION_PENDING
-        assert req["type"] == mt5.ORDER_TYPE_BUY_LIMIT
-        assert req["price"] == 1990.0
+        assert req["action"] == mt5.TRADE_ACTION_DEAL
+        assert req["sl"] == 1975.0
+        assert req["tp"] == 2010.0
 
 
 def test_cancel_order_refuses_live_account():
@@ -399,12 +403,15 @@ def test_cancel_order_sends_when_demo():
         )
 
 
-def test_close_position_refuses_live_account():
+def test_submit_closing_order_refuses_live_account():
     fake = _build_fake_mt()
     _enter_live(fake)
     fake.positions_get.return_value = (_position(),)
     with patch("trading_bot.broker.mt5_adapter.mt5", new=fake):
         adapter = Mt5BrokerAdapter(_make_settings())
         with pytest.raises(OrderRejectedError):
-            adapter.close_position("XAUUSD")
+            adapter.submit_order({
+                "symbol": "XAUUSD", "side": "sell", "qty": 0.1,
+                "order_type": "market", "position": 10,
+            })
         fake.order_send.assert_not_called()

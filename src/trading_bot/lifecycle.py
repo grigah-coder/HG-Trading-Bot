@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import signal
 import threading
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from trading_bot.logging_config import get_logger
 from trading_bot.state import AppState
@@ -34,7 +34,7 @@ class Lifecycle:
         self._lock = threading.RLock()
         self._needs_stop = False
         self._installed_signal_handlers = False
-        self._original_handlers: dict[int, Optional[Callable]] = {}
+        self._original_handlers: dict[int, Any] = {}
 
     # ------------------------------------------------------------------
     # Hooks

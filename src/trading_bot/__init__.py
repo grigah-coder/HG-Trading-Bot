@@ -1,4 +1,4 @@
-"""trading_bot — reliable, risk-controlled algorithmic trading system.
+"""HG Trading Bot (import name ``trading_bot``) — risk-controlled algorithmic trading for MetaTrader5 DEMO accounts.
 
 Package layout (clean architecture):
 

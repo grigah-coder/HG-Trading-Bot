@@ -431,8 +431,8 @@ def _single_symbol_outcome(
 ) -> Any:
     """Buy on bar 1, then evaluate a scripted third bar."""
     bars = {"AAPL": [
-        _tbar("AAPL", 100, 101, 99, 100, 0),
-        _tbar("AAPL", 100, 101, 99, 100, 1),
+        _tbar("AAPL", 100, 101, 99.5, 100, 0),
+        _tbar("AAPL", 100, 101, 99.5, 100, 1),
         third_bar,
     ]}
     strategy = ScriptedStrategy({
@@ -496,12 +496,14 @@ def test_gap_through_target_fills_at_the_open():
 
 
 def test_sell_signal_never_opens_a_short():
-    """Long-only backtester: a sell with no position is a no-op."""
+    """Long-only baseline (allow_short=False): a sell flat is a no-op."""
     bars = {"AAPL": [
         _tbar("AAPL", 100, 101, 99, 100, index) for index in range(3)
     ]}
     strategy = ScriptedStrategy({1: [_signal(side="sell")]})
-    engine = BacktestEngine(BacktestConfig(initial_capital=10_000.0))
+    engine = BacktestEngine(BacktestConfig(
+        initial_capital=10_000.0, allow_short=False,
+    ))
     result = engine.run(bars, strategy, PassThroughRisk())
 
     assert result.orders_submitted == 0
@@ -511,7 +513,7 @@ def test_sell_signal_never_opens_a_short():
 
 
 def test_sell_signal_closes_an_existing_long():
-    """A sell signal exits a held long at the bar close (with costs)."""
+    """A sell signal exits a held long at the next bar open (with costs)."""
     bars = {"AAPL": [
         _tbar("AAPL", 100, 101, 99, 100, 0),
         _tbar("AAPL", 100, 101, 99, 100, 1),
@@ -525,6 +527,7 @@ def test_sell_signal_closes_an_existing_long():
         initial_capital=100_000.0,
         slippage_pct=0.0005,
         spread_pct=0.0002,
+        allow_short=False,
     ))
     result = engine.run(bars, strategy, PassThroughRisk())
 
@@ -564,8 +567,8 @@ def test_exit_bar_belongs_to_the_exited_symbol():
     """Closing one symbol must not stamp another symbol's bar on the trade."""
     bars = {
         "AAPL": [
-            _tbar("AAPL", 100, 101, 99, 100, 0),
-            _tbar("AAPL", 100, 101, 99, 100, 1),
+            _tbar("AAPL", 100, 101, 99.5, 100, 0),
+            _tbar("AAPL", 100, 101, 99.5, 100, 1),
             _tbar("AAPL", 91, 95, 88, 90, 2),
         ],
         "MSFT": [

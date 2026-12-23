@@ -9,7 +9,7 @@ import pytest
 
 from trading_bot.exceptions import StrategyError
 from trading_bot.strategy.base import Signal, Strategy
-from trading_bot.strategy.indicators import crossover, crossunder, ema, rsi, sma
+from trading_bot.strategy.indicators import atr, crossover, crossunder, ema, sma
 from trading_bot.strategy.signals import MovingAverageCrossStrategy
 
 # ---------------------------------------------------------------------------
@@ -122,20 +122,17 @@ class TestEMA:
             ema([1, 2, 3], 0)
 
 
-class TestRSI:
-    def test_bounds(self):
-        out = rsi([10, 11, 12, 11, 12, 13, 12, 11, 10, 11, 12], 3)
-        for v in out:
-            if v is not None:
-                assert 0.0 <= v <= 100.0
+class TestATR:
+    def test_atr_positive_on_trending_series(self):
+        closes = [100.0 + i for i in range(30)]
+        highs = [c + 0.5 for c in closes]
+        lows = [c - 0.5 for c in closes]
+        out = atr(highs, lows, closes, 14)
+        assert out[-1] is not None and out[-1] > 0
 
-    def test_all_up_is_100(self):
-        out = rsi([1, 2, 3, 4, 5, 6, 7], 3)
-        assert out[-1] == 100.0
-
-    def test_all_down_is_0(self):
-        out = rsi([7, 6, 5, 4, 3, 2, 1], 3)
-        assert out[-1] == 0.0
+    def test_atr_none_until_period(self):
+        out = atr([1, 2], [1, 2], [1, 2], 14)
+        assert all(v is None for v in out)
 
 
 class TestCrossoverCrossunder:

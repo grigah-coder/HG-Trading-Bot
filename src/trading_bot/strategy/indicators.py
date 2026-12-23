@@ -12,7 +12,7 @@ from typing import List, Optional
 
 
 def sma(prices: List[Optional[float]], period: int) -> List[Optional[float]]:
-    """Simple moving average.
+    """Compute the simple moving average.
 
     ``result[i]`` is the mean of ``prices[max(0, i-period+1) .. i]`` when at
     least ``period`` finite prices are available up to ``i``, else ``None``.
@@ -80,65 +80,57 @@ def ema(prices: List[Optional[float]], period: int) -> List[Optional[float]]:
             seeded = True
             result.append(prev)
             continue
+        if prev is None:  # pragma: no cover - seeded above
+            prev = v
         prev = alpha * v + (1.0 - alpha) * prev
         result.append(prev)
     return result
 
 
-def rsi(prices: List[Optional[float]], period: int) -> List[Optional[float]]:
-    """Relative Strength Index (Wilder's smoothing).
+def atr(
+    highs: List[Optional[float]],
+    lows: List[Optional[float]],
+    closes: List[Optional[float]],
+    period: int,
+) -> List[Optional[float]]:
+    """Average True Range (Wilder's smoothing).
 
-    Returns ``None`` until at least ``period + 1`` finite prices are available.
-    Values are in ``[0, 100]``.
+    ``result[i]`` needs ``period`` true ranges and only depends on bars at
+    indices ``<= i`` (no look-ahead).
     """
     if period < 1:
         raise ValueError(f"period must be >= 1, got {period!r}")
     result: List[Optional[float]] = []
-    seeded = False
-    avg_gain = 0.0
-    avg_loss = 0.0
-    prev_price: Optional[float] = None
-    gains: List[float] = []
-    losses: List[float] = []
-    for p in prices:
-        if p is None:
+    true_ranges: List[float] = []
+    prev_close: Optional[float] = None
+    avg: Optional[float] = None
+    for high, low, close in zip(highs, lows, closes, strict=False):
+        if high is None or low is None or close is None:
             result.append(None)
-            prev_price = None
+            prev_close = None
             continue
         try:
-            v = float(p)
+            h, lo, c = float(high), float(low), float(close)
         except (TypeError, ValueError):
             result.append(None)
-            prev_price = None
+            prev_close = None
             continue
-        if not math.isfinite(v):
-            result.append(None)
-            prev_price = None
-            continue
-        if prev_price is None:
-            prev_price = v
-            result.append(None)
-            continue
-        change = v - prev_price
-        prev_price = v
-        gains.append(max(change, 0.0))
-        losses.append(max(-change, 0.0))
-        if not seeded:
-            if len(gains) < period:
+        if prev_close is None:
+            true_range = h - lo
+        else:
+            true_range = max(h - lo, abs(h - prev_close), abs(lo - prev_close))
+        prev_close = c
+        true_ranges.append(true_range)
+        if avg is None:
+            if len(true_ranges) < period:
                 result.append(None)
                 continue
-            avg_gain = sum(gains) / period
-            avg_loss = sum(losses) / period
-            seeded = True
+            avg = sum(true_ranges[-period:]) / period
         else:
-            avg_gain = (avg_gain * (period - 1) + gains[-1]) / period
-            avg_loss = (avg_loss * (period - 1) + losses[-1]) / period
-        if avg_loss == 0.0:
-            result.append(100.0)
-        else:
-            rs = avg_gain / avg_loss
-            result.append(100.0 - (100.0 / (1.0 + rs)))
+            avg = (avg * (period - 1) + true_range) / period
+        result.append(avg)
     return result
+
 
 
 def crossover(fast: List[Optional[float]], slow: List[Optional[float]]) -> List[bool]:

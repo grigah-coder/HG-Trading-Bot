@@ -5,19 +5,38 @@ the sole gatekeeper, simulating order execution with slippage/spread/commission
 and stop-loss / take-profit fills, and producing an equity curve plus
 performance metrics.
 
-Designed to prevent look-ahead bias: at each bar the strategy only sees bars
-strictly before the current bar, and fills occur at the current bar's price
-with slippage applied conservatively (buys filled higher, sells lower).
+Execution model (deliberately conservative, bars are **bid** prices):
+
+* A signal is generated from bars up to and including the current close
+  (the same closed bars the live strategy sees) and fills at the **next
+  bar's open** — never at the close that produced it.
+* On each bar, stop-loss/take-profit checks run **before** any new signal
+  is generated from that bar, so a bar that breaks the stop exits at the
+  stop (adjusted for spread/slippage, or the open when it gaps through),
+  not at a later signal price. When stop and target are both touched in
+  one bar the stop fills first.
+* Every fill pays the full round-trip spread and slippage: buys fill at
+  the ask side, sells at the bid side, including protective exits.
+* Commission (flat, %-of-notional and/or per-lot from the instrument spec)
+  and overnight swap (with triple swap on the rollover weekday) are
+  charged on every trade.
+* Realised losses are fed to the risk engine on **simulated time**, so the
+  daily loss limit trips in backtests exactly as it does live. The
+  long/short, one-position, news/spread/rollover/weekend entry filters are
+  the same switches the live engine uses (via ``Settings``/config).
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 from trading_bot.backtest.metrics import summary_metrics
 from trading_bot.config.settings import Settings
+from trading_bot.data.events import is_friday_no_entry, is_rollover_blackout
 from trading_bot.instrument import UNIT_INSTRUMENT, InstrumentSpec
 from trading_bot.logging_config import get_logger
 
@@ -63,6 +82,61 @@ def periods_per_year_for_timeframe(
     return (minutes_per_session / minutes) * _TRADING_DAYS_PER_YEAR
 
 
+def parse_bar_time(value: Any) -> Optional[datetime]:
+    """Parse a bar timestamp (ISO string or epoch) to aware UTC."""
+    if isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, (int, float)):
+        moment = datetime.fromtimestamp(float(value), tz=timezone.utc)
+    elif isinstance(value, str) and value.strip():
+        text = value.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            moment = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def swap_nights(
+    entry_time: Optional[datetime],
+    exit_time: Optional[datetime],
+    rollover_weekday: int = 2,
+) -> int:
+    """Billable overnight swaps between entry and exit.
+
+    Counts one swap per weekday rollover crossed; the rollover *out of*
+    ``rollover_weekday`` (Python Mon=0, default Wednesday) counts triple.
+    Weekend dates in between are skipped (the Wednesday triple already
+    covers the weekend for most gold brokers).
+    """
+    if entry_time is None or exit_time is None or exit_time <= entry_time:
+        return 0
+    nights = 0
+    day = entry_time.date() + timedelta(days=1)
+    while day <= exit_time.date():
+        if day.weekday() < 5:
+            previous = day - timedelta(days=1)
+            nights += 3 if previous.weekday() == rollover_weekday else 1
+        day += timedelta(days=1)
+    return nights
+
+
+def _parse_hhmm(value: Any, default_hour: int, default_minute: int):
+    from datetime import time as _time
+
+    try:
+        hour_text, minute_text = str(value or "").strip().split(":")[:2]
+        return _time(int(hour_text), int(minute_text))
+    except Exception:  # noqa: BLE001
+        return _time(default_hour, default_minute)
+
+
 @dataclass
 class BacktestConfig:
     """Configuration for a backtest run."""
@@ -70,14 +144,36 @@ class BacktestConfig:
     initial_capital: float = 100_000.0
     commission_per_trade: float = 0.0          # flat fee per fill
     commission_pct: float = 0.0                # fraction of notional per fill
+    # Per-lot commission override (USD per lot per fill); ``None`` uses the
+    # instrument spec's ``commission_per_lot``.
+    commission_per_lot: Optional[float] = None
     slippage_pct: float = 0.0005               # 0.05% conservative slippage
-    spread_pct: float = 0.0002                 # 0.02% half-spread
+    # Half-spread as a fraction of price: buys pay +spread_pct over the bid
+    # bar price and sells pay -spread_pct, so a round trip pays the full
+    # spread (2 * spread_pct) plus slippage on both sides.
+    spread_pct: float = 0.0002
+    # Swap overrides (signed USD per lot per night, MT5 convention);
+    # ``None`` uses the instrument spec. Rollover weekday is Python
+    # Mon=0..Sun=6; ``None`` uses the instrument spec.
+    swap_long_per_lot: Optional[float] = None
+    swap_short_per_lot: Optional[float] = None
+    swap_rollover_weekday: Optional[int] = None
     # Bars per year for annualised metrics. ``None`` derives it from the
     # configured timeframe (see ``periods_per_year_for_timeframe``).
     periods_per_year: Optional[float] = None
     max_concurrent_positions: Optional[int] = None  # override settings
     stop_loss_pct: Optional[float] = None      # override signal stop
     take_profit_pct: Optional[float] = None    # override signal take-profit
+    # Long+short trading with flip-on-opposite-cross. False reproduces the
+    # original long-only baseline (sell = exit a long only).
+    allow_short: bool = True
+    # USD high-impact events calendar (``UsdEventCalendar``) or ``None``.
+    events: Any = None
+    # Refuse entries whose round-trip spread exceeds this fraction.
+    # 0 disables; falls back to ``Settings.max_spread_pct`` when set.
+    max_spread_pct: float = 0.0
+    # Cash margin required per unit of short notional (1.0 = fully funded).
+    short_margin_pct: float = 1.0
 
 
 @dataclass
@@ -95,16 +191,22 @@ class BacktestTrade:
     entry_bar: Dict[str, Any] = field(default_factory=dict)
     exit_bar: Dict[str, Any] = field(default_factory=dict)
     exit_reason: str = ""
+    entry_commission: float = 0.0
+    exit_commission: float = 0.0
+    swap_pl: float = 0.0
 
     @property
     def pnl(self) -> float:
+        """Return the net realised profit/loss after all costs."""
         return self.realised_pl
 
     @property
     def is_win(self) -> bool:
+        """Return True when the trade made money after all costs."""
         return self.realised_pl > 0
 
     def to_dict(self) -> Dict[str, Any]:
+        """Return the trade as a plain dictionary."""
         return {
             "symbol": self.symbol,
             "side": self.side,
@@ -116,6 +218,9 @@ class BacktestTrade:
             "entry_index": self.entry_index,
             "exit_index": self.exit_index,
             "exit_reason": self.exit_reason,
+            "entry_commission": self.entry_commission,
+            "exit_commission": self.exit_commission,
+            "swap_pl": self.swap_pl,
         }
 
 
@@ -129,14 +234,18 @@ class BacktestResult:
     signals_generated: int = 0
     signals_approved: int = 0
     signals_rejected: int = 0
-    signals_ignored: int = 0  # sells while flat
+    signals_ignored: int = 0  # sells while flat (long-only) / already positioned
     orders_submitted: int = 0
     orders_filled: int = 0
     periods_per_year: float = _TRADING_DAYS_PER_YEAR
     metrics: Dict[str, float] = field(default_factory=dict)
+    total_bars: int = 0
+    bars_with_open_position: int = 0
+    entries_blocked_by_filter: int = 0
 
     @property
     def final_equity(self) -> float:
+        """Return the final marked equity (initial capital when empty)."""
         return (
             self.equity_curve[-1]["equity"]
             if self.equity_curve
@@ -145,9 +254,17 @@ class BacktestResult:
 
     @property
     def total_return(self) -> float:
+        """Return the total return as a fraction of initial capital."""
         if self.config.initial_capital <= 0:
             return 0.0
         return self.final_equity / self.config.initial_capital - 1.0
+
+    @property
+    def exposure(self) -> float:
+        """Fraction of bars that ended with an open position."""
+        if self.total_bars <= 0:
+            return 0.0
+        return self.bars_with_open_position / self.total_bars
 
 
 class BacktestEngine:
@@ -158,7 +275,8 @@ class BacktestEngine:
     config:
         Execution parameters (capital, costs, slippage).
     settings:
-        Optional :class:`Settings` for risk-control defaults.
+        Optional :class:`Settings` for risk-control defaults and the
+        session/news entry filters.
     clock:
         Optional callable returning the current time (unused by backtest but
         kept for interface symmetry).
@@ -179,6 +297,7 @@ class BacktestEngine:
         self.config = config or BacktestConfig()
         self.settings = settings
         self._clock = clock
+        self._instrument_cache: Dict[str, InstrumentSpec] = {}
 
     # ------------------------------------------------------------------
     # Entry point
@@ -188,12 +307,16 @@ class BacktestEngine:
         bars: Dict[str, List[Dict[str, Any]]],
         strategy: Any,
         risk_engine: Any,
+        *,
+        higher_timeframe_bars: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     ) -> BacktestResult:
         """Run the backtest.
 
         ``bars`` maps symbol -> list of validated bar dicts (oldest-first).
         Each bar must have ``timestamp``, ``open``, ``high``, ``low``, ``close``,
-        ``volume``.
+        ``volume``. ``higher_timeframe_bars`` optionally supplies closed
+        H1/H4 bars per symbol for strategies with a trend filter; only bars
+        that have closed by the current bar are handed to the strategy.
 
         Returns a :class:`BacktestResult` with the equity curve, trades and
         metrics. Never raises — failures are recorded as errors.
@@ -226,93 +349,60 @@ class BacktestEngine:
             result.metrics = summary_metrics([], [], periods_per_year)
             return result
 
-        # Common time axis: iterate by index. At index i, history = bars[:i]
-        # (no look-ahead) and current = bars[i].
         max_len = max(len(v) for v in symbol_bars.values())
-        # Give the strategy the same window it gets when trading live.
+        result.total_bars = max_len
         lookback = int(getattr(self.settings, "indicator_lookback", 0) or max_len)
+        max_concurrent = config.max_concurrent_positions
+        if max_concurrent is None:
+            max_concurrent = getattr(
+                self.settings, "max_concurrent_positions", None,
+            )
 
-        # Portfolio state
+        allow_short = bool(getattr(self.settings, "allow_short", config.allow_short)) \
+            if self.settings is not None else config.allow_short
+        # An explicit config False (baseline runs) always wins over settings.
+        allow_short = config.allow_short and allow_short if self.settings is not None \
+            else config.allow_short
+
+        self._active_risk = risk_engine
+        # Simulated clock for the risk engine's daily-loss rollover.
+        sim_now: List[Optional[datetime]] = [None]
+        set_clock = getattr(risk_engine, "set_clock", None)
+        if callable(set_clock):
+            set_clock(lambda: sim_now[0] or datetime.now(timezone.utc))
+
         cash = config.initial_capital
         positions: Dict[str, Dict[str, Any]] = {}
-        open_orders: List[Dict[str, Any]] = []
-        order_counter = 0
-
+        pending: List[Dict[str, Any]] = []  # signal actions filling next open
         equity_curve: List[Dict[str, Any]] = []
 
         for i in range(max_len):
-            # History strictly before current bar (no look-ahead).
-            history: Dict[str, List[Dict[str, Any]]] = {}
             current: Dict[str, Dict[str, Any]] = {}
             for symbol, sb in symbol_bars.items():
-                history[symbol] = sb[max(0, i - lookback):i]
                 if i < len(sb):
                     current[symbol] = sb[i]
+            sim_now[0] = parse_bar_time(
+                self._current_timestamp(current)
+            ) or sim_now[0]
 
-            # 1. Strategy -> signals (only history up to previous bar).
-            signals: List[Dict[str, Any]] = []
-            if strategy is not None:
-                try:
-                    signals = strategy.generate_signals(history) or []
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Strategy failed at bar %d: %s", i, exc)
-            result.signals_generated += len(signals)
+            # 1. Fill actions queued at the previous close, at this open.
+            if pending:
+                still_pending: List[Dict[str, Any]] = []
+                for action in pending:
+                    symbol = action["symbol"]
+                    bar = current.get(symbol)
+                    if bar is None:
+                        still_pending.append(action)
+                        continue
+                    cash = self._execute_action(
+                        action, result, positions, bar, i, cash,
+                        allow_short=allow_short,
+                        max_concurrent=max_concurrent,
+                    )
+                pending = still_pending
 
-            # 2. Risk approval.
-            account = {
-                "equity": cash + self._position_value(positions, current),
-                "cash": cash,
-                "status": "active",
-                "account_blocked": False,
-                "trading_blocked": False,
-            }
-            pos_list = list(positions.values())
-
-            # Approved signals are paired with the decision that approved
-            # each one; a decision is never reused across signals.
-            approved: List[tuple[Dict[str, Any], Dict[str, Any]]] = []
-            exits: List[str] = []
-            for signal in signals:
-                if str(signal.get("side", "buy")).strip().lower() == "sell":
-                    # As in live trading, closing a long needs no approval.
-                    symbol = str(signal.get("symbol", "")).upper()
-                    if symbol in positions:
-                        exits.append(symbol)
-                        result.signals_approved += 1
-                    else:
-                        result.signals_ignored += 1
-                    continue
-                try:
-                    decision = risk_engine.assess(signal, account, pos_list)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Risk assessment failed: %s", exc)
-                    result.signals_rejected += 1
-                    continue
-                if decision.get("approved"):
-                    approved.append((signal, decision))
-                    result.signals_approved += 1
-                else:
-                    result.signals_rejected += 1
-
-            # 3. Long-only: a sell signal exits an existing long, it never
-            #    opens a short. Exits fill at the current close with costs.
-            for symbol in exits:
-                pos = positions.get(symbol)
-                bar = current.get(symbol)
-                if pos is None or bar is None:
-                    continue
-                exit_price = self._market_fill_price(bar, "sell")
-                if exit_price is None:
-                    continue
-                cash = self._close_position(
-                    result, positions, symbol, exit_price, i, bar, cash,
-                    reason="sell_signal",
-                )
-
-            # 4. Check stop-loss / take-profit on open positions using the
-            #    current bar. Fill at the protective price, or at the open when
-            #    the bar gaps through it. If stop and target both trigger in
-            #    the same bar, the stop is assumed to fill first.
+            # 2. Stop-loss / take-profit on this bar, before any signal
+            #    generated from this bar's close can exit the position.
             for symbol in list(positions):
                 pos = positions.get(symbol)
                 bar = current.get(symbol)
@@ -326,90 +416,61 @@ class BacktestEngine:
                     result, positions, symbol, exit_price, i, bar, cash,
                     reason=reason,
                 )
-
-            # 5. Submit approved buy orders and fill them at the current
-            #    close with conservative slippage. One entry per symbol.
-            for signal, decision in approved:
-                side = str(signal.get("side", "buy")).strip().lower()
-                if side != "buy":
-                    continue  # long-only: sells are exits, not entries
-                symbol = str(signal.get("symbol", "")).upper()
-                if symbol in positions:
-                    continue  # already have a position in this symbol
-                if config.max_concurrent_positions is not None:
-                    if len(positions) >= config.max_concurrent_positions:
-                        break
-                order_counter += 1
-                qty = float(
-                    decision.get("qty")
-                    or signal.get("quantity")
-                    or 0
-                )
-                order = {
-                    "order_id": f"bt-{order_counter}",
-                    "symbol": symbol,
-                    "side": "buy",
-                    "quantity": qty,
-                    "order_type": "market",
-                    "stop_price": decision.get("stop_price"),
-                    "limit_price": decision.get("limit_price"),
-                    "signal_id": signal.get("signal_id"),
-                    "status": "pending",
-                }
-                open_orders.append(order)
-                result.orders_submitted += 1
-
-            still_open: List[Dict[str, Any]] = []
-            for order in open_orders:
-                symbol = order["symbol"]
-                bar = current.get(symbol)
-                if bar is None:
-                    still_open.append(order)
-                    continue
-                fill_price = self._market_fill_price(bar, order["side"])
-                if fill_price is None:
-                    still_open.append(order)
-                    continue
-                qty = order["quantity"]
-                point_value = self._point_value(symbol)
-                notional = qty * fill_price * point_value
-                commission = self.commission_for(fill_price, qty, point_value)
-                if cash + 1e-9 < notional + commission:
-                    # Not enough cash: keep order open, retry next bar.
-                    still_open.append(order)
-                    continue
-                positions[symbol] = {
-                    "symbol": symbol,
-                    "side": order["side"],
-                    "quantity": qty,
-                    "qty": qty,  # name used by the risk rules
-                    "point_value": point_value,
-                    "entry_price": fill_price,
-                    "stop_price": order.get("stop_price"),
-                    "limit_price": order.get("limit_price"),
-                    "entry_index": i,
-                    "entry_bar": dict(bar),
-                    "entry_time": bar.get("timestamp"),
-                }
-                cash -= notional + commission
-                result.orders_filled += 1
-                logger.info(
-                    "Backtest %s %s entry @ %.4f qty=%.4f comm=%.2f",
-                    symbol, order["side"], fill_price, qty, commission,
+                self._record_daily_loss(
+                    risk_engine, result, cash, positions, current,
                 )
 
-            open_orders = still_open
-
-            # 6. Mark-to-market equity at current bar's close.
+            # 3. Mark-to-market equity at this bar's close.
             port_value = self._position_value(positions, current)
-            equity = cash + port_value
+            if positions:
+                result.bars_with_open_position += 1
             equity_curve.append({
                 "index": i,
                 "timestamp": self._current_timestamp(current),
                 "cash": cash,
                 "positions_value": port_value,
-                "equity": equity,
+                "equity": cash + port_value,
             })
+
+            # 4. Strategy -> signals from bars up to this close (closed bars
+            #    only; fills happen at the next bar's open).
+            history: Dict[str, List[Dict[str, Any]]] = {}
+            for symbol, sb in symbol_bars.items():
+                history[symbol] = sb[max(0, i + 1 - lookback):i + 1]
+                if (
+                    higher_timeframe_bars is not None
+                    and strategy is not None
+                    and hasattr(strategy, "set_higher_timeframe_bars")
+                ):
+                    now_ts = parse_bar_time(sb[i].get("timestamp")) if i < len(sb) else None
+                    htf = higher_timeframe_bars.get(symbol) or []
+                    closed_htf = [
+                        b for b in htf
+                        if now_ts is None
+                        or (parse_bar_time(b.get("timestamp")) or now_ts) <= now_ts
+                    ]
+                    strategy.set_higher_timeframe_bars(symbol, closed_htf)
+
+            signals: List[Dict[str, Any]] = []
+            if strategy is not None:
+                try:
+                    signals = strategy.generate_signals(history) or []
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Strategy failed at bar %d: %s", i, exc)
+            result.signals_generated += len(signals)
+
+            account = {
+                "equity": cash + port_value,
+                "cash": cash,
+                "status": "active",
+                "account_blocked": False,
+                "trading_blocked": False,
+            }
+            for signal in signals:
+                pending.extend(self._queue_signal(
+                    signal, result, risk_engine, account,
+                    positions, allow_short=allow_short,
+                ))
 
         # Close any remaining open positions at the last available close.
         last_bar: Dict[str, Dict[str, Any]] = {}
@@ -421,10 +482,18 @@ class BacktestEngine:
             bar = last_bar.get(symbol)
             if bar is None:
                 continue
-            exit_price = float(bar.get("close", pos["entry_price"]))
+            base = float(bar.get("close", pos["entry_price"]))
+            exit_price = (
+                base * (1.0 - config.slippage_pct) * (1.0 - config.spread_pct)
+                if pos["side"] == "buy"
+                else base * (1.0 + config.slippage_pct) * (1.0 + config.spread_pct)
+            )
             cash = self._close_position(
                 result, positions, symbol, exit_price, max_len - 1, bar, cash,
                 reason="end_of_data",
+            )
+            self._record_daily_loss(
+                risk_engine, result, cash, positions, last_bar,
             )
             equity_curve.append({
                 "index": max_len,
@@ -444,6 +513,256 @@ class BacktestEngine:
         return result
 
     # ------------------------------------------------------------------
+    # Signal queueing (generation-time risk approval, next-open fills)
+    # ------------------------------------------------------------------
+    def _queue_signal(
+        self,
+        signal: Dict[str, Any],
+        result: BacktestResult,
+        risk_engine: Any,
+        account: Dict[str, Any],
+        positions: Dict[str, Dict[str, Any]],
+        *,
+        allow_short: bool,
+    ) -> List[Dict[str, Any]]:
+        """Return pending actions for one signal (usually 0 or 1)."""
+        side = str(signal.get("side", "buy")).strip().lower()
+        symbol = str(signal.get("symbol", "")).upper()
+        if not symbol or side not in {"buy", "sell"}:
+            return []
+        pos = positions.get(symbol)
+        pos_side = pos["side"] if pos else None  # "buy" long, "sell" short
+        signal_dir = "buy" if side == "buy" else "sell"
+
+        def _exit_action(kind: str) -> Dict[str, Any]:
+            return {
+                "symbol": symbol, "side": side, "kind": kind,
+                "decision": {}, "signal": signal,
+            }
+
+        # Already positioned in the signal's direction: nothing to do.
+        if pos_side is not None and pos_side == signal_dir:
+            result.signals_ignored += 1
+            return []
+
+        opens_new = pos is None or pos_side != signal_dir
+        if side == "sell" and not allow_short and pos is None:
+            # Long-only baseline: a sell while flat is ignored.
+            result.signals_ignored += 1
+            return []
+
+        # Assess entries through the risk engine. When a flip would first
+        # close the opposite position, assess against a flat book for this
+        # symbol — exactly like the live engine after the closing fill.
+        assess_positions = [
+            p for sym, p in positions.items() if sym != symbol
+        ] if pos is not None else list(positions.values())
+        # Same-direction positions still block via the real book.
+        if pos_side is not None and pos_side == signal_dir:
+            assess_positions = list(positions.values())
+        if opens_new:
+            try:
+                decision = risk_engine.assess(signal, account, assess_positions)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Risk assessment failed: %s", exc)
+                result.signals_rejected += 1
+                decision = {"approved": False}
+            if decision.get("approved"):
+                result.signals_approved += 1
+                kind = "flip" if pos is not None else "entry"
+                return [{
+                    "symbol": symbol, "side": side, "kind": kind,
+                    "decision": decision, "signal": signal,
+                }]
+            result.signals_rejected += 1
+            if pos is not None:
+                # Rejected flip: the exit still happens (no approval needed
+                # to close), mirroring the live engine.
+                result.signals_approved += 1
+                return [_exit_action("exit")]
+            return []
+        return [_exit_action("exit")]
+
+    def _execute_action(
+        self,
+        action: Dict[str, Any],
+        result: BacktestResult,
+        positions: Dict[str, Dict[str, Any]],
+        bar: Dict[str, Any],
+        index: int,
+        cash: float,
+        *,
+        allow_short: bool,
+        max_concurrent: Optional[int],
+    ) -> float:
+        """Fill one queued action at ``bar``'s open; return new cash."""
+        config = self.config
+        symbol = action["symbol"]
+        side = action["side"]
+        kind = action["kind"]
+        pos = positions.get(symbol)
+        signal_dir = "buy" if side == "buy" else "sell"
+
+        # Close an opposite position first (exit-only or flip).
+        if pos is not None and pos["side"] != signal_dir:
+            exit_is_buy = pos["side"] == "sell"  # buying back a short
+            exit_price = self._market_fill_price(bar, "buy" if exit_is_buy else "sell")
+            if exit_price is None:
+                return cash
+            cash = self._close_position(
+                result, positions, symbol, exit_price, index, bar, cash,
+                reason=f"{side}_signal",
+            )
+            self._record_daily_loss(getattr(self, '_active_risk', None), result, cash, positions, {symbol: bar}, bar=bar)
+            pos = None
+        if kind == "exit" or pos is not None:
+            return cash
+        if side == "sell" and not allow_short:
+            return cash
+
+        # New entry: entry filters and concurrency are judged at the fill.
+        if max_concurrent is not None and len(positions) >= int(max_concurrent):
+            result.entries_blocked_by_filter += 1
+            return cash
+        if self._entry_filter_blocks(bar):
+            result.entries_blocked_by_filter += 1
+            logger.info(
+                "Backtest %s entry blocked by filter at %s",
+                symbol, bar.get("timestamp"),
+            )
+            return cash
+
+        decision = action.get("decision") or {}
+        signal = action.get("signal") or {}
+        qty = float(decision.get("qty") or signal.get("quantity") or 0)
+        if qty <= 0:
+            return cash
+        fill_price = self._market_fill_price(bar, signal_dir)
+        if fill_price is None:
+            return cash
+        spec = self._spec(symbol)
+        entry_commission = self.commission_for(
+            fill_price, qty, spec.value_per_lot, per_lot=spec.commission_per_lot,
+        ) + float(getattr(spec, "commission_per_fill", 0.0) or 0.0)
+        notional = qty * fill_price * spec.value_per_lot
+        if signal_dir == "buy":
+            if cash + 1e-9 < notional + entry_commission:
+                return cash  # not enough cash for a fully funded long
+        else:
+            equity_now = cash + self._position_value(positions, {symbol: bar})
+            if equity_now + 1e-9 < notional * config.short_margin_pct:
+                return cash
+        result.orders_submitted += 1
+        result.orders_filled += 1
+        positions[symbol] = {
+            "symbol": symbol,
+            "side": signal_dir,
+            "quantity": qty,
+            "qty": qty,
+            "point_value": spec.value_per_lot,
+            "entry_price": fill_price,
+            "stop_price": decision.get("stop_price"),
+            "limit_price": decision.get("limit_price"),
+            "entry_index": index,
+            "entry_bar": dict(bar),
+            "entry_time": bar.get("timestamp"),
+            "entry_commission": entry_commission,
+            "swap_long": self._swap_value(spec, "long"),
+            "swap_short": self._swap_value(spec, "short"),
+            "swap_rollover_weekday": self._rollover_weekday(spec),
+            "commission_per_lot": spec.commission_per_lot,
+            "commission_per_fill": float(getattr(spec, "commission_per_fill", 0.0) or 0.0),
+        }
+        if signal_dir == "buy":
+            cash -= notional + entry_commission
+        else:
+            cash += notional - entry_commission
+        logger.info(
+            "Backtest %s %s entry @ %.4f qty=%.4f comm=%.2f",
+            symbol, signal_dir, fill_price, qty, entry_commission,
+        )
+        return cash
+
+    def _entry_filter_blocks(self, bar: Dict[str, Any]) -> bool:
+        """Return True when news/spread/rollover/weekend filters block an entry."""
+        config = self.config
+        events = config.events
+        moment = parse_bar_time(bar.get("timestamp"))
+        if events is not None and moment is not None and events.in_blackout(moment):
+            return True
+        # Spread: per-bar spread when present, else the constant assumption.
+        max_spread = config.max_spread_pct or float(
+            getattr(self.settings, "max_spread_pct", 0.0) or 0.0
+        )
+        if max_spread > 0:
+            bar_spread = bar.get("spread")
+            close = _as_positive_float(bar.get("close"))
+            if bar_spread is not None and close:
+                try:
+                    if float(bar_spread) / close > max_spread:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+            elif 2.0 * config.spread_pct > max_spread:
+                return True
+        settings = self.settings
+        if settings is None or not getattr(settings, "time_filter_enabled", True):
+            return False
+        if moment is None:
+            return False
+        tz_name = str(getattr(settings, "market_timezone", "UTC") or "UTC")
+        try:
+            tz: Any = ZoneInfo(tz_name)
+        except Exception:  # noqa: BLE001
+            tz = timezone.utc
+        local = moment.astimezone(tz)
+        if local.weekday() >= 5:
+            return True
+        if is_friday_no_entry(
+            local, _parse_hhmm(getattr(settings, "friday_no_entry_time", "17:00"), 17, 0),
+        ):
+            return True
+        return is_rollover_blackout(
+            local,
+            _parse_hhmm(getattr(settings, "rollover_time", "17:00"), 17, 0),
+            int(getattr(settings, "rollover_blackout_minutes", 0) or 0),
+        )
+
+    def _record_daily_loss(
+        self,
+        risk_engine: Any,
+        result: BacktestResult,
+        cash: float,
+        positions: Dict[str, Dict[str, Any]],
+        current: Dict[str, Dict[str, Any]],
+        bar: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Feed the just-closed trade's loss (if any) to the risk engine."""
+        recorder = getattr(risk_engine, "record_loss", None)
+        if not callable(recorder) or not result.trades:
+            return
+        trade = result.trades[-1]
+        if trade.realised_pl >= 0:
+            return
+        equity = cash + self._position_value(positions, current)
+        when = parse_bar_time((bar or {}).get("timestamp")) if bar else None
+        if when is None and trade.exit_bar:
+            when = parse_bar_time(trade.exit_bar.get("timestamp"))
+        ref = (
+            f"bt:{trade.symbol}:{trade.entry_index}:{trade.exit_index}:"
+            f"{len(result.trades)}"
+        )
+        try:
+            recorder(-trade.realised_pl, when=when, ref=ref, equity=equity)
+        except TypeError:
+            try:
+                recorder(-trade.realised_pl, when=when, ref=ref)
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
     @staticmethod
@@ -459,56 +778,94 @@ class BacktestEngine:
             return False
         return bool(bar.get("timestamp") or bar.get("symbol"))
 
+    def _spec(self, symbol: str) -> InstrumentSpec:
+        if symbol not in self._instrument_cache:
+            spec = (
+                self._instruments(symbol) if self._instruments else UNIT_INSTRUMENT
+            )
+            self._instrument_cache[symbol] = spec or UNIT_INSTRUMENT
+        return self._instrument_cache[symbol]
+
     def _point_value(self, symbol: str) -> float:
         """Money made by one unit (share or lot) when the price rises by 1."""
-        instrument = (
-            self._instruments(symbol) if self._instruments else UNIT_INSTRUMENT
-        )
-        return instrument.value_per_lot
+        return self._spec(symbol).value_per_lot
+
+    def _swap_value(self, spec: InstrumentSpec, side: str) -> float:
+        config = self.config
+        if side == "long":
+            return config.swap_long_per_lot if config.swap_long_per_lot is not None \
+                else spec.swap_long
+        return config.swap_short_per_lot if config.swap_short_per_lot is not None \
+            else spec.swap_short
+
+    def _rollover_weekday(self, spec: InstrumentSpec) -> int:
+        if self.config.swap_rollover_weekday is not None:
+            return int(self.config.swap_rollover_weekday)
+        return int(spec.swap_rollover_weekday)
 
     def commission_for(
         self, price: float, qty: float, point_value: float = 1.0,
+        per_lot: float = 0.0,
     ) -> float:
+        """Return the total commission for one fill (flat + % + per-lot)."""
         config = self.config
         notional = abs(price * qty * point_value)
-        return config.commission_per_trade + config.commission_pct * notional
+        per_lot_fee = (
+            config.commission_per_lot if config.commission_per_lot is not None
+            else per_lot
+        )
+        return (
+            config.commission_per_trade
+            + config.commission_pct * notional
+            + float(per_lot_fee or 0.0) * abs(qty)
+        )
 
     def _market_fill_price(
-        self, bar: Dict[str, Any], side: str,
+        self, bar: Dict[str, Any], side: str, field_name: str = "open",
     ) -> Optional[float]:
-        """Return a close-price fill with conservative slippage/spread.
+        """Return an open-price fill with conservative slippage/spread.
 
-        Buys fill higher and sells lower. Returns ``None`` when the bar has no
-        usable close price.
+        Buys fill higher and sells lower (bars are bid prices). Returns
+        ``None`` when the bar has no usable price.
         """
+        raw = bar.get(field_name)
+        if raw is None:
+            raw = bar.get("close")
         try:
-            close = float(bar.get("close", 0) or 0)
+            base = float(raw or 0)
         except (TypeError, ValueError):
             return None
-        if close <= 0:
+        if base <= 0:
             return None
         config = self.config
         if side == "buy":
-            return close * (1.0 + config.slippage_pct) * (
+            return base * (1.0 + config.slippage_pct) * (
                 1.0 + config.spread_pct
             )
-        return close * (1.0 - config.slippage_pct) * (
+        return base * (1.0 - config.slippage_pct) * (
             1.0 - config.spread_pct
         )
 
-    @staticmethod
+    def _protective_fill(self, base: float, exit_side: str) -> float:
+        """Adjust a protective level/open for spread and slippage."""
+        config = self.config
+        if exit_side == "buy":  # covering a short
+            return base * (1.0 + config.slippage_pct) * (1.0 + config.spread_pct)
+        return base * (1.0 - config.slippage_pct) * (1.0 - config.spread_pct)
+
     def _protective_exit(
-        pos: Dict[str, Any], bar: Dict[str, Any],
+        self, pos: Dict[str, Any], bar: Dict[str, Any],
     ) -> Optional[tuple[float, str]]:
         """Return ``(fill_price, reason)`` for a stop or take-profit hit.
 
-        Fills at the protective price, or at the bar's open when the bar gaps
-        through it. When both the stop and the target are touched in the same
-        bar, the stop is assumed to fill first (conservative).
+        Fills at the protective price (adjusted for spread/slippage), or at
+        the bar's open when the bar gaps through it. When both the stop and
+        the target are touched in the same bar, the stop is assumed to fill
+        first (conservative).
         """
         try:
-            high = float(bar.get("high", bar.get("close")))
-            low = float(bar.get("low", bar.get("close")))
+            high = float(bar.get("high", bar.get("close")) or 0)
+            low = float(bar.get("low", bar.get("close")) or 0)
             open_price = float(bar.get("open", bar.get("close")) or 0)
         except (TypeError, ValueError):
             return None
@@ -517,18 +874,22 @@ class BacktestEngine:
         if pos["side"] == "buy":
             if stop is not None and low <= float(stop):
                 gap = open_price > 0 and open_price <= float(stop)
-                return (open_price if gap else float(stop)), "stop_loss"
+                base = open_price if gap else float(stop)
+                return self._protective_fill(base, "sell"), "stop_loss"
             if target is not None and high >= float(target):
                 gap = open_price > 0 and open_price >= float(target)
-                return (open_price if gap else float(target)), "take_profit"
+                base = open_price if gap else float(target)
+                return self._protective_fill(base, "sell"), "take_profit"
             return None
-        # Defensive short handling (the engine only opens longs).
+        # Short position.
         if stop is not None and high >= float(stop):
             gap = open_price > 0 and open_price >= float(stop)
-            return (open_price if gap else float(stop)), "stop_loss"
+            base = open_price if gap else float(stop)
+            return self._protective_fill(base, "buy"), "stop_loss"
         if target is not None and low <= float(target):
             gap = open_price > 0 and open_price <= float(target)
-            return (open_price if gap else float(target)), "take_profit"
+            base = open_price if gap else float(target)
+            return self._protective_fill(base, "buy"), "take_profit"
         return None
 
     def _close_position(
@@ -546,18 +907,32 @@ class BacktestEngine:
         pos = positions.pop(symbol, None)
         if pos is None:
             return cash
-        pl = self._realised_pl(pos, exit_price)
-        commission = self.commission_for(
-            exit_price, pos["quantity"], pos["point_value"],
+        qty = float(pos["quantity"])
+        point_value = pos["point_value"]
+        gross_pl = self._realised_pl(pos, exit_price)
+        exit_commission = self.commission_for(
+            exit_price, qty, point_value,
+            per_lot=pos.get("commission_per_lot", 0.0),
+        ) + float(pos.get("commission_per_fill", 0.0) or 0.0)
+        entry_commission = float(pos.get("entry_commission", 0.0))
+        nights = swap_nights(
+            parse_bar_time(pos.get("entry_time")),
+            parse_bar_time(bar.get("timestamp")) if bar else None,
+            int(pos.get("swap_rollover_weekday", 2)),
         )
-        net_pl = pl - commission
+        swap_per_lot = (
+            pos.get("swap_long", 0.0) if pos["side"] == "buy"
+            else pos.get("swap_short", 0.0)
+        )
+        swap_pl = float(swap_per_lot or 0.0) * qty * nights
+        net_pl = gross_pl - entry_commission - exit_commission + swap_pl
         result.trades.append(
             BacktestTrade(
                 symbol=symbol,
                 side=pos["side"],
                 entry_price=pos["entry_price"],
                 exit_price=exit_price,
-                quantity=pos["quantity"],
+                quantity=qty,
                 realised_pl=net_pl,
                 entry_index=pos["entry_index"],
                 exit_index=exit_index,
@@ -565,10 +940,15 @@ class BacktestEngine:
                 # Use the exited symbol's own bar, never the loop's last bar.
                 exit_bar=dict(bar) if bar else {},
                 exit_reason=reason,
+                entry_commission=entry_commission,
+                exit_commission=exit_commission,
+                swap_pl=swap_pl,
             )
         )
         result.orders_filled += 1
-        cash += pos["quantity"] * exit_price * pos["point_value"] - commission
+        direction = 1.0 if pos["side"] == "buy" else -1.0
+        cash += direction * qty * exit_price * point_value \
+            - exit_commission + swap_pl
         logger.info(
             "Backtest %s %s exit @ %.4f pl=%.2f reason=%s",
             symbol, pos["side"], exit_price, net_pl, reason,
@@ -588,7 +968,8 @@ class BacktestEngine:
                 else pos["entry_price"]
             )
             qty = float(pos["quantity"])
-            total += qty * price * pos["point_value"]
+            sign = 1.0 if pos["side"] == "buy" else -1.0
+            total += sign * qty * price * pos["point_value"]
         return total
 
     def _realised_pl(self, pos: Dict[str, Any], exit_price: float) -> float:
@@ -605,3 +986,11 @@ class BacktestEngine:
             if ts:
                 return str(ts)
         return None
+
+
+def _as_positive_float(value: Any) -> Optional[float]:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None

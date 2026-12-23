@@ -3,9 +3,9 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "trading-bot"
+name = "hg-trading-bot"
 version = "2.0.0"
-description = "Reliable, risk-controlled algorithmic trading system for MetaTrader5 demo accounts"
+description = "HG Trading Bot: risk-controlled algorithmic trading for MetaTrader5 DEMO accounts (XAUUSD)"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [
@@ -41,6 +41,7 @@ dev = [
     "pytest-mock>=3.10",
     "coverage>=7.0",
     "ruff>=0.8",
+    "mypy>=1.0",
 ]
 test = [
     "pytest>=8.0",
@@ -66,8 +67,20 @@ src = ["src"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "N", "D", "B"]
-ignore = ["E501", "B008"]
+# D102/D107 (method/__init__ docstrings) are encouraged but not enforced
+# across the legacy public surface; module/class/function docstrings are.
+ignore = ["E501", "B008", "D102", "D107"]
 fixable = ["F", "I", "D"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+warn_redundant_casts = true
+warn_unused_ignores = false
+no_implicit_optional = true
 
 [tool.ruff.lint.isort]
 known-first-party = ["trading_bot"]

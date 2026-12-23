@@ -87,7 +87,7 @@ def configure_logging(
     # application config module is available.
     resolved_level = logging.INFO
     log_dir = log_dir or "logs"
-    log_file = log_file or "tradingbot.log"
+    log_file = log_file or "hg-trading-bot.log"
     max_bytes = max_bytes if max_bytes is not None else 5_000_000
     backup_count = backup_count if backup_count is not None else 5
     try:

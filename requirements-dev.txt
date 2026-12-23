@@ -5,3 +5,5 @@ pytest>=8.0
 pytest-mock>=3.10
 coverage>=7.0
 ruff>=0.8
+
+mypy>=1.0

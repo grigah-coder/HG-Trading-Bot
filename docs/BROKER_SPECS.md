@@ -1,6 +1,6 @@
 # MetaTrader5 Symbol Specs — XAUUSD
 
-Generated: 2026-12-22T20:31:29.698270+00:00 UTC  |  Account: 117503811 (MetaQuotes-Demo)  |  DEMO
+Generated: 2026-12-22 (account details redacted; re-run scripts/dump_broker_specs.py to regenerate safely)
 
 ## Contract
 - **Symbol**: XAUUSD

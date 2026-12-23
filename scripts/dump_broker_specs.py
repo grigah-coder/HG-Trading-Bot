@@ -135,10 +135,9 @@ def main() -> int:
     lines: list[str] = []
     lines.append(f"# MetaTrader5 Symbol Specs — {SYMBOL}")
     lines.append("")
+    # The account number/server identify the account; never publish them.
     lines.append(
-        f"Generated: {now_utc.isoformat()} UTC  |  "
-        f"Account: {getattr(info, 'login', '?')} ({getattr(info, 'server', '?')})  |  "
-        "DEMO"
+        f"Generated: {now_utc.isoformat()} UTC  |  Account: REDACTED  |  DEMO"
     )
     lines.append("")
     lines.append("## Contract")

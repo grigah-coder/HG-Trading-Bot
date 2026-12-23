@@ -1,0 +1,506 @@
+"""Honest research harness: backtest a strategy on exported CSV bars.
+
+One command runs the *same* strategy and risk code used live over CSV bars
+(from ``scripts/export_xauusd_bars.py``, UTC timestamps), with the full cost
+model (spread, slippage, commission, swap incl. triple-swap day), lot-step
+rounding, the simulated daily loss limit and the entry filters. It reports
+walk-forward results and a buy-and-hold gold comparison on the same capital.
+
+Examples
+--------
+    # Baseline MA crossover, walk-forward test years 2021-2024 (data <= 2024)
+    python scripts/research.py --data data/xauusd_h1_train.csv \
+        --walk-forward --baseline --events data/USD_high_impact_events.csv
+
+    # Single run with the upgraded switches, per-year table
+    python scripts/research.py --data data/xauusd_h1_train.csv \
+        --atr-period 14 --htf 1 hour --per-year --out report.json
+
+Rules
+-----
+* Walk-forward uses 2018-2024 data only and refuses anything later.
+* ``*_test.csv`` (the held-out 2025-2026 set) is refused unless
+  ``--allow-test-set`` is passed (Step 5's single final evaluation).
+* Every variant tried is appended to ``--log`` (JSON lines) when given.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from trading_bot.backtest.engine import (  # noqa: E402
+    GOLD_MINUTES_PER_SESSION,
+    BacktestConfig,
+    BacktestEngine,
+    parse_bar_time,
+    periods_per_year_for_timeframe,
+)
+from trading_bot.backtest.metrics import summary_metrics  # noqa: E402
+from trading_bot.config.settings import Settings  # noqa: E402
+from trading_bot.data.events import UsdEventCalendar  # noqa: E402
+from trading_bot.instrument import InstrumentSpec  # noqa: E402
+from trading_bot.risk.engine import RiskEngine  # noqa: E402
+from trading_bot.strategy.signals import MovingAverageCrossStrategy  # noqa: E402
+
+UTC = timezone.utc
+
+
+def load_bars_csv(path: str, symbol: str = "XAUUSD") -> List[Dict[str, Any]]:
+    """Load OHLCV bars from a CSV with UTC ISO timestamps, oldest-first."""
+    bars: List[Dict[str, Any]] = []
+    with open(path, newline="", encoding="utf-8") as handle:
+        for row in csv.DictReader(handle):
+            try:
+                bars.append({
+                    "timestamp": row["timestamp"],
+                    "open": float(row["open"]),
+                    "high": float(row["high"]),
+                    "low": float(row["low"]),
+                    "close": float(row["close"]),
+                    "volume": float(row.get("volume") or 0),
+                    "symbol": symbol,
+                })
+            except (KeyError, TypeError, ValueError):
+                continue
+    bars.sort(key=lambda b: str(b["timestamp"]))
+    return bars
+
+
+def slice_bars(
+    bars: Sequence[Dict[str, Any]],
+    start: Optional[datetime] = None,
+    end: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
+    """Return bars with ``start <= ts < end`` (either bound optional)."""
+    out = []
+    for bar in bars:
+        moment = parse_bar_time(bar.get("timestamp"))
+        if moment is None:
+            continue
+        if start is not None and moment < start:
+            continue
+        if end is not None and moment >= end:
+            continue
+        out.append(bar)
+    return out
+
+
+def buy_and_hold_curve(
+    bars: Sequence[Dict[str, Any]],
+    capital: float,
+    *,
+    spread_pct: float,
+    slippage_pct: float,
+) -> List[Dict[str, Any]]:
+    """Fully-invested buy-and-hold equity starting at the first close.
+
+    Entry pays half-spread + slippage once; the position is then marked at
+    each close (no exit cost, matching a still-open holding).
+    """
+    if not bars:
+        return []
+    closes = [float(b["close"]) for b in bars]
+    entry = closes[0] * (1.0 + spread_pct) * (1.0 + slippage_pct)
+    if entry <= 0:
+        return []
+    return [
+        {
+            "timestamp": str(b.get("timestamp")),
+            "equity": capital * close / entry,
+        }
+        for b, close in zip(bars, closes)
+    ]
+
+
+def per_year_returns(
+    equity_curve: Sequence[Dict[str, Any]],
+) -> Dict[str, float]:
+    """Calendar-year returns from an equity curve with timestamps."""
+    years: Dict[str, float] = {}
+    current_year: Optional[str] = None
+    year_start_equity: Optional[float] = None
+    previous_equity: Optional[float] = None
+    for point in equity_curve:
+        moment = parse_bar_time(point.get("timestamp"))
+        if moment is None:
+            continue
+        year = str(moment.year)
+        equity = float(point.get("equity", 0.0))
+        if current_year is None:
+            current_year = year
+            year_start_equity = equity
+        elif year != current_year:
+            if year_start_equity and previous_equity is not None:
+                years[current_year] = previous_equity / year_start_equity - 1.0
+            current_year = year
+            year_start_equity = previous_equity
+        previous_equity = equity
+    if current_year and year_start_equity and previous_equity is not None:
+        years[current_year] = previous_equity / year_start_equity - 1.0
+    return years
+
+
+def _report(
+    result: Any,
+    bars: Sequence[Dict[str, Any]],
+    capital: float,
+    *,
+    spread_pct: float,
+    slippage_pct: float,
+    periods_per_year: float,
+) -> Dict[str, Any]:
+    curve = buy_and_hold_curve(
+        bars, capital, spread_pct=spread_pct, slippage_pct=slippage_pct,
+    )
+    bh_metrics = summary_metrics(
+        [p["equity"] for p in curve], [], periods_per_year,
+    )
+    bh_years = per_year_returns(curve)
+    trades = [t.to_dict() for t in result.trades]
+    return {
+        "net_return": result.total_return,
+        "final_equity": result.final_equity,
+        "max_drawdown": result.metrics.get("max_drawdown", 0.0),
+        "sharpe": result.metrics.get("sharpe", 0.0),
+        "profit_factor": result.metrics.get("profit_factor", 0.0),
+        "trade_count": len(trades),
+        "avg_trade_after_costs": result.metrics.get("expectancy", 0.0),
+        "exposure": result.exposure,
+        "per_year": per_year_returns(result.equity_curve),
+        "signals_generated": result.signals_generated,
+        "signals_rejected": result.signals_rejected,
+        "entries_blocked_by_filter": result.entries_blocked_by_filter,
+        "buy_and_hold": {
+            "net_return": bh_metrics.get("total_return", 0.0),
+            "max_drawdown": bh_metrics.get("max_drawdown", 0.0),
+            "sharpe": bh_metrics.get("sharpe", 0.0),
+            "per_year": bh_years,
+        },
+    }
+
+
+def run_once(
+    bars: List[Dict[str, Any]],
+    *,
+    symbol: str,
+    capital: float,
+    fast: int,
+    slow: int,
+    stop_pct: float,
+    take_profit_pct: float,
+    atr_period: int,
+    atr_stop_multiple: float,
+    atr_take_profit_multiple: float,
+    htf_timeframe: str,
+    htf_period: int,
+    htf_bars: Optional[List[Dict[str, Any]]],
+    allow_short: bool,
+    spread_usd: float,
+    slippage_pct: float,
+    commission_per_lot: float,
+    swap_long: float,
+    swap_short: float,
+    swap_rollover_weekday: int,
+    contract_size: float,
+    timeframe: str,
+    events: Any,
+    max_spread_pct: float,
+) -> Dict[str, Any]:
+    """Run one backtest on ``bars`` and return the report dict."""
+    if not bars:
+        return {"error": "no bars"}
+    settings = Settings(
+        risk_state_file="",
+        indicator_timeframe=timeframe,
+        indicator_lookback=max(500, slow * 4, atr_period * 4),
+        allow_short=allow_short,
+        max_spread_pct=max_spread_pct,
+        atr_period=atr_period,
+        htf_timeframe=htf_timeframe,
+        htf_trend_period=htf_period,
+    )
+    first_close = float(bars[0]["close"])
+    spread_pct = (spread_usd / 2.0) / first_close if first_close > 0 else 0.0
+    spec = InstrumentSpec(
+        symbol=symbol,
+        value_per_lot=contract_size,
+        volume_min=0.01,
+        volume_step=0.01,
+        volume_max=100.0,
+        digits=2,
+        spread=spread_usd,
+        swap_long=swap_long,
+        swap_short=swap_short,
+        swap_rollover_weekday=swap_rollover_weekday,
+        commission_per_lot=commission_per_lot,
+    )
+    strategy = MovingAverageCrossStrategy(
+        settings=None,
+        fast_period=fast,
+        slow_period=slow,
+        stop_loss_pct=stop_pct,
+        take_profit_pct=take_profit_pct,
+        atr_period=atr_period,
+        atr_stop_multiple=atr_stop_multiple,
+        atr_take_profit_multiple=atr_take_profit_multiple,
+        htf_timeframe=htf_timeframe,
+        htf_trend_period=htf_period,
+        htf_bars={symbol: htf_bars} if htf_bars is not None else None,
+    )
+    periods_per_year = periods_per_year_for_timeframe(timeframe, GOLD_MINUTES_PER_SESSION)
+    engine = BacktestEngine(
+        config=BacktestConfig(
+            initial_capital=capital,
+            slippage_pct=slippage_pct,
+            spread_pct=spread_pct,
+            periods_per_year=periods_per_year,
+            allow_short=allow_short,
+            events=events,
+            max_spread_pct=max_spread_pct,
+        ),
+        settings=settings,
+        instruments=lambda _s: spec,
+    )
+    risk_engine = RiskEngine(settings=settings, instruments=lambda _s: spec)
+    result = engine.run(
+        {symbol: bars},
+        strategy,
+        risk_engine,
+        higher_timeframe_bars={symbol: htf_bars} if htf_bars is not None else None,
+    )
+    report = _report(
+        result, bars, capital,
+        spread_pct=spread_pct,
+        slippage_pct=slippage_pct,
+        periods_per_year=periods_per_year,
+    )
+    report["trades"] = [t.to_dict() for t in result.trades]
+    return report
+
+
+def _parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--data", required=True, help="Entry-timeframe CSV (UTC).")
+    parser.add_argument("--htf-data", default="", help="Higher-timeframe CSV (closed bars).")
+    parser.add_argument("--symbol", default="XAUUSD")
+    parser.add_argument("--capital", type=float, default=10_000.0)
+    parser.add_argument("--timeframe", default="1 hour")
+    parser.add_argument("--fast", type=int, default=10)
+    parser.add_argument("--slow", type=int, default=30)
+    parser.add_argument("--stop-pct", type=float, default=0.012)
+    parser.add_argument("--take-profit-pct", type=float, default=0.04)
+    parser.add_argument("--atr-period", type=int, default=0)
+    parser.add_argument("--atr-stop-multiple", type=float, default=1.5)
+    parser.add_argument("--atr-take-profit-multiple", type=float, default=3.0)
+    parser.add_argument("--htf", default="", help='Trend-filter timeframe, e.g. "4 hour".')
+    parser.add_argument("--htf-period", type=int, default=30)
+    parser.add_argument("--long-only", action="store_true", help="Disable shorts (baseline).")
+    parser.add_argument("--baseline", action="store_true",
+                        help="Original MA crossover: 10/30, fixed %, long-only, no HTF/ATR.")
+    parser.add_argument("--spread-usd", type=float, default=0.25, help="Full spread in price units.")
+    parser.add_argument("--max-spread-pct", type=float, default=0.0)
+    parser.add_argument("--slippage-pct", type=float, default=0.00005)
+    parser.add_argument("--commission-per-lot", type=float, default=0.0)
+    parser.add_argument("--swap-long", type=float, default=0.0, help="USD/lot/night (signed).")
+    parser.add_argument("--swap-short", type=float, default=0.0, help="USD/lot/night (signed).")
+    parser.add_argument("--swap-rollover-weekday", type=int, default=2, help="Python weekday, Mon=0.")
+    parser.add_argument("--contract-size", type=float, default=100.0)
+    parser.add_argument("--events", default="", help="High-impact USD events CSV (MQL5 export).")
+    parser.add_argument("--news-before-minutes", type=int, default=15)
+    parser.add_argument("--news-after-minutes", type=int, default=30)
+    parser.add_argument("--per-year", action="store_true", help="Run each calendar year separately.")
+    parser.add_argument("--walk-forward", action="store_true", help="Walk-forward over test years <=2024.")
+    parser.add_argument("--wf-test-years", default="2021,2022,2023,2024")
+    parser.add_argument("--grid", default="10x30,10x50,20x50",
+                        help="fastxslow grid selected on each train window.")
+    parser.add_argument("--out", default="", help="Write JSON report here.")
+    parser.add_argument("--log", default="", help="Append every variant tried (JSON lines).")
+    parser.add_argument("--allow-test-set", action="store_true",
+                        help="Permit *_test.csv (Step 5 final evaluation only).")
+    return parser.parse_args(argv)
+
+
+def _log_variant(path: str, record: Dict[str, Any]) -> None:
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record) + "\n")
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Run the research harness from CLI arguments."""
+    args = _parse_args(argv)
+    if "_test.csv" in args.data and not args.allow_test_set:
+        print(
+            "Refusing to analyse the held-out *_test.csv set. It is reserved "
+            "for the single Step-5 final run (--allow-test-set).",
+            file=sys.stderr,
+        )
+        return 2
+
+    bars = load_bars_csv(args.data, symbol=args.symbol.upper())
+    if not bars:
+        print(f"No bars loaded from {args.data}", file=sys.stderr)
+        return 2
+    htf_bars = load_bars_csv(args.htf_data, symbol=args.symbol.upper()) if args.htf_data else None
+
+    if args.baseline:
+        args.fast, args.slow = 10, 30
+        args.atr_period = 0
+        args.htf = ""
+        args.long_only = True
+
+    events = None
+    if args.events:
+        events = UsdEventCalendar.load(
+            args.events,
+            before_minutes=args.news_before_minutes,
+            after_minutes=args.news_after_minutes,
+        )
+        if events is None:
+            print(f"Could not load events file {args.events}", file=sys.stderr)
+            return 2
+
+    common: Dict[str, Any] = dict(
+        symbol=args.symbol.upper(),
+        capital=args.capital,
+        stop_pct=args.stop_pct,
+        take_profit_pct=args.take_profit_pct,
+        atr_period=args.atr_period,
+        atr_stop_multiple=args.atr_stop_multiple,
+        atr_take_profit_multiple=args.atr_take_profit_multiple,
+        htf_timeframe=args.htf,
+        htf_period=args.htf_period,
+        allow_short=not args.long_only,
+        spread_usd=args.spread_usd,
+        slippage_pct=args.slippage_pct,
+        commission_per_lot=args.commission_per_lot,
+        swap_long=args.swap_long,
+        swap_short=args.swap_short,
+        swap_rollover_weekday=args.swap_rollover_weekday,
+        contract_size=args.contract_size,
+        timeframe=args.timeframe,
+        events=events,
+        max_spread_pct=args.max_spread_pct,
+    )
+
+    def _run(slice_bars_, fast, slow, label):
+        report = run_once(
+            slice_bars_, fast=fast, slow=slow,
+            htf_bars=slice_bars(htf_bars) if htf_bars else None,
+            **common,
+        )
+        _log_variant(args.log, {
+            "label": label, "fast": fast, "slow": slow,
+            "atr_period": args.atr_period, "htf": args.htf,
+            "allow_short": not args.long_only,
+            "net_return": report.get("net_return"),
+            "sharpe": report.get("sharpe"),
+            "trade_count": report.get("trade_count"),
+        })
+        return report
+
+    output: Dict[str, Any] = {"params": {
+        "fast": args.fast, "slow": args.slow, "atr_period": args.atr_period,
+        "htf": args.htf, "allow_short": not args.long_only,
+        "capital": args.capital, "spread_usd": args.spread_usd,
+        "commission_per_lot": args.commission_per_lot,
+        "swap_long": args.swap_long, "swap_short": args.swap_short,
+    }}
+
+    if args.walk_forward:
+        end_2024 = datetime(2025, 1, 1, tzinfo=UTC)
+        wf_bars = slice_bars(bars, end=end_2024)
+        grid = []
+        for item in args.grid.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            f_text, s_text = item.split("x")
+            grid.append((int(f_text), int(s_text)))
+        folds = []
+        for year_text in args.wf_test_years.split(","):
+            year = int(year_text.strip())
+            if year > 2024:
+                print(f"Walk-forward test year {year} skipped (>2024).", file=sys.stderr)
+                continue
+            test_start = datetime(year, 1, 1, tzinfo=UTC)
+            test_end = datetime(year + 1, 1, 1, tzinfo=UTC)
+            train = slice_bars(wf_bars, end=test_start)
+            test = slice_bars(wf_bars, start=test_start, end=test_end)
+            if not train or not test:
+                print(
+                    f"Walk-forward year {year} skipped (no train/test bars).",
+                    file=sys.stderr,
+                )
+                continue
+            best = None
+            for fast, slow in grid:
+                candidate = _run(train, fast, slow, f"train<{year} {fast}x{slow}")
+                score = candidate.get("sharpe", 0.0)
+                if best is None or score > best[0]:
+                    best = (score, fast, slow)
+            assert best is not None
+            _, fast, slow = best
+            test_report = _run(test, fast, slow, f"test {year} {fast}x{slow}")
+            test_report.pop("trades", None)
+            folds.append({
+                "test_year": year, "selected": f"{fast}x{slow}",
+                "report": test_report,
+            })
+            print(
+                f"[walk-forward] {year}: selected {fast}x{slow} on train "
+                f"-> net {test_report.get('net_return', 0):.2%} "
+                f"sharpe {test_report.get('sharpe', 0):.2f} "
+                f"trades {test_report.get('trade_count')} "
+                f"(buy&hold {test_report.get('buy_and_hold', {}).get('net_return', 0):.2%})"
+            )
+        output["walk_forward"] = folds
+    elif args.per_year:
+        years: Dict[int, List[Dict[str, Any]]] = {}
+        for bar in bars:
+            moment = parse_bar_time(bar.get("timestamp"))
+            if moment is not None:
+                years.setdefault(moment.year, []).append(bar)
+        output["per_year"] = {
+            str(year): _run(year_bars, args.fast, args.slow, f"year {year}")
+            for year, year_bars in sorted(years.items())
+        }
+        for year, rep in output["per_year"].items():
+            rep.pop("trades", None)
+            print(
+                f"[{year}] net {rep.get('net_return', 0):.2%} "
+                f"sharpe {rep.get('sharpe', 0):.2f} trades {rep.get('trade_count')} "
+                f"buy&hold {rep.get('buy_and_hold', {}).get('net_return', 0):.2%}"
+            )
+    else:
+        report = _run(bars, args.fast, args.slow, "single")
+        report.pop("trades", None)
+        output["report"] = report
+        print(
+            f"net {report.get('net_return', 0):.2%} "
+            f"maxDD {report.get('max_drawdown', 0):.2%} "
+            f"sharpe {report.get('sharpe', 0):.2f} "
+            f"PF {report.get('profit_factor', 0):.2f} "
+            f"trades {report.get('trade_count')} "
+            f"avg {report.get('avg_trade_after_costs', 0):.2f} "
+            f"exposure {report.get('exposure', 0):.1%} "
+            f"buy&hold {report.get('buy_and_hold', {}).get('net_return', 0):.2%}"
+        )
+
+    if args.out:
+        Path(args.out).write_text(json.dumps(output, indent=2), encoding="utf-8")
+        print(f"Wrote {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

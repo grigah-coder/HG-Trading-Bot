@@ -7,8 +7,8 @@ deduplicating submissions by ``client_order_id`` so a retry never double-fills.
 
 Responsibilities
 ----------------
-* Translate an engine order dict into a broker ``submit_market_order`` /
-  ``submit_limit_order`` call.
+* Translate an engine order dict into a broker market-order call (with
+  stop-loss/take-profit attached when the risk decision carries them).
 * Track each order's lifecycle (pending -> open -> filled/cancelled/rejected).
 * Apply fills (full or partial) via :meth:`on_fill`.
 * Reconcile the in-memory view against broker-reported positions and orders
@@ -25,8 +25,6 @@ from typing import Any, Dict, List, Optional
 from trading_bot.exceptions import OrderStateError
 from trading_bot.logging_config import get_logger
 from trading_bot.order.lifecycle import (
-    STOP_LOSS,
-    TAKE_PROFIT,
     TERMINAL_STATES,
     Order,
     normalize_status,
@@ -75,6 +73,8 @@ class OrderManager:
         # Entries are dropped after ``submission_failure_window`` reconciles
         # so a transient failure cannot block a symbol forever.
         self._failed_submissions: Dict[str, int] = {}
+        # order_id -> consecutive reconciles missing from the broker list
+        self._vanished_counts: Dict[str, int] = {}
         self._submission_failure_window = max(0, int(submission_failure_window))
         self._reconcile_seq = 0
 
@@ -195,49 +195,52 @@ class OrderManager:
             )
             pending.filled_qty = float(submitted.get("filled_qty") or 0)
             pending.avg_fill_price = float(submitted.get("filled_avg_price") or 0)
-            pending.bracket_legs = self._bracket_legs(submitted)
             pending.updated_at = submitted.get(
                 "updated_at", datetime.now(timezone.utc).isoformat()
             )
             self._reindex_locked(pending)
-            return pending.to_dict()
+            result = pending.to_dict()
+            if pending.is_terminal:
+                # A filled market order is done: MT5 removes it from
+                # orders_get immediately, so keeping it tracked would leak
+                # entries (and a stale dedup index) forever. The position
+                # itself now blocks re-entry via the risk engine.
+                self._drop_locked(pending)
+                logger.info(
+                    "Order %s filled on submission; removed from tracking",
+                    pending.order_id,
+                )
+            elif pending.order_type == "market" and pending.filled_qty <= 0:
+                # Placed-but-unfilled market order (some brokers return
+                # TRADE_RETCODE_PLACED): keep it tracked as open; reconcile
+                # resolves it from the resulting position/deal.
+                logger.info(
+                    "Market order %s placed but not yet filled; tracking "
+                    "as open until reconcile confirms execution",
+                    pending.order_id,
+                )
+            return result
 
     def _submit_to_broker(
-        self, pending: Order, *, use_bracket: bool,
+        self, pending: Order, *, use_bracket: bool = False,
     ) -> Optional[Dict[str, Any]]:
-        """Send ``pending`` to the broker. Must be called without the lock."""
+        """Send ``pending`` to the broker. Must be called without the lock.
+
+        Entries are market orders; protective stop/take prices ride on the
+        same MT5 deal (MT5 has no bracket orders). ``use_bracket`` is kept
+        only for call-site compatibility and no longer changes routing.
+        """
+        adapter = self.broker_adapter
+        assert adapter is not None
         if pending.position_ticket is not None:
-            return self.broker_adapter.close_position_ticket(
-                pending.position_ticket,
-            )
-        if use_bracket:
-            return self.broker_adapter.submit_bracket_order(
-                symbol=pending.symbol,
-                qty=pending.quantity,
-                side=pending.side,
-                stop_price=float(pending.stop_price),
-                take_profit_price=float(pending.limit_price),
-                client_order_id=pending.client_order_id,
-                time_in_force=pending.time_in_force,
-            )
-        if pending.order_type == "limit":
-            return self.broker_adapter.submit_limit_order(
-                symbol=pending.symbol,
-                qty=pending.quantity,
-                side=pending.side,
-                limit_price=(
-                    float(pending.limit_price)
-                    if pending.limit_price is not None
-                    else 0.0
-                ),
-                client_order_id=pending.client_order_id,
-                time_in_force=pending.time_in_force,
-            )
-        return self.broker_adapter.submit_market_order(
+            return adapter.close_position_ticket(pending.position_ticket)
+        return adapter.submit_market_order(
             symbol=pending.symbol,
             qty=pending.quantity,
             side=pending.side,
             client_order_id=pending.client_order_id,
+            stop_price=pending.stop_price,
+            limit_price=pending.limit_price,
             time_in_force=pending.time_in_force,
         )
 
@@ -285,18 +288,6 @@ class OrderManager:
             if order is None and client_order_id:
                 order = self._orders.get(self._by_client_order_id.get(client_order_id, ""))
             if order is None:
-                # A bracket exit leg filled: it is not tracked as its own
-                # order, only as a leg id on the parent. Forget the leg so it
-                # is never cancelled or re-used.
-                for tracked in self._orders.values():
-                    for kind, leg_id in list(tracked.bracket_legs.items()):
-                        if leg_id == order_id:
-                            tracked.bracket_legs.pop(kind, None)
-                            logger.info(
-                                "Bracket leg %s (%s) filled for %s",
-                                leg_id, kind, tracked.symbol,
-                            )
-                            return
                 logger.warning("Fill received for unknown order %s", order_id or client_order_id)
                 return
             if fill_qty > 0 and fill_price is not None:
@@ -309,6 +300,11 @@ class OrderManager:
                 broker_status = normalize_status(fill.get("status", ""))
                 if broker_status in TERMINAL_STATES and broker_status == "filled":
                     order.transition("filled")
+            if order.is_terminal:
+                self._drop_locked(order)
+                logger.info(
+                    "Order %s filled; removed from tracking", order.order_id,
+                )
 
     def reconcile(
         self, positions: List[Dict[str, Any]], orders: List[Dict[str, Any]]
@@ -350,9 +346,6 @@ class OrderManager:
                     self._failed_submissions.pop(old_id, None)
                     self._failed_submissions.pop(order.order_id, None)
                     self._reindex_locked(order)
-                legs = self._bracket_legs(broker_raw)
-                if legs:
-                    order.bracket_legs = legs
                 broker_status = normalize_status(broker_raw.get("status", ""))
                 if broker_status and broker_status != order.status:
                     if valid_transition(order.status, broker_status):
@@ -367,62 +360,26 @@ class OrderManager:
                 if broker_filled > order.filled_qty and broker_raw.get("filled_avg_price") not in (None, ""):
                     order.fill(
                         broker_filled - order.filled_qty,
-                        float(broker_raw.get("filled_avg_price")),
+                        float(broker_raw.get("filled_avg_price") or 0),
                     )
                 if order.is_terminal:
                     newly_terminal.append(order.order_id)
 
             for oid in newly_terminal:
-                order = self._orders.pop(oid, None)
-                if order:
-                    if order.client_order_id:
-                        self._by_client_order_id.pop(order.client_order_id, None)
-                    if order.signal_id:
-                        self._by_signal_id.pop(order.signal_id, None)
+                dropped = self._orders.get(oid)
+                if dropped is not None:
+                    del self._orders[oid]
+                    if dropped.client_order_id:
+                        self._by_client_order_id.pop(dropped.client_order_id, None)
+                    if dropped.signal_id:
+                        self._by_signal_id.pop(dropped.signal_id, None)
                     logger.info(
                         "Order %s reached terminal state %s; removed from active tracking",
-                        oid, order.status,
+                        oid, dropped.status,
                     )
 
+            self._resolve_vanished_locked(positions, broker_by_id, broker_by_client)
             self._prune_failed_submissions_locked()
-
-    def cancel_bracket_legs(self, symbol: str) -> List[str]:
-        """Cancel every tracked protective leg for ``symbol``.
-
-        Returns the ids the broker reported as cancelled (or already gone).
-        Cancellation is best-effort per leg: one failed leg does not stop the
-        remaining legs from being cancelled.
-        """
-        sym = str(symbol or "").strip().upper()
-        if not sym:
-            return []
-        with self._lock:
-            leg_ids = {
-                leg_id
-                for order in self._orders.values()
-                if order.symbol == sym
-                for leg_id in order.bracket_legs.values()
-                if leg_id
-            }
-        cancelled: List[str] = []
-        for leg_id in sorted(leg_ids):
-            try:
-                if self.broker_adapter is None or self.broker_adapter.cancel_order(leg_id):
-                    cancelled.append(leg_id)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "Failed to cancel bracket leg %s for %s: %s",
-                    leg_id, sym, exc,
-                )
-        with self._lock:
-            for order in self._orders.values():
-                if order.symbol == sym:
-                    order.bracket_legs = {
-                        kind: leg_id
-                        for kind, leg_id in order.bracket_legs.items()
-                        if leg_id not in cancelled
-                    }
-        return cancelled
 
     # ------------------------------------------------------------------
     # Queries
@@ -453,25 +410,6 @@ class OrderManager:
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------
-    @staticmethod
-    def _bracket_legs(submitted: Dict[str, Any]) -> Dict[str, str]:
-        """Map broker bracket leg ids to ``stop_loss`` / ``take_profit``."""
-        legs: Dict[str, str] = {}
-        for leg in submitted.get("legs") or ():
-            leg_id = str(leg.get("order_id") or leg.get("id") or "")
-            if not leg_id:
-                continue
-            order_type = str(leg.get("order_type", "")).lower()
-            if "stop" in order_type:
-                legs.setdefault(STOP_LOSS, leg_id)
-            elif "limit" in order_type:
-                legs.setdefault(TAKE_PROFIT, leg_id)
-            elif leg.get("stop_price") not in (None, "", 0.0):
-                legs.setdefault(STOP_LOSS, leg_id)
-            elif leg.get("limit_price") not in (None, "", 0.0):
-                legs.setdefault(TAKE_PROFIT, leg_id)
-        return legs
-
     def _next_id(self) -> int:
         # Monotonic counter for locally-generated ids.
         if not hasattr(self, "_id_counter"):
@@ -488,8 +426,10 @@ class OrderManager:
 
     def _drop_locked(self, order: Order) -> None:
         self._orders.pop(order.order_id, None)
-        self._by_client_order_id.pop(order.client_order_id, None)
-        self._by_signal_id.pop(order.signal_id, None)
+        if order.client_order_id:
+            self._by_client_order_id.pop(order.client_order_id, None)
+        if order.signal_id:
+            self._by_signal_id.pop(order.signal_id, None)
 
     def _reindex_locked(self, order: Order) -> None:
         # Rebuild indices after id/client_order_id may have changed.
@@ -507,6 +447,71 @@ class OrderManager:
             return
         order.order_id = new_id
         self._orders[new_id] = order
+
+    def _resolve_vanished_locked(
+        self,
+        positions: List[Dict[str, Any]],
+        broker_by_id: Dict[str, Dict[str, Any]],
+        broker_by_client: Dict[str, Dict[str, Any]],
+    ) -> None:
+        """Resolve tracked market orders missing from the broker's list.
+
+        MT5 only reports *working* orders in ``orders_get``: an executed
+        market order disappears at once. A tracked market order that is no
+        longer reported has therefore executed (entry: a position now
+        exists; exit: the position is gone) or vanished unexecuted. Entry
+        resolution is confirmed by the reported positions so a genuinely
+        worked order is never dropped early; after two unexplained
+        absences an entry with no position is dropped as vanished.
+        """
+        position_tickets = {
+            int(float(pp.get("ticket") or 0)) for pp in positions or ()
+            if pp.get("ticket") is not None
+        }
+        position_symbols = {
+            str(pp.get("symbol", "")).upper() for pp in positions or ()
+        }
+        for order in list(self._orders.values()):
+            if order.is_terminal:
+                self._vanished_counts.pop(order.order_id, None)
+                continue
+            seen = (
+                order.order_id in broker_by_id
+                or order.client_order_id in broker_by_client
+            )
+            if seen or order.order_id in self._failed_submissions:
+                self._vanished_counts.pop(order.order_id, None)
+                continue
+            if order.order_type != "market":
+                continue
+            if order.position_ticket is not None:
+                if int(order.position_ticket) not in position_tickets:
+                    self._drop_locked(order)
+                    self._vanished_counts.pop(order.order_id, None)
+                    logger.info(
+                        "Exit order %s executed (position %s gone); "
+                        "removed from tracking",
+                        order.order_id, order.position_ticket,
+                    )
+                continue
+            if order.symbol in position_symbols:
+                self._drop_locked(order)
+                self._vanished_counts.pop(order.order_id, None)
+                logger.info(
+                    "Market order %s executed into a position; "
+                    "removed from tracking", order.order_id,
+                )
+                continue
+            misses = self._vanished_counts.get(order.order_id, 0) + 1
+            self._vanished_counts[order.order_id] = misses
+            if misses >= 2:
+                self._drop_locked(order)
+                self._vanished_counts.pop(order.order_id, None)
+                logger.warning(
+                    "Market order %s vanished from the broker without a "
+                    "position after %d reconciles; dropping from tracking",
+                    order.order_id, misses,
+                )
 
     def _prune_failed_submissions_locked(self) -> None:
         """Drop dedup indices for failed submissions after a bounded window."""

@@ -387,8 +387,8 @@ def test_concurrent_position_cap_limits_a_single_batch():
 
 
 def test_sell_on_held_position_exits_without_risk_assessment():
-    """Long-only exit: cancel protective legs, then market-sell the position."""
-    settings = _make_settings()
+    """Long-only exit: market-sell the position (MT5 SL/TP ride on it)."""
+    settings = _make_settings(allow_short=False)
     risk = _MockRisk(approve=False)
     strategy = _MockStrategy(signals=[{"symbol": "AAPL", "side": "sell"}])
     order_mgr = _MockOrderManager()
@@ -406,7 +406,6 @@ def test_sell_on_held_position_exits_without_risk_assessment():
     assert summary["exits"] == 1
     assert summary["ignored_sells"] == 0
     assert summary["rejected"] == 0
-    assert order_mgr.cancelled_brackets == ["AAPL"]
     assert len(order_mgr.submissions) == 1
     exit_order = order_mgr.submissions[0]
     assert exit_order["symbol"] == "AAPL"
@@ -420,7 +419,7 @@ def test_sell_on_held_position_exits_without_risk_assessment():
 
 def test_sell_on_flat_symbol_is_ignored():
     """A sell with no held position must not open a short."""
-    settings = _make_settings()
+    settings = _make_settings(allow_short=False)
     risk = _MockRisk()
     strategy = _MockStrategy(signals=[{"symbol": "AAPL", "side": "sell"}])
     order_mgr = _MockOrderManager()
@@ -516,22 +515,22 @@ def test_same_fill_is_not_counted_twice():
     assert engine.state.snapshot()["orders_filled"] == 1
 
 
-def test_bracket_exit_leg_fill_is_recorded():
-    """Nested bracket exit legs are persisted and counted as fills."""
+def test_each_broker_order_fill_is_recorded_once():
+    """Every broker-reported filled order is persisted and counted once."""
     db = _MockDatabase()
     db.realized_pl = -12.0
-    parent = _broker_order(legs=[
+    orders = [
+        _broker_order(),
         _broker_order(
-            order_id="tp-1", side="sell", filled_avg_price=104.0,
-            order_type="limit", limit_price=104.0,
+            order_id="ord-2", client_order_id="cid-2", side="sell",
+            filled_avg_price=104.0,
         ),
-    ])
-    engine, order_mgr, _, risk = _reconcile_engine([parent], db=db)
+    ]
+    engine, order_mgr, _, risk = _reconcile_engine(orders, db=db)
     engine.run_iteration()
 
-    assert {f["order_id"] for f in order_mgr.fills} == {"ord-1", "tp-1"}
-    assert {f["order_id"] for f in db.fills} == {"ord-1", "tp-1"}
-    assert risk.losses == [12.0]
+    assert {f["order_id"] for f in order_mgr.fills} == {"ord-1", "ord-2"}
+    assert {f["order_id"] for f in db.fills} == {"ord-1", "ord-2"}
     assert engine.state.snapshot()["orders_filled"] == 2
 
 
@@ -689,14 +688,16 @@ def test_closed_market_still_allows_exits():
     assert order_mgr.submissions[0]["side"] == "sell"
 
 
-def test_opening_blackout_blocks_entries_even_with_filter_disabled():
-    """The opening blackout is a risk rule, independent of the time filter."""
-    settings = _make_settings(time_filter_enabled=False)
+def test_wide_spread_blocks_entries():
+    """Entries are refused when the live spread exceeds the configured cap."""
+    settings = _make_settings(max_spread_pct=0.001)
     order_mgr = _MockOrderManager()
+    provider = _MockDataProvider(market_open=True)
+    provider.get_latest_quote = lambda symbol: {"bid": 100.0, "ask": 101.0}
     engine, _ = _engine(
         settings=settings, risk=_MockRisk(),
         strategy=_MockStrategy(signals=[_buy_signal()]),
-        data=_MockDataProvider(market_open=True, blackout=True),
+        data=provider,
         broker=_MockBroker(), order_mgr=order_mgr,
     )
     summary = engine.run_iteration()

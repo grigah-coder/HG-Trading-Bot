@@ -236,21 +236,23 @@ class TestOrderManagerSubmit:
         assert broker.submissions[0][1]["qty"] == 10.0
         assert broker.submissions[0][1]["client_order_id"] == result["client_order_id"]
 
-    def test_submit_limit_passes_limit_price(self):
+    def test_submit_market_carries_protective_prices(self):
+        """A market order carries stop/limit to the broker in one submission."""
         broker = FakeBroker()
         mgr = OrderManager(broker)
         result = mgr.submit({
             "symbol": "AAPL", "side": "buy", "quantity": 2.0,
-            "order_type": "limit", "limit_price": 150.0,
+            "order_type": "market", "stop_price": 148.0, "limit_price": 150.0,
             "signal_id": "sig-2",
         })
         assert result is not None
         assert len(broker.submissions) == 1
-        assert broker.submissions[0][0] == "limit"
+        assert broker.submissions[0][0] == "market"
+        assert broker.submissions[0][1]["stop_price"] == 148.0
         assert broker.submissions[0][1]["limit_price"] == 150.0
 
-    def test_submit_bracket_when_stop_and_limit_present(self):
-        """Orders carrying both protective prices route to bracket submission."""
+    def test_submit_with_stop_and_limit_is_single_market_order(self):
+        """Protective prices ride on the market order; no bracket legs exist."""
         broker = FakeBroker()
         mgr = OrderManager(broker)
         result = mgr.submit({
@@ -261,44 +263,13 @@ class TestOrderManagerSubmit:
         assert result is not None
         assert len(broker.submissions) == 1
         kind, kwargs = broker.submissions[0]
-        assert kind == "bracket"
+        assert kind == "market"
         assert kwargs["qty"] == 3.0
         assert kwargs["stop_price"] == 98.0
-        assert kwargs["take_profit_price"] == 104.0
-        assert result["bracket_legs"] == {
-            "stop_loss": "sl-1", "take_profit": "tp-1",
-        }
+        assert kwargs["limit_price"] == 104.0
+        assert "bracket_legs" not in result
         assert result["stop_price"] == 98.0
         assert result["limit_price"] == 104.0
-
-    def test_cancel_bracket_legs_cancels_tracked_legs(self):
-        """Exits cancel the tracked stop/TP legs before selling the position."""
-        broker = FakeBroker()
-        mgr = OrderManager(broker)
-        mgr.submit({
-            "symbol": "AAPL", "side": "buy", "quantity": 3.0,
-            "order_type": "market", "stop_price": 98.0,
-            "limit_price": 104.0, "signal_id": "sig-4",
-        })
-        assert broker.cancelled == []
-        cancelled = mgr.cancel_bracket_legs("AAPL")
-        assert cancelled == ["sl-1", "tp-1"]
-        assert broker.cancelled == ["sl-1", "tp-1"]
-        assert mgr.orders_for_symbol("AAPL")[0]["bracket_legs"] == {}
-        # Legs already gone are not cancelled twice.
-        assert mgr.cancel_bracket_legs("AAPL") == []
-
-    def test_cancel_bracket_legs_ignores_other_symbols(self):
-        """Cancelling one symbol must not touch another symbol's legs."""
-        broker = FakeBroker()
-        mgr = OrderManager(broker)
-        mgr.submit({
-            "symbol": "MSFT", "side": "buy", "quantity": 1.0,
-            "order_type": "market", "stop_price": 98.0,
-            "limit_price": 104.0, "signal_id": "sig-5",
-        })
-        assert mgr.cancel_bracket_legs("AAPL") == []
-        assert broker.cancelled == []
 
     def test_submit_no_broker_records_locally(self):
         mgr = OrderManager(None)
@@ -424,31 +395,16 @@ class TestOrderManagerFillAndReconcile:
         assert o["filled_qty"] == 4.0
         assert o["status"] == "partially_filled"
 
-    def test_on_fill_full_marks_filled(self):
+    def test_on_fill_full_drops_from_tracking(self):
+        """A fully filled market order leaves active tracking (E9)."""
         broker = FakeBroker()
         mgr = OrderManager(broker)
         result = mgr.submit({"symbol": "AAPL", "side": "buy", "quantity": 10.0,
                              "signal_id": "sig-1"})
         oid = result["order_id"]
         mgr.on_fill({"order_id": oid, "filled_qty": 10.0, "fill_price": 100.0})
-        o = mgr.get_order(oid)
-        assert o["status"] == "filled"
-        assert o["is_filled"] is True
-
-    def test_on_fill_bracket_leg_forgets_that_leg(self):
-        """A filled exit leg is removed from the parent's live legs."""
-        broker = FakeBroker()
-        mgr = OrderManager(broker)
-        mgr.submit({
-            "symbol": "AAPL", "side": "buy", "quantity": 3.0,
-            "order_type": "market", "stop_price": 98.0,
-            "limit_price": 104.0, "signal_id": "sig-6",
-        })
-        mgr.on_fill({"order_id": "tp-1", "filled_qty": 3.0,
-                     "fill_price": 104.0})
-        assert mgr.orders_for_symbol("AAPL")[0]["bracket_legs"] == {
-            "stop_loss": "sl-1",
-        }
+        assert mgr.get_order(oid) is None
+        assert all(o["order_id"] != oid for o in mgr.get_recent())
 
     def test_on_fill_unknown_order_is_noop(self):
         broker = FakeBroker()
