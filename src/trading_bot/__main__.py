@@ -54,6 +54,7 @@ from trading_bot.order.manager import OrderManager
 from trading_bot.risk.engine import RiskEngine
 from trading_bot.scheduler import Scheduler
 from trading_bot.state import AppState
+from trading_bot.supervisor.trade_supervisor import TradeSupervisor
 from trading_bot.strategy.signals import (
     DonchianBreakoutStrategy,
     MovingAverageCrossStrategy,
@@ -174,6 +175,21 @@ def _build_committee(settings: Settings, news_provider):
     )
 
 
+def _build_supervisor(settings: Settings):
+    """Build the Phase B Trade Supervisor, or ``None`` when disabled."""
+    if not getattr(settings, "supervisor_enabled", True):
+        logger.info("Trade supervisor disabled; broker SL/TP manage exits")
+        return None
+    return TradeSupervisor(
+        early_exit_stop_fraction=settings.supervisor_early_exit_stop_fraction,
+        breakeven_r=settings.supervisor_breakeven_r,
+        min_profit_r=settings.supervisor_min_profit_r,
+        trail_pct=settings.supervisor_trail_pct,
+        trail_r=settings.supervisor_trail_r,
+        default_stop_pct=settings.stop_loss_pct,
+    )
+
+
 def _build_components(settings, state: AppState):
     """Instantiate and wire all trading components.
 
@@ -231,6 +247,9 @@ def _build_components(settings, state: AppState):
     # --- Phase A: analyst committee (Gemini director, risk-gated) ---------
     committee = _build_committee(settings, news_sentiment_provider)
 
+    # --- Phase B: Trade Supervisor (active exit management) --------------
+    supervisor = _build_supervisor(settings)
+
     # --- Order manager --------------------------------------------------
     order_manager = OrderManager(broker_adapter=broker_adapter)
 
@@ -269,6 +288,7 @@ def _build_components(settings, state: AppState):
     state.database = database
     state.monitoring = monitoring
     state.committee = committee
+    state.supervisor = supervisor
 
     return {
         "data_provider": data_provider,
@@ -279,6 +299,7 @@ def _build_components(settings, state: AppState):
         "database": database,
         "monitoring": monitoring,
         "committee": committee,
+        "supervisor": supervisor,
         "news_sentiment_provider": news_sentiment_provider,
     }
 
@@ -349,6 +370,7 @@ def main(backtest: bool = False) -> int:
         monitoring=components["monitoring"],
         news_sentiment_provider=news_sentiment_provider,
         committee=components.get("committee"),
+        supervisor=components.get("supervisor"),
     )
 
     try:

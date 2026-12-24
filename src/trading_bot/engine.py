@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 from trading_bot.committee.decision import DecisionAction
 from trading_bot.config.settings import Settings
 from trading_bot.data.events import UsdEventCalendar, events_file_is_fresh
+from trading_bot.supervisor.trade_supervisor import ExitAction, TradeSupervisor
 from trading_bot.exceptions import (
     ConfigurationError,
     RiskDataUnavailableError,
@@ -177,6 +178,7 @@ class TradingEngine:
         monitoring: Optional[Monitoring] = None,
         news_sentiment_provider: Optional[Any] = None,
         committee: Optional[Any] = None,
+        supervisor: Optional[TradeSupervisor] = None,
     ) -> None:
         self.settings = settings
         self.state = state
@@ -194,6 +196,10 @@ class TradingEngine:
         self.committee = committee
         # symbol -> committee Decision for the current pass (recomputed once).
         self._committee_cache: Dict[str, Optional[Any]] = {}
+        # Phase B: Trade Supervisor. Actively watches open trades each pass —
+        # trails winners, early-exits losers, lets runners run. None disables
+        # it (broker SL/TP alone manage exits).
+        self.supervisor = supervisor
         self.reporter = Reporter(
             settings=settings, monitoring=monitoring,
             broker=broker_adapter, database=database, risk=risk_engine,
@@ -588,6 +594,12 @@ class TradingEngine:
                     order.get("stop_price"), order.get("limit_price"),
                     decision.get("planned_risk_usd"),
                 )
+                # Phase B: tell the supervisor the planned entry stop so it can
+                # set the initial stop / risk distance when the fill appears.
+                if self.supervisor is not None:
+                    self.supervisor.note_entry(
+                        str(order.get("symbol") or ""), order.get("stop_price"),
+                    )
                 self._last_order_attempt = (
                     f"{str(order.get('side') or '').upper()} "
                     f"{order.get('symbol')} requested"
@@ -665,6 +677,9 @@ class TradingEngine:
 
             # 8-10. Reconciliation + persistence + monitoring
             self._reconcile(summary)
+            # 8b. Phase B: Trade Supervisor — actively manage exits on open
+            # trades (trail winners, early-exit losers, let runners run).
+            self._run_supervisor(summary, bars)
             self._emit_metrics(summary)
 
         except Exception as exc:  # noqa: BLE001 - never crash the loop
@@ -1613,6 +1628,58 @@ class TradingEngine:
                 logger.warning("failed to save exit order: %s", exc)
         logger.info("Closed position %s (qty=%.4f)", symbol, qty)
         return True
+
+    def _run_supervisor(
+        self, summary: Dict[str, Any], bars: Dict[str, List[Dict[str, Any]]],
+    ) -> None:
+        """Phase B: evaluate and execute active exits for open trades.
+
+        Runs after reconciliation so positions and fills are current. Each
+        :class:`ExitAction` is closed through the normal exit path
+        (:meth:`_close_held`); a position the broker already closed simply
+        won't be reported and is skipped by the supervisor's reconcile.
+        """
+        if self.supervisor is None:
+            return
+        positions = self._fetch_positions(summary)
+        if not positions:
+            return
+        try:
+            actions: List[ExitAction] = self.supervisor.update(positions, bars)
+        except Exception as exc:  # noqa: BLE001
+            summary["errors"].append(f"supervisor error: {exc}")
+            logger.warning("Trade supervisor failed: %s", exc)
+            return
+        for action in actions:
+            pos_side = str(action.state.get("side", "long")).lower()
+            signal = {
+                "symbol": action.symbol,
+                "side": action.side,
+                "signal_id": f"supervisor:{action.reason}:{action.symbol}",
+            }
+            position = {
+                "symbol": action.symbol,
+                "side": pos_side,
+                "qty": action.qty,
+                "ticket": action.ticket,
+            }
+            logger.info(
+                "Supervisor %s %s (%s) entry=%.5f current=%.5f pnl=%.2f%%",
+                action.reason, action.symbol, action.side,
+                action.entry_price, action.current_price, action.pnl_pct * 100,
+            )
+            ok = self._close_held(signal, position, summary)
+            if ok:
+                self.supervisor.drop(action.symbol)
+                self._discard_pending_exit(action.symbol, action.side)
+                # _close_held already counted the order/exit in the summary.
+            else:
+                # Close failed (rejected/not filled): keep watching it and
+                # retry next pass; it stays tracked by the supervisor.
+                summary["failed"] += 1
+                summary["errors"].append(
+                    f"supervisor exit failed for {action.symbol} ({action.reason})"
+                )
 
     def _fetch_account(self, summary: Dict[str, Any]) -> Dict[str, Any]:
         if self.broker_adapter is None:

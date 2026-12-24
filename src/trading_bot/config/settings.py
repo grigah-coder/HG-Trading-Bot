@@ -227,6 +227,28 @@ class Settings(BaseModel):
     daily_loss_limit_pct: float = Field(default=0.0025, ge=0, le=1)
 
     # ------------------------------------------------------------------
+    # Phase B: Trade Supervisor (active exit management)
+    # Watches open trades every engine pass: trails winners, early-exits
+    # losers, and lets runners run. Broker-agnostic — it submits market
+    # closes against positions still reported open, reconciling each pass.
+    # ------------------------------------------------------------------
+    supervisor_enabled: bool = Field(default=True)
+    # Exit a loser once its loss reaches this fraction of the planned risk
+    # (full stop distance). 0.5 = exit at half the stop distance.
+    supervisor_early_exit_stop_fraction: float = Field(default=0.5, ge=0, le=1)
+    # Move the stop to breakeven once profit reaches this many R
+    # (R = full stop distance). 0 disables breakeven moves.
+    supervisor_breakeven_r: float = Field(default=1.0, ge=0)
+    # Begin trailing only after profit reaches this many R, so trades can
+    # breathe ("let runners run") before the stop is pulled up.
+    supervisor_min_profit_r: float = Field(default=0.5, ge=0)
+    # Trail the stop this fraction of price below the peak (long) / above
+    # the trough (short). Used when supervisor_trail_r is 0.
+    supervisor_trail_pct: float = Field(default=0.005, gt=0, lt=1)
+    # If > 0, trail by this R-multiple instead of supervisor_trail_pct.
+    supervisor_trail_r: float = Field(default=0.0, ge=0)
+
+    # ------------------------------------------------------------------
     # Caching (seconds / entries)
     # ------------------------------------------------------------------
     indicator_cache_ttl: float = Field(default=30.0, gt=0)
@@ -553,6 +575,16 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         },
         daily_loss_limit_usd=float(os.getenv("DAILY_LOSS_LIMIT_USD", "250")),
         daily_loss_limit_pct=float(os.getenv("DAILY_LOSS_LIMIT_PCT", "0.0025")),
+        supervisor_enabled=os.getenv("SUPERVISOR_ENABLED", "true").strip().lower() in {
+            "1", "true", "yes", "y", "on",
+        },
+        supervisor_early_exit_stop_fraction=float(
+            os.getenv("SUPERVISOR_EARLY_EXIT_STOP_FRACTION", "0.5")
+        ),
+        supervisor_breakeven_r=float(os.getenv("SUPERVISOR_BREAK_EVEN_R", "1.0")),
+        supervisor_min_profit_r=float(os.getenv("SUPERVISOR_MIN_PROFIT_R", "0.5")),
+        supervisor_trail_pct=float(os.getenv("SUPERVISOR_TRAIL_PCT", "0.005")),
+        supervisor_trail_r=float(os.getenv("SUPERVISOR_TRAIL_R", "0.0")),
         indicator_cache_ttl=float(os.getenv("INDICATOR_CACHE_TTL", "30")),
         cache_maxsize=int(os.getenv("CACHE_MAXSIZE", "512")),
         telegram_token=os.getenv("TELEGRAM_TOKEN", ""),
