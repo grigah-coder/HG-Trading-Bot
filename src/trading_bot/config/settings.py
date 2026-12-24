@@ -112,6 +112,24 @@ class Settings(BaseModel):
     committee_require_consensus: bool = Field(default=False)
 
     # ------------------------------------------------------------------
+    # Phase C: State/API layer (Supabase real-time)
+    # The bot publishes its live state to Supabase each iteration; the
+    # web front-end subscribes via Supabase Realtime. Writes use the
+    # service key (bypasses RLS); the dashboard reads with the anon key.
+    # ------------------------------------------------------------------
+    supabase_enabled: bool = Field(default=False)
+    supabase_url: str = Field(default="")
+    supabase_service_key: str = Field(default="")
+    supabase_publish_state: bool = Field(default=True)
+    supabase_publish_signals: bool = Field(default=True)
+    supabase_publish_trades: bool = Field(default=True)
+
+    # Phase C: built-in HTTP state API (fallback/polling channel).
+    state_api_enabled: bool = Field(default=False)
+    state_api_host: str = Field(default="0.0.0.0")
+    state_api_port: int = Field(default=8787, ge=1, le=65535)
+
+    # ------------------------------------------------------------------
     # Watchlist (MetaTrader5 target: XAUUSD only)
     # ------------------------------------------------------------------
     watchlist: List[str] = Field(
@@ -441,6 +459,17 @@ class Settings(BaseModel):
             "require_consensus": self.committee_require_consensus,
         }
 
+    def supabase_config(self) -> Dict[str, Any]:
+        """Return the Supabase state-publishing configuration dict."""
+        return {
+            "enabled": self.supabase_enabled,
+            "url": self.supabase_url,
+            "service_key": self.supabase_service_key,
+            "publish_state": self.supabase_publish_state,
+            "publish_signals": self.supabase_publish_signals,
+            "publish_trades": self.supabase_publish_trades,
+        }
+
 
 def _env_bool(name: str, default: bool = False) -> bool:
     text = os.getenv(name, "").strip().lower()
@@ -504,6 +533,25 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         committee_require_consensus=os.getenv(
             "COMMITTEE_REQUIRE_CONSENSUS", "false"
         ).strip().lower() in {"1", "true", "yes", "y", "on"},
+        supabase_enabled=os.getenv("SUPABASE_ENABLED", "false").strip().lower() in {
+            "1", "true", "yes", "y", "on",
+        },
+        supabase_url=os.getenv("SUPABASE_URL", "").strip(),
+        supabase_service_key=os.getenv("SUPABASE_SERVICE_KEY", "").strip(),
+        supabase_publish_state=os.getenv("SUPABASE_PUBLISH_STATE", "true").strip().lower() in {
+            "1", "true", "yes", "y", "on",
+        },
+        supabase_publish_signals=os.getenv("SUPABASE_PUBLISH_SIGNALS", "true").strip().lower() in {
+            "1", "true", "yes", "y", "on",
+        },
+        supabase_publish_trades=os.getenv("SUPABASE_PUBLISH_TRADES", "true").strip().lower() in {
+            "1", "true", "yes", "y", "on",
+        },
+        state_api_enabled=os.getenv("STATE_API_ENABLED", "false").strip().lower() in {
+            "1", "true", "yes", "y", "on",
+        },
+        state_api_host=os.getenv("STATE_API_HOST", "0.0.0.0").strip(),
+        state_api_port=int(os.getenv("STATE_API_PORT", "8787")),
         watchlist=_env_list(os.getenv("WATCHLIST"), None)
         or [
             os.getenv("BINANCE_SYMBOL", "XAUUSDT").strip().upper()

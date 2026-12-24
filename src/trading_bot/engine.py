@@ -179,6 +179,7 @@ class TradingEngine:
         news_sentiment_provider: Optional[Any] = None,
         committee: Optional[Any] = None,
         supervisor: Optional[TradeSupervisor] = None,
+        state_publisher: Optional[Any] = None,
     ) -> None:
         self.settings = settings
         self.state = state
@@ -200,6 +201,9 @@ class TradingEngine:
         # trails winners, early-exits losers, lets runners run. None disables
         # it (broker SL/TP alone manage exits).
         self.supervisor = supervisor
+        # Phase C: State publisher. Pushes live state/positions/signals/trades
+        # to Supabase for the web dashboard (real-time). None disables it.
+        self.state_publisher = state_publisher
         self.reporter = Reporter(
             settings=settings, monitoring=monitoring,
             broker=broker_adapter, database=database, risk=risk_engine,
@@ -835,6 +839,15 @@ class TradingEngine:
                     decisions[symbol] = self.committee.decide(
                         symbol, bars.get(symbol, []), sym_positions, account,
                     )
+                    # Phase C: log the committee decision to Supabase.
+                    publisher = getattr(self, "state_publisher", None)
+                    if publisher is not None:
+                        try:
+                            publisher.publish_signal(decisions[symbol])
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug(
+                                "signal publish failed for %s: %s", symbol, exc
+                            )
                 except Exception as exc:  # noqa: BLE001
                     summary["errors"].append(f"committee error: {exc}")
                     logger.warning(
@@ -1258,6 +1271,13 @@ class TradingEngine:
         self.reporter.status([e for e in summary["errors"] if e != _HALTED])
         self.reporter.daily_summary()
         self._maybe_heartbeat(summary)
+        # Phase C: publish live state to Supabase for the web dashboard.
+        publisher = getattr(self, "state_publisher", None)
+        if publisher is not None:
+            try:
+                publisher.publish(self)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("state publish failed: %s", exc)
         return summary
 
     def _heartbeat_snapshot(self, summary: Dict[str, Any]) -> Dict[str, Any]:
@@ -1848,6 +1868,13 @@ class TradingEngine:
                 logger.warning("Could not save deal %s: %s", deal["deal_id"], exc)
         if saved is not None:  # not already recorded before a restart
             self.state.increment("orders_filled")
+        # Phase C: log the realized trade to Supabase for the dashboard.
+        publisher = getattr(self, "state_publisher", None)
+        if publisher is not None:
+            try:
+                publisher.publish_trade(deal)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("trade publish failed for %s: %s", deal, exc)
         # Telegram notification, exactly once per broker deal. The persisted
         # notified set (plus the DB's own dedup) makes restarts, reconnects
         # and history backfills safe: an already-reported deal is never

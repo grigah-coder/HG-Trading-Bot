@@ -55,6 +55,8 @@ from trading_bot.risk.engine import RiskEngine
 from trading_bot.scheduler import Scheduler
 from trading_bot.state import AppState
 from trading_bot.supervisor.trade_supervisor import TradeSupervisor
+from trading_bot.api.publisher import StatePublisher
+from trading_bot.api.server import StateAPIServer
 from trading_bot.strategy.signals import (
     DonchianBreakoutStrategy,
     MovingAverageCrossStrategy,
@@ -190,6 +192,28 @@ def _build_supervisor(settings: Settings):
     )
 
 
+def _build_state_publisher(settings: Settings):
+    """Build the Phase C Supabase state publisher, or ``None`` if disabled."""
+    cfg = settings.supabase_config()
+    if not cfg.get("enabled", False):
+        logger.info("Supabase state publishing disabled")
+        return None
+    if not cfg.get("url") or not cfg.get("service_key"):
+        logger.warning(
+            "SUPABASE_ENABLED=true but SUPABASE_URL / SUPABASE_SERVICE_KEY "
+            "are not set; state publishing will be a no-op"
+        )
+        return None
+    logger.info("Supabase state publishing enabled -> %s", cfg["url"])
+    return StatePublisher(
+        url=cfg["url"],
+        service_key=cfg["service_key"],
+        publish_state=cfg.get("publish_state", True),
+        publish_signals=cfg.get("publish_signals", True),
+        publish_trades=cfg.get("publish_trades", True),
+    )
+
+
 def _build_components(settings, state: AppState):
     """Instantiate and wire all trading components.
 
@@ -250,6 +274,9 @@ def _build_components(settings, state: AppState):
     # --- Phase B: Trade Supervisor (active exit management) --------------
     supervisor = _build_supervisor(settings)
 
+    # --- Phase C: State publisher (Supabase real-time) ------------------
+    state_publisher = _build_state_publisher(settings)
+
     # --- Order manager --------------------------------------------------
     order_manager = OrderManager(broker_adapter=broker_adapter)
 
@@ -289,6 +316,7 @@ def _build_components(settings, state: AppState):
     state.monitoring = monitoring
     state.committee = committee
     state.supervisor = supervisor
+    state.state_publisher = state_publisher
 
     return {
         "data_provider": data_provider,
@@ -300,6 +328,7 @@ def _build_components(settings, state: AppState):
         "monitoring": monitoring,
         "committee": committee,
         "supervisor": supervisor,
+        "state_publisher": state_publisher,
         "news_sentiment_provider": news_sentiment_provider,
     }
 
@@ -371,6 +400,7 @@ def main(backtest: bool = False) -> int:
         news_sentiment_provider=news_sentiment_provider,
         committee=components.get("committee"),
         supervisor=components.get("supervisor"),
+        state_publisher=components.get("state_publisher"),
     )
 
     try:
@@ -393,6 +423,20 @@ def main(backtest: bool = False) -> int:
     lifecycle.on_stop(engine.reporter.stopped)
     lifecycle.install_signal_handlers()
 
+    # Phase C: optional built-in HTTP state API (fallback/polling channel).
+    state_api: Optional[StateAPIServer] = None
+    if getattr(settings, "state_api_enabled", False):
+        state_api = StateAPIServer(
+            engine,
+            host=settings.state_api_host,
+            port=settings.state_api_port,
+        )
+        try:
+            state_api.start()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("State API server failed to start: %s", exc)
+            state_api = None
+
     try:
         # Recover fills/positions/orders before the first trading decision.
         engine.reconcile_startup()
@@ -405,6 +449,11 @@ def main(backtest: bool = False) -> int:
         logger.info("Interrupted by user")
     finally:
         scheduler.stop()
+        if state_api is not None:
+            try:
+                state_api.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("State API stop reported: %s", exc)
         try:
             lifecycle.stop()
         except Exception as exc:  # noqa: BLE001
