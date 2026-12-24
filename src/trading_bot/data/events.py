@@ -1,12 +1,10 @@
 """High-impact USD economic-calendar events and entry blackout windows.
 
-The Python MetaTrader5 package has **no calendar API**. Live, future scheduled
-events therefore come from the ``mql5/ExportUSDEvents.mq5`` script run inside
-the terminal: it uses the MQL5 calendar API (``CalendarValueHistory``) and
-writes a CSV of USD events with UTC timestamps. Re-run that script about once
-a week so future releases are present; the bot then refuses *new entries*
-inside a configurable window around each high-impact release. Exits are
-never blocked by these filters.
+Live, future scheduled events come from a user-supplied CSV of high-impact USD
+events with UTC timestamps, pointed at by ``NEWS_EVENTS_FILE``. Re-supply that
+CSV about once a week so future releases are present; the bot then refuses
+*new entries* inside a configurable window around each high-impact release.
+Exits are never blocked by these filters.
 
 The same CSV can be passed to the backtester (``--events`` in
 ``scripts/research.py``) so live and backtest use identical event data.
@@ -33,7 +31,7 @@ def _parse_ts(value: object) -> Optional[datetime]:
         return None
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
-    # MQL5's TimeToString writes dates as 2026.12.23, which ISO parsing rejects.
+    # Some broker exports write dates as 2026.12.23, which ISO parsing rejects.
     date, separator, rest = text.partition(" ")
     if date.count(".") == 2:
         text = date.replace(".", "-") + separator + rest
@@ -186,7 +184,7 @@ def is_entry_session_open(
 def events_file_is_fresh(path: str, max_age_days: float = 10.0, now=None) -> bool:
     """Return True when the events CSV exists and is fresh enough.
 
-    The MQL5 export must be re-run weekly; a stale file means future
+    The news-events export must be re-run weekly; a stale file means future
     releases are unknown, so entries fail closed.
     """
     if not path or not os.path.exists(path):

@@ -19,9 +19,9 @@ class _FakeMonitoring:
 
 def _settings() -> Settings:
     return Settings(
-        mt5_login=12345,
-        mt5_password="password",
-        mt5_server="Demo-Server",
+        binance_api_key="key",
+        binance_api_secret="secret",
+        binance_testnet=True,
         risk_state_file="",
         sleep_time="1M",
     )

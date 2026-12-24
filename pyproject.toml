@@ -5,14 +5,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "hg-trading-bot"
 version = "2.0.0"
-description = "HG Trading Bot: risk-controlled algorithmic trading with an AI-directed analyst committee (MetaTrader5 DEMO or Binance testnet, XAUUSD)"
+description = "HG Trading Bot: risk-controlled algorithmic trading with an AI-directed analyst committee on the Binance testnet (XAUUSDT)"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [
     { name = "grigah-coder" },
 ]
 license = "MIT"
-keywords = ["algorithmic-trading", "metatrader5", "binance", "xauusd", "quantitative", "paper-trading", "risk-management", "gemini", "llm"]
+keywords = ["algorithmic-trading", "binance", "xauusdt", "quantitative", "paper-trading", "risk-management", "gemini", "llm"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Financial and Insurance Industry",
@@ -27,7 +27,6 @@ classifiers = [
 ]
 
 dependencies = [
-    "MetaTrader5>=5.0.45; sys_platform == 'win32'",
     "ccxt>=4.0",
     "numpy>=1.24",
     "pydantic>=2.0",

@@ -1,8 +1,9 @@
 """Contract specification used for sizing and P/L.
 
-MT5 volumes are in **lots**. One XAUUSD lot is 100 oz, so a $1 move is worth
-$100 per lot. Sizing without that multiplier overstates the allowed volume by
-100x, which is why every sizing function takes an :class:`InstrumentSpec`.
+The spec carries the symbol's contract size, volume step and price precision
+so sizing is rounded to what the broker actually accepts. Sizing without the
+contract-size multiplier overstates the allowed volume, which is why every
+sizing function takes an :class:`InstrumentSpec`.
 
 The spec also carries the broker's overnight swap and commission so the
 backtest can charge the same costs the broker charges live.
@@ -27,13 +28,12 @@ class InstrumentSpec:
     digits: int = 4
     # Current bid/ask spread in price units.
     spread: float = 0.0
-    # Overnight swap in account currency per lot per night (signed: negative
-    # is a charge, as MT5 reports it, e.g. swap_long=-12.6).
+    # Overnight swap in account currency per contract per night (signed:
+    # negative is a charge, e.g. swap_long=-12.6).
     swap_long: float = 0.0
     swap_short: float = 0.0
     # Python weekday (Mon=0 .. Sun=6) on whose rollover triple swap is
-    # charged. MT5's SYMBOL_SWAP_ROLLOVER3DAYS counts 0=Sunday; the adapter
-    # converts it. Wednesday (2) is the usual gold convention.
+    # charged. Wednesday (2) is the usual gold convention.
     swap_rollover_weekday: int = 2
     # Commission in account currency per lot per fill (one side).
     commission_per_lot: float = 0.0

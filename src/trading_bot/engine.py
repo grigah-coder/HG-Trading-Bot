@@ -61,7 +61,7 @@ _DEAL_SEED_AGE = timedelta(days=1)
 
 
 def _retcode_of(text: Any) -> Optional[int]:
-    """Extract an MT5 retcode from an error message, if present."""
+    """Extract a numeric broker error code from a failure message, if present."""
     match = re.search(r"retcode=(\d+)", str(text or ""))
     return int(match.group(1)) if match else None
 
@@ -249,8 +249,8 @@ class TradingEngine:
             getattr(settings, "pending_exits_file", "") or ""
         )
         self._load_pending_exits()
-        # High-impact USD news calendar (CSV from the MQL5 calendar export;
-        # the Python MT5 package has no calendar API).
+        # High-impact USD news calendar (CSV from the news-calendar export;
+        # the broker package has no calendar API).
         self._news_calendar: Optional[UsdEventCalendar] = None
         self._news_mtime: Optional[float] = None
         self._load_news_calendar()
@@ -269,28 +269,14 @@ class TradingEngine:
                 "system is not configured for paper/testnet trading; "
                 "refusing to start"
             )
-        # Broker credentials are required to connect to the account. The
-        # broker is selected by ``BROKER`` (mt5 | binance).
-        broker = str(getattr(self.settings, "broker", "mt5") or "mt5").lower()
-        if broker == "binance":
-            api_key = str(getattr(self.settings, "binance_api_key", "") or "").strip()
-            secret = str(getattr(self.settings, "binance_api_secret", "") or "").strip()
-            if not api_key or not secret:
-                raise ConfigurationError(
-                    "BROKER=binance but BINANCE_API_KEY / BINANCE_API_SECRET "
-                    "are not set; refusing to start"
-                )
-        else:
-            # MetaTrader5 DEMO credentials are required to connect.
-            if (
-                not self.settings.mt5_login
-                or not self.settings.mt5_password
-                or not self.settings.mt5_server
-            ):
-                raise ConfigurationError(
-                    "BROKER=mt5 but MT5_LOGIN / MT5_PASSWORD / MT5_SERVER "
-                    "are not set; refusing to start (MetaTrader5 DEMO only)"
-                )
+        # Binance credentials are required to connect to the account.
+        api_key = str(getattr(self.settings, "binance_api_key", "") or "").strip()
+        secret = str(getattr(self.settings, "binance_api_secret", "") or "").strip()
+        if not api_key or not secret:
+            raise ConfigurationError(
+                "BINANCE_API_KEY / BINANCE_API_SECRET are not set; refusing "
+                "to start (Binance testnet only)"
+            )
         # Broker and data provider are required for live/paper operation.
         # Risk engine is mandatory — trades cannot proceed without it.
         if self.risk_engine is None:
@@ -632,7 +618,7 @@ class TradingEngine:
                         f"order submission failed for {order.get('symbol')}"
                     )
                     # The order manager converts broker rejections to None
-                    # but keeps the failure text (with the MT5 retcode).
+                    # but keeps the failure text (with the broker error code).
                     failure_text = ""
                     lookup = getattr(
                         self.order_manager, "submission_failure", None,
@@ -654,7 +640,7 @@ class TradingEngine:
                         str(order.get("symbol") or ""),
                         str(order.get("side") or "buy"),
                         failure_text
-                        or "MT5 did not accept the order; no confirmation received.",
+                        or "The broker did not accept the order; no confirmation received.",
                         retcode=retcode,
                     )
                     continue
@@ -1303,7 +1289,7 @@ class TradingEngine:
         symbol = watchlist[0] if watchlist else ""
         return {
             "ok": ok,
-            "mt5_connected": bool(connected),
+            "broker_connected": bool(connected),
             "data_fresh": data_fresh,
             "symbol": symbol,
             "timeframe": str(
@@ -1558,7 +1544,7 @@ class TradingEngine:
     ) -> bool:
         """Close every held position of ``position_side`` for the symbol.
 
-        Returns True when all closes were accepted by the broker. MT5
+        Returns True when all closes were accepted by the broker. The broker
         stop-loss/take-profit are attached to the position itself (there
         are no separate bracket-leg orders to cancel); closing by ticket
         removes them with the position.
@@ -1634,7 +1620,7 @@ class TradingEngine:
             self._last_order_attempt = f"CLOSE {symbol} FAILED"
             self.reporter.close_failed(
                 symbol, str(order.get("side") or "sell"), ticket,
-                failure_text or "MT5 did not accept the order.",
+                failure_text or "The broker did not accept the order.",
             )
             return False
 
@@ -1760,7 +1746,7 @@ class TradingEngine:
     def _iter_broker_orders(
         orders: List[Dict[str, Any]],
     ):
-        """Yield broker orders (MT5 has no nested bracket legs)."""
+        """Yield broker orders (no nested bracket legs)."""
         for order in orders or ():
             if isinstance(order, dict):
                 yield order
@@ -1816,7 +1802,7 @@ class TradingEngine:
     def _sync_deals(self, summary: Dict[str, Any]) -> bool:
         """Record new broker deals and feed losses to the risk engine.
 
-        Deal history is the only place MT5 reports fills and positions closed
+        Deal history is the only place the broker reports fills and positions closed
         by their stop-loss or take-profit. Returns False when it could not be
         read, in which case today's losses are unknown and entries must wait.
         """

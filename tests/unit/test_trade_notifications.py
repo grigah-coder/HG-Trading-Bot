@@ -4,7 +4,7 @@ Covers the Reporter message formats (SIGNAL vs TRADE OPENED/CLOSED),
 partial closes, realized P/L breakdowns, rate-limited blocks, order
 failures with retcodes, heartbeat gating/health, deal-notification
 idempotency across restarts/backfills, ALLOW_SHORT behavior in the
-engine, and Telegram startup validation. MT5 and Telegram are mocked.
+engine, and Telegram startup validation. The broker and Telegram are mocked.
 """
 
 from __future__ import annotations
@@ -85,9 +85,9 @@ class FakeBroker:
     def __init__(self, positions=None, account=None):
         self.positions = positions or []
         self.account = account or {
-            "login": 12345678, "server": "MetaQuotes-Demo",
-            "balance": 100000.0, "equity": 100001.0, "currency": "USD",
-            "status": "demo",
+            "login": 12345678, "server": "binance-testnet",
+            "balance": 100000.0, "equity": 100001.0, "currency": "USDT",
+            "status": "testnet",
         }
 
     def get_positions(self):
@@ -153,7 +153,7 @@ def test_buy_signal_format_is_not_a_trade():
     assert "Slow MA: 3,649.50" in message
     assert "not an executed trade" in message
     assert "TRADE OPENED" not in message
-    assert "Mode: DEMO" in message
+    assert "Mode: TESTNET" in message
 
 
 def test_sell_signal_format():
@@ -187,7 +187,7 @@ def test_buy_opened_format():
     assert "Stop-loss: 3,606.20 (about -$220.15)" in message
     assert "Take-profit: 3,796.00 (about +$728.85)" in message
     assert "Ticket: 7001" in message
-    assert "Mode: DEMO" in message
+    assert "Mode: TESTNET" in message
 
 
 def test_sell_opened_format_for_short_entry():
@@ -242,7 +242,7 @@ def test_partial_close_then_final_close_accounting():
     reporter.deal(_deal(
         deal_id="9010", side="sell", is_exit=True, quantity=0.02,
         price=3700.0, profit=99.54, commission=0.0, swap=0.0, net=99.54,
-        reason="closed by hand in MT5",
+        reason="closed by hand",
     ))
     (partial,) = mon.messages
     assert "TRADE PARTIALLY CLOSED" in partial
@@ -255,7 +255,7 @@ def test_partial_close_then_final_close_accounting():
     reporter.deal(_deal(
         deal_id="9011", side="sell", is_exit=True, quantity=0.03,
         price=3710.0, profit=179.23, commission=0.0, swap=-2.0, net=177.23,
-        reason="closed by hand in MT5",
+        reason="closed by hand",
     ))
     (final,) = mon.messages
     assert "⚪ TRADE CLOSED" in final
@@ -317,8 +317,7 @@ def test_order_failed_includes_retcode_and_no_open_claim():
     (message,) = mon.messages
     assert "ORDER FAILED — XAUUSD" in message
     assert "Side: SELL" in message
-    assert "MT5 retcode: 10027" in message
-    assert "Algo Trading" in message
+    assert "broker code 10027" in message
     assert "No position was opened." in message
     assert "TRADE OPENED" not in message
 
@@ -327,7 +326,7 @@ def test_buy_failed_parses_retcode_from_message():
     reporter, mon = _reporter()
     reporter.buy_failed("XAUUSD", "order rejected (retcode=10014: invalid volume)")
     (message,) = mon.messages
-    assert "MT5 retcode: 10014" in message
+    assert "broker code 10014" in message
 
 
 # ---------------------------------------------------------------------------
@@ -340,15 +339,15 @@ def test_started_masks_login_and_states_demo_only():
     (message,) = mon.messages
     assert "****5678" in message
     assert "12345678" not in message
-    assert "MetaQuotes-Demo" in message
+    assert "binance-testnet" in message
     assert "live trading is disabled" in message
-    assert "Watching: XAUUSD" in message
-    assert "Balance: $100,000.00" in message
+    assert "Watching: XAUUSDT" in message
+    assert "Balance: 100,000.00 USDT" in message
 
 
 def test_heartbeat_lines_truthful_and_gated():
     snapshot = {
-        "ok": True, "mt5_connected": True, "data_fresh": True,
+        "ok": True, "broker_connected": True, "data_fresh": True,
         "symbol": "XAUUSD", "timeframe": "5 minutes",
         "last_bar": "2026-12-22T12:00:00+00:00",
         "last_evaluation": "2026-12-22T12:01:00+00:00",
@@ -602,7 +601,7 @@ def test_backfill_seeds_old_deals_without_notifying(tmp_path):
     assert len(db.fills) == 1  # ...but recorded
 
 
-def test_failed_mt5_order_never_notifies_trade_opened():
+def test_failed_broker_order_never_notifies_trade_opened():
     mon = RecordingMonitoring()
     order_mgr = _StubOrderManager(mode="raise")
     strategy = _StubStrategy(signals=[
@@ -631,7 +630,7 @@ def test_order_manager_none_failure_reports_retcode():
     assert summary["failed"] == 1
     (failed,) = mon.find("ORDER FAILED")
     assert "Side: SELL" in failed
-    assert "MT5 retcode: 10018" in failed
+    assert "broker code 10018" in failed
     assert "No position was opened." in failed
 
 
@@ -706,7 +705,7 @@ def test_allow_short_false_ignores_sell_when_flat():
 
 def test_engine_rejects_telegram_enabled_without_credentials():
     settings = _settings(
-        mt5_login=12345, mt5_password="pw", mt5_server="Demo",
+        binance_api_key="key", binance_api_secret="secret", binance_testnet=True,
         telegram_enabled=True, telegram_token="", telegram_chat_id="",
     )
     engine = TradingEngine(

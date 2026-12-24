@@ -1,1 +1,1 @@
-"""MetaTrader5 market data."""
+"""Binance market data."""

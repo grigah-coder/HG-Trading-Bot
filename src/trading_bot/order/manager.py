@@ -1,7 +1,7 @@
 """Order manager.
 
 Implements the :class:`trading_bot.engine.OrderManager` protocol: submission,
-fill handling and reconciliation. It wraps a broker adapter (the MT5 demo
+fill handling and reconciliation. It wraps a broker adapter (the Binance testnet
 adapter) and keeps an in-memory view of every order the bot has submitted,
 deduplicating submissions by ``client_order_id`` so a retry never double-fills.
 
@@ -73,7 +73,7 @@ class OrderManager:
         # Entries are dropped after ``submission_failure_window`` reconciles
         # so a transient failure cannot block a symbol forever.
         self._failed_submissions: Dict[str, int] = {}
-        # order_id -> broker failure message (incl. MT5 retcode), so callers
+        # order_id -> broker failure message (incl. broker error code), so callers
         # can report/notify the real reason instead of a generic failure.
         self._submission_failure_texts: Dict[str, str] = {}
         # order_id -> consecutive reconciles missing from the broker list
@@ -205,7 +205,7 @@ class OrderManager:
             self._reindex_locked(pending)
             result = pending.to_dict()
             if pending.is_terminal:
-                # A filled market order is done: MT5 removes it from
+                # A filled market order is done: the broker removes it from
                 # orders_get immediately, so keeping it tracked would leak
                 # entries (and a stale dedup index) forever. The position
                 # itself now blocks re-entry via the risk engine.
@@ -231,7 +231,7 @@ class OrderManager:
         """Send ``pending`` to the broker. Must be called without the lock.
 
         Entries are market orders; protective stop/take prices ride on the
-        same MT5 deal (MT5 has no bracket orders). ``use_bracket`` is kept
+        same broker deal (the broker has no bracket orders). ``use_bracket`` is kept
         only for call-site compatibility and no longer changes routing.
         """
         adapter = self.broker_adapter
@@ -470,7 +470,7 @@ class OrderManager:
     ) -> None:
         """Resolve tracked market orders missing from the broker's list.
 
-        MT5 only reports *working* orders in ``orders_get``: an executed
+        The broker only reports *working* orders: an executed
         market order disappears at once. A tracked market order that is no
         longer reported has therefore executed (entry: a position now
         exists; exit: the position is gone) or vanished unexecuted. Entry

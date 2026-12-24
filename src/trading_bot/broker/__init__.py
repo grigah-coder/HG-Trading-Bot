@@ -1,1 +1,1 @@
-"""MetaTrader5 broker adapter."""
+"""Binance broker adapter (testnet only)."""

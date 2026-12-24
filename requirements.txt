@@ -1,8 +1,6 @@
 # Runtime dependencies for the trading bot.
 # Keep minimal. Pinned via `pip-compile` or loose lower bounds; versions are
 # resolved at install time. See requirements-dev.txt for dev/test tooling.
-# MetaTrader5 is published for Windows only.
-MetaTrader5>=5.0.45; sys_platform == "win32"
 # Binance backend (testnet by default). Pure-Python, cross-platform.
 ccxt>=4.0
 numpy>=1.24

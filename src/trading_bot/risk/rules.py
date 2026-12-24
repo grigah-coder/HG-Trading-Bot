@@ -112,7 +112,7 @@ def check_account_tradable(account: Dict[str, Any]) -> RuleResult:
     if account.get("trading_blocked"):
         return False, "trading blocked", {"rule": "account_tradable"}
     status = str(account.get("status", "")).lower()
-    # The MT5 adapter reports "demo" or "live"; only demo may trade.
+    # The broker adapter reports "demo"/"testnet" or "live"; only demo may trade.
     if status not in {"active", "trading", "demo"}:
         return False, (
             f"account not tradable (status={status!r})"
@@ -191,7 +191,7 @@ def compute_position_size(
         notional_caps.append(float(settings.max_position_notional))
     max_notional = min(notional_caps)
     value_per_unit = price * instrument.value_per_lot
-    # Lot / share count cap (MT5 trades in lots; fall back to shares).
+    # Contract / share count cap (the broker trades in contracts; fall back to shares).
     max_lots = getattr(settings, "max_lots_per_trade", None)
     if max_lots is not None and float(max_lots) > 0:
         max_by_count = float(max_lots)

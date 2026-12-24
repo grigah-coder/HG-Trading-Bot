@@ -156,7 +156,7 @@ class BacktestConfig:
     # ``spread_pct``: brokers quote gold's spread in money, so a percentage
     # fixed at one price misstates it once the price has moved.
     spread_usd: Optional[float] = None
-    # Swap overrides (signed USD per lot per night, MT5 convention);
+    # Swap overrides (signed USD per contract per night);
     # ``None`` uses the instrument spec. Rollover weekday is Python
     # Mon=0..Sun=6; ``None`` uses the instrument spec.
     swap_long_per_lot: Optional[float] = None

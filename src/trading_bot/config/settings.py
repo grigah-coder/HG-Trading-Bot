@@ -4,8 +4,9 @@ Validated configuration loaded from environment variables (optionally from a
 ``.env`` file). Every operational value lives here; nothing is hardcoded in
 trading logic.
 
-Default operating mode is paper trading only. Live trading is disabled and the
-settings validator rejects any attempt to enable it.
+Default operating mode is paper trading only on the **Binance testnet**. Live
+/ mainnet trading is disabled and the settings validator rejects any attempt
+to enable it.
 """
 
 from __future__ import annotations
@@ -70,32 +71,15 @@ class Settings(BaseModel):
     """
 
     # ------------------------------------------------------------------
-    # MetaTrader5 credentials (DEMO accounts only)
-    # ------------------------------------------------------------------
-    mt5_login: int = Field(default=0)
-    mt5_password: str = Field(default="")
-    mt5_server: str = Field(default="")
-    mt5_demo_only: bool = Field(default=True)
-    mt5_symbol: str = Field(default="XAUUSD")
-    mt5_timeframe: str = Field(default="5 minutes")
-    mt5_deviation: int = Field(default=10, ge=0)
-    mt5_timeout_ms: int = Field(default=60000, ge=0)
-    # Broker server time minus UTC, in hours. ``None`` detects it from ticks.
-    mt5_server_utc_offset: Optional[float] = Field(default=None, ge=-12, le=14)
-
-    # ------------------------------------------------------------------
-    # Operating mode (demo-only enforced)
+    # Operating mode (paper / testnet only)
     # ------------------------------------------------------------------
     trading_mode: TradingMode = Field(default=TradingMode.PAPER)
     live_trading_enabled: bool = Field(default=False)
 
     # ------------------------------------------------------------------
-    # Broker selection
+    # Broker: Binance USD-M Futures (testnet only)
+    # Real-money / mainnet trading is refused by validation.
     # ------------------------------------------------------------------
-    # ``mt5`` = MetaTrader5 DEMO (XAUUSD). ``binance`` = Binance Futures
-    # testnet (XAUUSDT). Real-money / mainnet trading is refused by
-    # validation for either broker.
-    broker: str = Field(default="mt5")
     binance_api_key: str = Field(default="")
     binance_api_secret: str = Field(default="")
     binance_testnet: bool = Field(default=True)
@@ -130,10 +114,10 @@ class Settings(BaseModel):
     state_api_port: int = Field(default=8787, ge=1, le=65535)
 
     # ------------------------------------------------------------------
-    # Watchlist (MetaTrader5 target: XAUUSD only)
+    # Watchlist
     # ------------------------------------------------------------------
     watchlist: List[str] = Field(
-        default_factory=lambda: ["XAUUSD"]
+        default_factory=lambda: ["XAUUSDT"]
     )
 
     # ------------------------------------------------------------------
@@ -146,12 +130,10 @@ class Settings(BaseModel):
     # ------------------------------------------------------------------
     indicator_timeframe: str = Field(default="5 minutes")
     indicator_lookback: int = Field(default=200, ge=1)
-    # Bars requested by ``--backtest`` (20000 M5 bars is about 14 weeks).
+    # Bars requested by ``--backtest``.
     backtest_bars: int = Field(default=20000, ge=100)
     # Commission charged by ``--backtest``, in account currency per lot per
-    # fill. MT5's symbol info has no commission, so on a commission account
-    # copy it from the broker's price list. ``None``: whatever the contract
-    # specification says, normally 0.
+    # fill. ``None``: whatever the contract specification says, normally 0.
     backtest_commission_per_lot: Optional[float] = Field(default=None, ge=0)
     # Dual-SMA crossover periods (baseline strategy).
     ma_fast_period: int = Field(default=10, ge=1)
@@ -193,9 +175,8 @@ class Settings(BaseModel):
     # Wide-spread filter: refuse entries when (ask-bid)/mid exceeds this
     # fraction of price. 0 disables it.
     max_spread_pct: float = Field(default=0.0005, ge=0)
-    # High-impact USD news blackout. ``news_events_file`` is the CSV written
-    # by mql5/ExportUSDEvents.mq5 (the Python MT5 package has no calendar
-    # API, so live events come from that export; re-run it weekly).
+    # High-impact USD news blackout. ``news_events_file`` is a CSV of
+    # scheduled USD events; entries are blocked around those events.
     news_events_file: str = Field(default="")
     news_blackout_before_minutes: int = Field(default=15, ge=0)
     news_blackout_after_minutes: int = Field(default=30, ge=0)
@@ -214,11 +195,11 @@ class Settings(BaseModel):
     # ------------------------------------------------------------------
     # Risk controls
     # ------------------------------------------------------------------
-    # Notional caps are full contract value (lots * contract size * price).
-    # Sizing is primarily by risk: quantity = (equity * per-trade risk) /
-    # stop distance, rounded down to the lot step (see risk rules). The
-    # notional caps remain as secondary ceilings; a max_position_notional
-    # of 0 means "no absolute cap".
+    # Notional caps are full contract value (contracts * contract size *
+    # price). Sizing is primarily by risk: quantity = (equity * per-trade
+    # risk) / stop distance, rounded down to the contract step (see risk
+    # rules). The notional caps remain as secondary ceilings; a
+    # max_position_notional of 0 means "no absolute cap".
     position_size_pct: float = Field(default=1.0, ge=0, le=1)
     max_position_notional: float = Field(default=0.0, ge=0)
     # Largest loss at the stop for one trade, as a fraction of equity.
@@ -230,11 +211,11 @@ class Settings(BaseModel):
     # cannot breach the daily limit (see risk rules).
     max_portfolio_risk_pct: float = Field(default=0.0025, gt=0, le=1)
     max_shares_per_trade: int = Field(default=100, ge=0)
-    max_lots_per_trade: Optional[float] = Field(default=None, ge=0)
+    max_contracts_per_trade: Optional[float] = Field(default=None, ge=0)
     max_concurrent_positions: int = Field(default=1, ge=0)
     # All percentage values are fractions of price (0.012 == 1.2%). The band
     # is a sanity guard against absurd stops; it must stay wide enough for
-    # ATR-based stops on M5 gold (well under the old 1% floor).
+    # ATR-based stops on the timeframe.
     stop_loss_min_pct: float = Field(default=0.0005, gt=0, lt=1)
     stop_loss_max_pct: float = Field(default=0.03, gt=0, lt=1)
     stop_loss_pct: float = Field(default=0.012, gt=0, lt=1)
@@ -327,14 +308,14 @@ class Settings(BaseModel):
     @field_validator("rollover_time", "friday_no_entry_time")
     @classmethod
     def _validate_filter_times(cls, value: str) -> str:
-        return cls._parse_hhmm("HH:MM filter time", value)
+        return _parse_hhmm("HH:MM filter time", value)
 
     @field_validator("daily_summary_time")
     @classmethod
     def _validate_daily_summary(cls, value: str) -> str:
         if not value.strip():
             return ""
-        return cls._parse_hhmm("DAILY_SUMMARY_TIME", value)
+        return _parse_hhmm("DAILY_SUMMARY_TIME", value)
 
     @field_validator("strategy")
     @classmethod
@@ -354,33 +335,12 @@ class Settings(BaseModel):
             return "en"
         raise ValueError("BOT_LANGUAGE must be 'en' or 'ar'")
 
-    @field_validator("broker")
-    @classmethod
-    def _validate_broker(cls, value: str) -> str:
-        normalized = str(value).strip().lower()
-        if normalized not in {"mt5", "binance"}:
-            raise ValueError("BROKER must be 'mt5' or 'binance'")
-        return normalized
-
-    @staticmethod
-    def _parse_hhmm(name: str, value: str) -> str:
-        parts = value.strip().split(":")
-        if len(parts) != 2:
-            raise ValueError(f"{name} must be HH:MM, got {value!r}")
-        try:
-            hour, minute = int(parts[0]), int(parts[1])
-        except ValueError as exc:
-            raise ValueError(f"{name} must be HH:MM, got {value!r}") from exc
-        if not (0 <= hour <= 23 and 0 <= minute <= 59):
-            raise ValueError(f"{name} out of range: {value!r}")
-        return f"{hour:02d}:{minute:02d}"
-
     @model_validator(mode="after")
     def _enforce_safe_mode(self) -> "Settings":
-        """Refuse live / mainnet trading for every broker; demo/testnet only.
+        """Refuse live / mainnet trading; testnet only.
 
-        MetaTrader5 must stay on a DEMO account and Binance must stay on the
-        testnet. Real-money trading is never enabled by this repository.
+        Binance must stay on the testnet. Real-money trading is never
+        enabled by this repository.
         """
         if self.live_trading_enabled:
             raise ValueError(
@@ -390,12 +350,7 @@ class Settings(BaseModel):
             raise ValueError(
                 "TRADING_MODE=live; live trading is disabled by design"
             )
-        if self.broker == "mt5" and not self.mt5_demo_only:
-            raise ValueError(
-                "MT5_DEMO_ONLY is false; MetaTrader5 live trading is disabled "
-                "(DEMO accounts only)"
-            )
-        if self.broker == "binance" and not self.binance_testnet:
+        if not self.binance_testnet:
             raise ValueError(
                 "BINANCE_TESTNET is false; Binance mainnet trading is disabled "
                 "by design (use the testnet)"
@@ -412,11 +367,7 @@ class Settings(BaseModel):
 
     def is_demo(self) -> bool:
         """Return True when restricted to a demo/testnet account."""
-        if self.broker == "mt5":
-            return bool(self.mt5_demo_only)
-        if self.broker == "binance":
-            return bool(self.binance_testnet)
-        return True
+        return bool(self.binance_testnet)
 
     def is_paper(self) -> bool:
         """Return True when only simulated money can be traded."""
@@ -425,14 +376,6 @@ class Settings(BaseModel):
             and not self.live_trading_enabled
             and self.trading_mode == TradingMode.PAPER
         )
-
-    def mt5_config(self) -> Dict[str, Any]:
-        """Return the MetaTrader5 connection configuration dict."""
-        return {
-            "login": self.mt5_login,
-            "password": self.mt5_password,
-            "server": self.mt5_server,
-        }
 
     def binance_config(self) -> Dict[str, Any]:
         """Return the Binance connection configuration dict."""
@@ -478,10 +421,18 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return text in {"1", "true", "yes", "y", "on"}
 
 
-def _env_login(value: Optional[str]) -> int:
-    """Parse ``MT5_LOGIN``; blank or placeholder text means "not set" (0)."""
-    text = str(value or "").strip()
-    return int(text) if text.isdigit() else 0
+def _parse_hhmm(name: str, value: str) -> str:
+    """Validate and normalize an ``HH:MM`` time string."""
+    parts = value.strip().split(":")
+    if len(parts) != 2:
+        raise ValueError(f"{name} must be HH:MM, got {value!r}")
+    try:
+        hour, minute = int(parts[0]), int(parts[1])
+    except ValueError as exc:
+        raise ValueError(f"{name} must be HH:MM, got {value!r}") from exc
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"{name} out of range: {value!r}")
+    return f"{hour:02d}:{minute:02d}"
 
 
 def _env_optional_float(name: str) -> Optional[float]:
@@ -497,24 +448,12 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
     """
     _load_dotenv(env_file)
     return Settings(
-        mt5_login=_env_login(os.getenv("MT5_LOGIN")),
-        mt5_password=os.getenv("MT5_PASSWORD", ""),
-        mt5_server=os.getenv("MT5_SERVER", ""),
-        mt5_demo_only=os.getenv("MT5_DEMO_ONLY", "true").strip().lower() in {
-            "1", "true", "yes", "y", "on",
-        },
-        mt5_symbol=os.getenv("MT5_SYMBOL", "XAUUSD"),
-        mt5_timeframe=os.getenv("MT5_TIMEFRAME", "5 minutes"),
-        mt5_deviation=int(os.getenv("MT5_DEVIATION", "10")),
-        mt5_timeout_ms=int(os.getenv("MT5_TIMEOUT_MS", "60000")),
-        mt5_server_utc_offset=_env_optional_float("MT5_SERVER_UTC_OFFSET"),
         trading_mode=TradingMode(
             os.getenv("TRADING_MODE", "paper").strip().lower()
         ),
         live_trading_enabled=os.getenv("LIVE_TRADING_ENABLED", "false").strip().lower() in {
             "1", "true", "yes", "y", "on",
         },
-        broker=os.getenv("BROKER", "mt5").strip().lower() or "mt5",
         binance_api_key=os.getenv("BINANCE_API_KEY", ""),
         binance_api_secret=os.getenv("BINANCE_API_SECRET", ""),
         binance_testnet=os.getenv("BINANCE_TESTNET", "true").strip().lower() in {
@@ -553,11 +492,7 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         state_api_host=os.getenv("STATE_API_HOST", "0.0.0.0").strip(),
         state_api_port=int(os.getenv("STATE_API_PORT", "8787")),
         watchlist=_env_list(os.getenv("WATCHLIST"), None)
-        or [
-            os.getenv("BINANCE_SYMBOL", "XAUUSDT").strip().upper()
-            if os.getenv("BROKER", "mt5").strip().lower() == "binance"
-            else os.getenv("MT5_SYMBOL", "XAUUSD").strip().upper()
-        ],
+        or [os.getenv("BINANCE_SYMBOL", "XAUUSDT").strip().upper()],
         sleep_time=os.getenv("SLEEPTIME", "1M"),
         indicator_timeframe=os.getenv("INDICATOR_TIMEFRAME", "5 minutes"),
         indicator_lookback=int(os.getenv("INDICATOR_LOOKBACK", "200")),
@@ -611,7 +546,7 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         max_position_notional=float(os.getenv("MAX_POSITION_NOTIONAL", "0")),
         max_portfolio_risk_pct=float(os.getenv("MAX_PORTFOLIO_RISK_PCT", "0.0025")),
         max_shares_per_trade=int(os.getenv("MAX_SHARES_PER_TRADE", "100")),
-        max_lots_per_trade=_env_optional_float("MT5_MAX_LOTS_PER_TRADE"),
+        max_contracts_per_trade=_env_optional_float("MAX_CONTRACTS_PER_TRADE"),
         max_concurrent_positions=int(os.getenv("MAX_CONCURRENT_POSITIONS", "1")),
         stop_loss_min_pct=float(os.getenv("STOP_LOSS_MIN_PCT", "0.0005")),
         stop_loss_max_pct=float(os.getenv("STOP_LOSS_MAX_PCT", "0.03")),
