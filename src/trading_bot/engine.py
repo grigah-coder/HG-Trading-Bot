@@ -174,6 +174,7 @@ class TradingEngine:
         order_manager: Optional[OrderManager] = None,
         database: Optional[Database] = None,
         monitoring: Optional[Monitoring] = None,
+        news_sentiment_provider: Optional[Any] = None,
     ) -> None:
         self.settings = settings
         self.state = state
@@ -184,6 +185,7 @@ class TradingEngine:
         self.order_manager = order_manager
         self.database = database
         self.monitoring = monitoring
+        self.news_sentiment_provider = news_sentiment_provider
         self.reporter = Reporter(
             settings=settings, monitoring=monitoring,
             broker=broker_adapter, database=database, risk=risk_engine,
@@ -402,6 +404,23 @@ class TradingEngine:
                 held_short = any(
                     str(pp.get("side", "long")).lower() == "short" for pp in held
                 )
+                sentiment_reason = None
+                if entries_allowed:
+                    sentiment_reason = self._sentiment_block_reason(
+                        side, held_long, held_short, allow_short,
+                    )
+                if sentiment_reason is not None:
+                    self._discard_pending_exit(symbol_u, side)
+                    summary["entries_blocked"] += 1
+                    logger.info(
+                        "Entry blocked by news sentiment for %s (%s): %s",
+                        symbol_u, side.upper(), sentiment_reason,
+                    )
+                    if self.reporter is not None:
+                        self.reporter.trade_blocked(
+                            symbol_u, side, sentiment_reason,
+                        )
+                    continue
                 # Opposite position: close it first (exits always allowed),
                 # then flip into the signal direction when entries are.
                 if side == "sell" and held_long:
@@ -1084,6 +1103,52 @@ class TradingEngine:
             sync(tripped, reason)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Monitoring breaker sync failed: %s", exc)
+
+    def _sentiment_block_reason(
+        self,
+        side: str,
+        held_long: bool,
+        held_short: bool,
+        allow_short: bool,
+    ) -> Optional[str]:
+        """Return why news sentiment vetoes this entry, or None to allow.
+
+        Only entry/flip openings are gated: pure exits (closing a long
+        with shorts disabled, or a signal agreeing with the held side)
+        always pass. A buy is blocked when headlines are strongly
+        gold-hostile (score <= -threshold), a sell when strongly
+        gold-supportive (score >= threshold). An unavailable score
+        blocks only when news_sentiment_fail_closed is set.
+        """
+        provider = self.news_sentiment_provider
+        if provider is None:
+            return None
+        is_entry = (side == "buy" and not held_long) or (
+            side == "sell" and allow_short and not held_short
+        )
+        if not is_entry:
+            return None
+        score_fn = getattr(provider, "score", None)
+        if not callable(score_fn):
+            return None
+        try:
+            raw_score = score_fn()
+        except Exception:  # noqa: BLE001 - provider must never stall entries
+            raw_score = None
+        raw_threshold = getattr(
+            self.settings, "news_sentiment_block_threshold", 0.35,
+        )
+        threshold = 0.35 if raw_threshold is None else float(raw_threshold)
+        if raw_score is None:
+            if bool(getattr(self.settings, "news_sentiment_fail_closed", False)):
+                return "NEWS SENTIMENT unavailable (fail-closed)"
+            return None
+        score = float(raw_score)
+        if side == "buy" and score <= -threshold:
+            return f"NEWS SENTIMENT bearish ({score:+.2f})"
+        if side == "sell" and score >= threshold:
+            return f"NEWS SENTIMENT bullish ({score:+.2f})"
+        return None
 
     def _new_entries_allowed(self) -> bool:
         """Return True when the session rules permit new entries.

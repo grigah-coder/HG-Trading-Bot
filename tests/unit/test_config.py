@@ -225,3 +225,19 @@ def test_strategy_env_loading(monkeypatch):
     assert settings.bot_language == "ar"
     assert settings.donchian_period == 33
     assert settings.donchian_ema_period == 150
+
+
+def test_load_settings_reads_news_sentiment_env(monkeypatch):
+    monkeypatch.setenv("NEWS_SENTIMENT_ENABLED", "true")
+    monkeypatch.setenv("NEWS_FEED_URL", "https://example.invalid/feed.xml")
+    monkeypatch.setenv("NEWS_SENTIMENT_BLOCK_THRESHOLD", "0.5")
+    monkeypatch.setenv("NEWS_SENTIMENT_FAIL_CLOSED", "true")
+    monkeypatch.setenv("NEWS_SENTIMENT_CACHE_SECONDS", "120")
+    monkeypatch.setenv("NEWS_SENTIMENT_MAX_ITEMS", "10")
+    settings = load_settings()
+    assert settings.news_sentiment_enabled is True
+    assert settings.news_feed_url == "https://example.invalid/feed.xml"
+    assert settings.news_sentiment_block_threshold == 0.5
+    assert settings.news_sentiment_fail_closed is True
+    assert settings.news_sentiment_cache_seconds == 120
+    assert settings.news_sentiment_max_items == 10

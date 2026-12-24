@@ -137,6 +137,16 @@ it to any chart, and it writes `USD_high_impact_events.csv`. Point
 `NEWS_EVENTS_FILE` at it; entries are then blocked around those events, and a
 missing/stale file blocks entries (fail closed).
 
+Optional live headline sentiment (`NEWS_SENTIMENT_ENABLED=true` plus a
+`NEWS_FEED_URL` RSS/Atom feed): recent gold/USD headlines are scored with a
+keyword lexicon (+1 gold-supportive, -1 gold-hostile); a buy is blocked when
+the score is at or below `-NEWS_SENTIMENT_BLOCK_THRESHOLD` (default 0.35)
+and a sell when at or above the threshold. Exits are never gated. If the
+feed is unreachable the bot trades as usual unless
+`NEWS_SENTIMENT_FAIL_CLOSED=true`. Treat this as a blunt veto on fighting
+the headlines, not a loss guarantee: keyword scoring misses context, and
+the scheduled-event blackout above remains the stricter news protection.
+
 ## Research harness
 
 One command backtests exported CSVs through the *same* strategy and risk code

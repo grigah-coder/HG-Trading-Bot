@@ -549,7 +549,8 @@ class _DealsBroker:
 
 
 def _engine(settings=None, *, broker=None, strategy=None, risk=None,
-            order_mgr=None, db=None, mon=None, data=None):
+            order_mgr=None, db=None, mon=None, data=None,
+            news_sentiment_provider=None):
     state = AppState()
     state.start("test")
     engine = TradingEngine(
@@ -562,6 +563,7 @@ def _engine(settings=None, *, broker=None, strategy=None, risk=None,
         order_manager=order_mgr,
         database=db,
         monitoring=mon,
+        news_sentiment_provider=news_sentiment_provider,
     )
     return engine, state
 
@@ -827,3 +829,64 @@ def test_health_monitor_logs_english_forwards_telegram_text(caplog):
     assert notifier.sent == ["تم فتح صفقة — XAUUSD"]
     assert "TRADE OPENED — XAUUSD" in caplog.text
     assert "تم فتح صفقة" not in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# News sentiment gate (opt-in)
+# ---------------------------------------------------------------------------
+
+class _StubSentiment:
+    def __init__(self, value):
+        self._value = value
+        self.calls = 0
+
+    def score(self):
+        self.calls += 1
+        return self._value
+
+
+def _sentiment_engine(provider, side="buy", **overrides):
+    strategy = _StubStrategy(signals=[
+        {"symbol": "XAUUSD", "side": side, "price": 3650.0}])
+    order_mgr = _StubOrderManager(mode="ok")
+    engine, _ = _engine(
+        settings=_settings(**overrides),
+        strategy=strategy, order_mgr=order_mgr,
+        broker=_DealsBroker([]), news_sentiment_provider=provider,
+    )
+    return engine, order_mgr
+
+
+def test_sentiment_bearish_blocks_buy():
+    engine, order_mgr = _sentiment_engine(_StubSentiment(-0.9))
+    summary = engine.run_iteration()
+    assert order_mgr.submissions == []
+    assert summary["entries_blocked"] >= 1
+
+
+def test_sentiment_bullish_blocks_sell_short():
+    engine, order_mgr = _sentiment_engine(_StubSentiment(0.9), side="sell")
+    summary = engine.run_iteration()
+    assert order_mgr.submissions == []
+    assert summary["entries_blocked"] >= 1
+
+
+def test_sentiment_neutral_allows_buy():
+    engine, order_mgr = _sentiment_engine(_StubSentiment(0.0))
+    engine.run_iteration()
+    assert len(order_mgr.submissions) == 1
+
+
+def test_sentiment_unavailable_fails_open_by_default():
+    engine, order_mgr = _sentiment_engine(_StubSentiment(None))
+    engine.run_iteration()
+    assert len(order_mgr.submissions) == 1
+
+
+def test_sentiment_unavailable_fail_closed_blocks():
+    engine, order_mgr = _sentiment_engine(
+        _StubSentiment(None), news_sentiment_fail_closed=True,
+    )
+    summary = engine.run_iteration()
+    assert order_mgr.submissions == []
+    assert summary["entries_blocked"] >= 1
