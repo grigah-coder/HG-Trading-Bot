@@ -48,7 +48,10 @@ from trading_bot.config.settings import Settings  # noqa: E402
 from trading_bot.data.events import UsdEventCalendar  # noqa: E402
 from trading_bot.instrument import InstrumentSpec  # noqa: E402
 from trading_bot.risk.engine import RiskEngine  # noqa: E402
-from trading_bot.strategy.signals import MovingAverageCrossStrategy  # noqa: E402
+from trading_bot.strategy.signals import (  # noqa: E402
+    DonchianBreakoutStrategy,
+    MovingAverageCrossStrategy,
+)
 
 UTC = timezone.utc
 
@@ -213,6 +216,12 @@ def run_once(
     timeframe: str,
     events: Any,
     max_spread_pct: float,
+    strategy_name: str = "ma_cross",
+    donchian_period: int = 20,
+    donchian_ema_period: int = 200,
+    donchian_atr_period: int = 14,
+    donchian_stop_atr_multiple: float = 2.0,
+    donchian_reward_risk: float = 3.0,
 ) -> Dict[str, Any]:
     """Run one backtest on ``bars`` and return the report dict."""
     if not bars:
@@ -242,19 +251,31 @@ def run_once(
         swap_rollover_weekday=swap_rollover_weekday,
         commission_per_lot=commission_per_lot,
     )
-    strategy = MovingAverageCrossStrategy(
-        settings=None,
-        fast_period=fast,
-        slow_period=slow,
-        stop_loss_pct=stop_pct,
-        take_profit_pct=take_profit_pct,
-        atr_period=atr_period,
-        atr_stop_multiple=atr_stop_multiple,
-        atr_take_profit_multiple=atr_take_profit_multiple,
-        htf_timeframe=htf_timeframe,
-        htf_trend_period=htf_period,
-        htf_bars={symbol: htf_bars} if htf_bars is not None else None,
-    )
+    if strategy_name == "donchian":
+        strategy = DonchianBreakoutStrategy(
+            settings=None,
+            channel_period=donchian_period,
+            ema_period=donchian_ema_period,
+            stop_loss_pct=stop_pct,
+            take_profit_pct=take_profit_pct,
+            atr_period=donchian_atr_period,
+            atr_stop_multiple=donchian_stop_atr_multiple,
+            reward_risk=donchian_reward_risk,
+        )
+    else:
+        strategy = MovingAverageCrossStrategy(
+            settings=None,
+            fast_period=fast,
+            slow_period=slow,
+            stop_loss_pct=stop_pct,
+            take_profit_pct=take_profit_pct,
+            atr_period=atr_period,
+            atr_stop_multiple=atr_stop_multiple,
+            atr_take_profit_multiple=atr_take_profit_multiple,
+            htf_timeframe=htf_timeframe,
+            htf_trend_period=htf_period,
+            htf_bars={symbol: htf_bars} if htf_bars is not None else None,
+        )
     periods_per_year = periods_per_year_for_timeframe(timeframe, GOLD_MINUTES_PER_SESSION)
     engine = BacktestEngine(
         config=BacktestConfig(
@@ -307,6 +328,19 @@ def _parse_args(argv=None) -> argparse.Namespace:
                         # %% renders as a single % in --help (argparse %-formats
                         # help strings; Python 3.14 validates them eagerly).
                         help="Original MA crossover: 10/30, fixed %% stops, long-only, no HTF/ATR.")
+    parser.add_argument("--strategy", choices=["ma_cross", "donchian"],
+                        default="ma_cross",
+                        help="Signal strategy: MA crossover or Donchian breakout with EMA trend filter.")
+    parser.add_argument("--donchian-period", type=int, default=20,
+                        help="Donchian channel period in bars.")
+    parser.add_argument("--donchian-ema-period", type=int, default=200,
+                        help="EMA trend-filter period in bars for Donchian entries.")
+    parser.add_argument("--donchian-atr-period", type=int, default=14,
+                        help="ATR period for Donchian stops.")
+    parser.add_argument("--donchian-stop-atr-multiple", type=float, default=2.0,
+                        help="Donchian stop distance in ATR multiples.")
+    parser.add_argument("--donchian-reward-risk", type=float, default=3.0,
+                        help="Donchian target as a multiple of the stop distance.")
     parser.add_argument("--spread-usd", type=float, default=0.25, help="Full spread in price units.")
     parser.add_argument("--max-spread-pct", type=float, default=0.0)
     parser.add_argument("--slippage-pct", type=float, default=0.00005)
@@ -359,6 +393,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.atr_period = 0
         args.htf = ""
         args.long_only = True
+        args.strategy = "ma_cross"
 
     events = None
     if args.events:
@@ -392,6 +427,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         timeframe=args.timeframe,
         events=events,
         max_spread_pct=args.max_spread_pct,
+        strategy_name=args.strategy,
+        donchian_period=args.donchian_period,
+        donchian_ema_period=args.donchian_ema_period,
+        donchian_atr_period=args.donchian_atr_period,
+        donchian_stop_atr_multiple=args.donchian_stop_atr_multiple,
+        donchian_reward_risk=args.donchian_reward_risk,
     )
 
     def _run(slice_bars_, fast, slow, label):
@@ -401,7 +442,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             **common,
         )
         _log_variant(args.log, {
-            "label": label, "fast": fast, "slow": slow,
+            "label": label, "strategy": args.strategy,
+            "fast": fast, "slow": slow,
             "atr_period": args.atr_period, "htf": args.htf,
             "allow_short": not args.long_only,
             "net_return": report.get("net_return"),
@@ -411,6 +453,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return report
 
     output: Dict[str, Any] = {"params": {
+        "strategy": args.strategy,
         "fast": args.fast, "slow": args.slow, "atr_period": args.atr_period,
         "htf": args.htf, "allow_short": not args.long_only,
         "capital": args.capital, "spread_usd": args.spread_usd,

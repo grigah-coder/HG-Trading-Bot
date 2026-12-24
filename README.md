@@ -165,6 +165,19 @@ results and the buy-and-hold comparison.
   (`ALLOW_SHORT`, default `true`), one open trade at a time, flip = close
   then open. With `ALLOW_SHORT=false` a sell cross only closes a long and
   is ignored when flat — selling to close is never a short entry.
+* Donchian breakout (`STRATEGY=donchian`, optional; the default remains
+  `ma_cross`): buy when a closed bar closes above the highest high of the
+  prior `DONCHIAN_PERIOD` bars (default 20) **and** above the
+  `DONCHIAN_EMA_PERIOD` EMA (default 200); sell on the mirror-image break
+  below the lowest low while under the EMA. Breakouts against the EMA
+  trend are ignored. Stops are `DONCHIAN_STOP_ATR_MULTIPLE` (default 2.0)
+  x ATR(`DONCHIAN_ATR_PERIOD`, default 14) with the target
+  `DONCHIAN_REWARD_RISK` (default 3.0) times the stop distance; fixed
+  `STOP_LOSS_PCT`/`TAKE_PROFIT_PCT` apply until ATR is available. Give the
+  EMA time to warm up (`INDICATOR_LOOKBACK` of 500 is a good start) and
+  backtest on your own exported bars before trusting it — published
+  Donchian-on-gold results come mostly from H4/H1 data in a strong
+  uptrend. Research harness: `--strategy donchian` (see above).
 * Optional higher-timeframe trend filter using **closed** HTF bars only.
 * Stops: ATR-based when `ATR_PERIOD > 0`, otherwise fixed percentages with a
   sanity band. Take-profit likewise.
@@ -216,6 +229,11 @@ returns. Deal notifications are idempotent: broker deal ids already reported
 are persisted (`TELEGRAM_STATE_FILE`), so restarts, reconnects and history
 backfills never resend an old "TRADE OPENED"/"TRADE CLOSED".
 
+Set `BOT_LANGUAGE=ar` for Arabic user-facing messages (Telegram
+notifications and the reporter's terminal lines: startup, trades, blocks,
+failures, heartbeat, daily summary). `BOT_LANGUAGE=en` (the default)
+keeps English. Core engine debug logs stay in English either way.
+
 | Message | Meaning |
 |---|---|
 | `Bot started` / `Bot stopped` | Process started/stopped (DEMO mode, masked account, balance/equity, open positions). |
@@ -250,6 +268,7 @@ TELEGRAM_NOTIFY_HEARTBEAT=false       # HEARTBEAT messages to Telegram
 TELEGRAM_HEARTBEAT_INTERVAL_MINUTES=5
 TELEGRAM_RISK_REJECTION_COOLDOWN_MINUTES=30
 DAILY_SUMMARY_TIME=22:00
+BOT_LANGUAGE=en                         # en or ar (Arabic messages)
 ```
 
 The heartbeat is logged locally every `TELEGRAM_HEARTBEAT_INTERVAL_MINUTES`

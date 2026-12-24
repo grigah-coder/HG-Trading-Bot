@@ -43,7 +43,10 @@ from trading_bot.order.manager import OrderManager
 from trading_bot.risk.engine import RiskEngine
 from trading_bot.scheduler import Scheduler
 from trading_bot.state import AppState
-from trading_bot.strategy.signals import MovingAverageCrossStrategy
+from trading_bot.strategy.signals import (
+    DonchianBreakoutStrategy,
+    MovingAverageCrossStrategy,
+)
 
 logger = get_logger(__name__)
 
@@ -78,7 +81,19 @@ def _parse_sleep_time(value: Any) -> float:
         return _DEFAULT_SLEEP_SECONDS
 
 
-def _build_strategy(settings: Settings) -> MovingAverageCrossStrategy:
+def _build_strategy(settings: Settings):
+    """Build the configured strategy (``STRATEGY=ma_cross|donchian``)."""
+    if str(getattr(settings, "strategy", "ma_cross")).strip().lower() == "donchian":
+        return DonchianBreakoutStrategy(
+            settings=settings,
+            channel_period=settings.donchian_period,
+            ema_period=settings.donchian_ema_period,
+            stop_loss_pct=settings.stop_loss_pct,
+            take_profit_pct=settings.take_profit_pct,
+            atr_period=settings.donchian_atr_period,
+            atr_stop_multiple=settings.donchian_stop_atr_multiple,
+            reward_risk=settings.donchian_reward_risk,
+        )
     return MovingAverageCrossStrategy(
         settings=settings,
         fast_period=settings.ma_fast_period,
