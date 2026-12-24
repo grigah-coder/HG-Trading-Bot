@@ -13,6 +13,7 @@ fails closed: when account/market state is uncertain it raises
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 import threading
@@ -123,10 +124,9 @@ class RiskEngine:
             if rules._as_float(position.get("qty")) == 0:
                 continue
             symbol = str(position.get("symbol", ""))
-            try:
-                instrument = self._instrument(symbol)
-            except RiskDataUnavailableError:
-                instrument = UNIT_INSTRUMENT
+            # Guessing a unit contract here can understate risk on an open
+            # position. An unavailable contract spec must block new entries.
+            instrument = self._instrument(symbol)
             risk = rules.position_risk_usd(position, instrument)
             total += fallback if risk is None else risk
         return total
@@ -181,8 +181,47 @@ class RiskEngine:
             decision["rejection_reason"] = reason
             return decision
 
+        # Comparisons against NaN are false, which could otherwise let an
+        # invalid stop/target bypass the risk rules. Validate before sizing.
+        def finite_number(value: Any) -> Optional[float]:
+            try:
+                if isinstance(value, bool):
+                    return None
+                number = float(value)
+                return number if math.isfinite(number) else None
+            except (TypeError, ValueError, OverflowError):
+                return None
+
+        equity = finite_number(account.get("equity"))
+        if equity is None or equity <= 0:
+            raise RiskDataUnavailableError("valid account equity is required")
+        if not isinstance(positions, list) or any(
+            not isinstance(position, dict) or finite_number(position.get("qty")) is None
+            for position in positions
+        ):
+            raise RiskDataUnavailableError("valid position quantities are required")
+        if not math.isfinite(self._daily_loss_usd) or self._daily_loss_usd < 0:
+            raise RiskDataUnavailableError("daily loss state is invalid")
+        invalid_signal = (
+            not str(signal.get("symbol") or "").strip()
+            or str(signal.get("side") or "").strip().lower() not in {"buy", "sell"}
+        )
+        for field, default in (
+            ("price", None),
+            ("stop_loss_pct", self.settings.stop_loss_pct),
+            ("take_profit_pct", self.settings.take_profit_pct),
+        ):
+            value = signal.get(field)
+            value = finite_number(default if value is None else value)
+            if value is None or value <= 0:
+                invalid_signal = True
+        if invalid_signal:
+            reason = "invalid signal side, symbol, price, stop or target"
+            decision["reason"] = decision["rejection_reason"] = reason
+            self._record_rule(decision, "signal_validity", False, reason)
+            return decision
+
         # 2. Daily loss limit (may trip the circuit breaker).
-        equity = rules._as_float(account.get("equity"))
         ok, reason, detail = rules.check_daily_loss_limit(
             self._daily_loss_usd, self.settings, equity,
         )
@@ -345,7 +384,12 @@ class RiskEngine:
         when omitted the equity the engine last saw on shared state is used
         (the trading engine keeps it updated from the broker account).
         """
-        loss = abs(rules._as_float(usd))
+        try:
+            loss = abs(float(usd))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise RiskDataUnavailableError("invalid realized loss") from exc
+        if not math.isfinite(loss):
+            raise RiskDataUnavailableError("invalid realized loss")
         self._rollover_if_needed()
         with self._lock:
             if when is not None and self._market_day(when) != self._state_date:

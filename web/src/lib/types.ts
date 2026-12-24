@@ -21,11 +21,20 @@
 export type AssetId = 'gold' | 'eur' | 'btc' | 'all';
 
 export const ASSETS: ReadonlyArray<{ id: AssetId; label: string }> = [
-  { id: 'all', label: 'All' },
-  { id: 'gold', label: 'Gold' },
-  { id: 'eur', label: 'EUR' },
-  { id: 'btc', label: 'BTC' },
+  { id: 'all', label: 'الكل' },
+  { id: 'gold', label: 'الذهب' },
+  { id: 'eur', label: 'اليورو' },
+  { id: 'btc', label: 'البيتكوين' },
 ];
+
+/** A browser-only practice position. It is never sent to the broker. */
+export interface SimulatedPosition {
+  id: string;
+  asset: Exclude<AssetId, 'all'>;
+  side: TradeSide;
+  quantity: number;
+  entryPrice: number;
+}
 
 /** Where a trade originated. */
 export type TradeSource = 'bot' | 'manual';
@@ -44,7 +53,7 @@ export interface Trade {
   id: string;
   /** Stable asset key, e.g. "gold", "eur", "btc". */
   asset: Exclude<AssetId, 'all'>;
-  side: TradeSide;
+  side: TradeSide | null;
   /** Lot size / contract quantity. */
   lots: number;
   source: TradeSource;
@@ -64,8 +73,8 @@ export interface Trade {
 /** Derived KPI aggregates over a (asset, window) slice of trades. */
 export interface TradeKpis {
   netPnl: number;
-  /** Percentage of closed trades that were profitable (0–100). */
-  winRate: number;
+  /** Demo-only percentage; live income rows cannot establish a trade win rate. */
+  winRate: number | null;
   tradeCount: number;
 }
 
@@ -144,12 +153,13 @@ export interface Evaluation {
 
 /** Performance summary for the Performance sub-tab. */
 export interface PerformanceSummary {
-  totalReturnPct: number;
-  winRate: number;
-  tradeCount: number;
-  maxDrawdownPct: number;
+  totalReturnPct: number | null;
+  winRate: number | null;
+  tradeCount: number | null;
+  maxDrawdownPct: number | null;
   /** True when any metric is backtest/simulated rather than broker-verified. */
   simulated: boolean;
+  source: 'live' | 'demo' | 'unavailable';
 }
 
 // ---------------------------------------------------------------------------
@@ -159,6 +169,7 @@ export interface PerformanceSummary {
 export interface TradesResponse {
   trades: Trade[];
   kpis: TradeKpis;
+  source: 'live' | 'demo' | 'unavailable';
 }
 
 export interface TrainingResponse {

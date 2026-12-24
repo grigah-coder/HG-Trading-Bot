@@ -81,9 +81,23 @@ class Committee:
             "position": held,
             "account": account,
         }
-        analyses = [
-            a.analyze(symbol, bars, context) for a in self.analysts
-        ]
+        analyses: List[Analysis] = []
+        for analyst in self.analysts:
+            try:
+                analysis = analyst.analyze(symbol, bars, context)
+                if not isinstance(analysis, Analysis):
+                    raise ValueError("analyst returned an invalid analysis")
+                analyses.append(analysis)
+            except Exception as exc:  # noqa: BLE001 - fail closed on incomplete reads
+                logger.warning("Committee analyst %s failed: %s", getattr(analyst, "name", "unknown"), exc)
+                self.last_analyses = analyses
+                unavailable = Decision(
+                    DecisionAction.HOLD,
+                    rationale="analyst unavailable; entries paused until the next complete review",
+                    source="rule",
+                )
+                self.last_decision = unavailable
+                return unavailable
         self.last_analyses = analyses
 
         decision: Decision
@@ -101,6 +115,7 @@ class Committee:
                     payload, min_confidence=self.min_confidence
                 )
                 decision.source = "gemini"
+                decision = self._apply_entry_constraints(decision, analyses)
                 self.last_decision = decision
                 logger.info(
                     "Committee (gemini) %s %s conf=%.2f",
@@ -108,7 +123,7 @@ class Committee:
                 )
                 return decision
 
-        decision = self._vote(analyses, held)
+        decision = self._apply_entry_constraints(self._vote(analyses, held), analyses)
         self.last_decision = decision
         logger.info(
             "Committee (rule) %s %s conf=%.2f",
@@ -116,11 +131,46 @@ class Committee:
         )
         return decision
 
+    def _apply_entry_constraints(
+        self, decision: Decision, analyses: List[Analysis]
+    ) -> Decision:
+        """Enforce configured entry policy even when a director is used.
+
+        Consensus means a strict majority of the configured analysts agree on
+        the proposed direction and no directional analyst opposes it. Neutral
+        analysts abstain, but still count toward the majority requirement.
+        Exits are deliberately not restricted by this entry-only rule.
+        """
+        if decision.action != DecisionAction.EXECUTE:
+            return decision
+        reason = ""
+        if decision.side not in {"buy", "sell"}:
+            reason = "entry has no valid direction"
+        elif decision.side == "sell" and not self.allow_short:
+            reason = "short entries are disabled"
+        elif self.require_consensus:
+            desired = Bias.BULLISH if decision.side == "buy" else Bias.BEARISH
+            opposing = Bias.BEARISH if desired == Bias.BULLISH else Bias.BULLISH
+            agreement = sum(a.bias == desired and a.confidence > 0 for a in analyses)
+            disagreement = any(a.bias == opposing and a.confidence > 0 for a in analyses)
+            if agreement <= len(self.analysts) / 2 or disagreement:
+                reason = "analyst consensus requirement not met"
+        if reason:
+            return Decision(
+                DecisionAction.HOLD,
+                confidence=decision.confidence,
+                rationale=f"{reason}; {decision.rationale}",
+                source=decision.source,
+                raw=decision.raw,
+            )
+        return decision
+
     def _vote(
         self, analyses: List[Analysis], held: Optional[Dict[str, Any]]
     ) -> Decision:
-        """Deterministic weighted-vote fallback (no LLM required)."""
-        net = sum(a.bias.signed * a.confidence for a in analyses)
+        """Deterministic confidence-weighted vote, normalized per active vote."""
+        active = [a for a in analyses if a.bias != Bias.NEUTRAL and a.confidence > 0]
+        net = sum(a.bias.signed * a.confidence for a in active) / max(len(active), 1)
         threshold = max(self.min_confidence, 0.3)
         reasons = "; ".join(
             f"{a.analyst_name}={a.bias.value}({a.confidence:.2f})" for a in analyses

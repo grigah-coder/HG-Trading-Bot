@@ -8,10 +8,10 @@ look-ahead: value at index ``i`` only depends on prices at ``<= i``.
 from __future__ import annotations
 
 import math
-from typing import List, Optional
+from typing import List, Optional, Sequence
 
 
-def sma(prices: List[Optional[float]], period: int) -> List[Optional[float]]:
+def sma(prices: Sequence[Optional[float]], period: int) -> List[Optional[float]]:
     """Compute the simple moving average.
 
     ``result[i]`` is the mean of ``prices[max(0, i-period+1) .. i]`` when at
@@ -88,9 +88,9 @@ def ema(prices: List[Optional[float]], period: int) -> List[Optional[float]]:
 
 
 def atr(
-    highs: List[Optional[float]],
-    lows: List[Optional[float]],
-    closes: List[Optional[float]],
+    highs: Sequence[Optional[float]],
+    lows: Sequence[Optional[float]],
+    closes: Sequence[Optional[float]],
     period: int,
 ) -> List[Optional[float]]:
     """Average True Range (Wilder's smoothing).

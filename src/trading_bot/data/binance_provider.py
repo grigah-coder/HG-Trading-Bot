@@ -9,8 +9,9 @@ future (or spot symbols like ``BTCUSDT``); the market is open 24/7, so
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
+from trading_bot.data.validation import DataValidationError, validate_bar
 from trading_bot.logging_config import get_logger
 
 logger = get_logger(__name__)
@@ -64,12 +65,14 @@ class BinanceDataProvider:
         futures: bool = True,
         testnet: bool = True,
         client: Any = None,
+        clock: Optional[Callable[[], datetime]] = None,
     ) -> None:
         self.symbol = symbol.upper()
         self.timeframe = to_ccxt_timeframe(timeframe)
         self.futures = bool(futures)
         self.testnet = bool(testnet)
         self._client = client
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._markets_loaded = False
 
     # ------------------------------------------------------------------
@@ -99,17 +102,48 @@ class BinanceDataProvider:
     def get_historical_bars(
         self, symbol: str, limit: int, timeframe: Optional[str] = None
     ) -> Optional[List[Dict[str, Any]]]:
-        """Return up to ``limit`` closed bars (oldest-first)."""
+        """Return validated, fully closed bars in chronological order.
+
+        CCXT includes the still-forming candle. Request one extra and discard
+        candles whose interval has not ended, as well as malformed or future
+        values, so the strategy never treats an incomplete candle as final.
+        """
         tf = to_ccxt_timeframe(timeframe or self.timeframe)
+        count = max(0, int(limit))
+        if count == 0:
+            return []
+        interval_seconds = _interval_minutes(tf) * 60.0
+        if interval_seconds <= 0:
+            return None
         try:
             self._ensure_markets()
             raw = self._get_client().fetch_ohlcv(
-                symbol.upper(), tf, limit=int(limit)
+                symbol.upper(), tf, limit=min(count + 1, 1500)
             )
         except Exception as exc:  # noqa: BLE001 - data failures degrade to None
             logger.warning("Binance fetch_ohlcv failed: %s", exc)
             return None
-        return [self._normalize_bar(r) for r in raw]
+        now = self._clock()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        cutoff_ms = (now.timestamp() - interval_seconds) * 1000
+        valid: Dict[int, Dict[str, Any]] = {}
+        for row in raw or []:
+            try:
+                bar = self._normalize_bar(row)
+                timestamp = bar["timestamp"]
+                if timestamp > cutoff_ms:
+                    continue
+                validate_bar(
+                    timestamp=timestamp / 1000,
+                    open_price=bar["open"], high=bar["high"], low=bar["low"],
+                    close=bar["close"], volume=bar["volume"],
+                    symbol=symbol, timeframe=tf, clock=lambda: now,
+                )
+                valid[timestamp] = bar
+            except (DataValidationError, TypeError, ValueError, IndexError, OverflowError):
+                logger.warning("Ignoring invalid Binance candle for %s", symbol)
+        return [valid[ts] for ts in sorted(valid)][-count:]
 
     def get_latest_bar(self, symbol: str) -> Optional[Dict[str, Any]]:
         """Return the most recent closed bar, or ``None`` on failure."""
@@ -160,14 +194,16 @@ class BinanceDataProvider:
         return True
 
     def is_data_fresh(self, symbol: str, max_age_minutes: float = 5.0) -> bool:
-        """True when the latest bar is recent enough to trust."""
+        """Return whether the latest bar is recent enough to trust."""
         bar = self.get_latest_bar(symbol)
         if not bar or bar.get("timestamp") is None:
             return False
-        now = datetime.now(timezone.utc)
+        now = self._clock()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
         age = (now - datetime.fromtimestamp(bar["timestamp"] / 1000, timezone.utc)).total_seconds()
         window = max(_interval_minutes(self.timeframe) * 2.0, float(max_age_minutes)) * 60.0
-        return age <= window + 60.0
+        return 0 <= age <= window + 60.0
 
     # ------------------------------------------------------------------
     # Normalization

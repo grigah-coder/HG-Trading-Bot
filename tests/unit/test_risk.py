@@ -553,3 +553,28 @@ class TestDailyBudgetCompatibility:
         # 0.02 lots risks $87.60 but only $50 of the daily budget remains.
         assert ok is False
         assert "remaining daily" in reason
+
+
+@pytest.mark.parametrize("field", ["price", "stop_loss_pct", "take_profit_pct"])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_signal_values_are_rejected(field, bad):
+    signal = _signal()
+    signal[field] = bad
+    result = RiskEngine(_settings()).assess(signal, _account(), [])
+    assert result["approved"] is False
+    assert result["order"] is None
+
+
+def test_unknown_equity_positions_or_open_contract_fail_closed():
+    engine = RiskEngine(_settings())
+    with pytest.raises(RiskDataUnavailableError):
+        engine.assess(_signal(), _account(equity=float("nan")), [])
+    with pytest.raises(RiskDataUnavailableError):
+        engine.assess(_signal(), _account(), [{"symbol": "OTHER", "qty": float("nan")}])
+    with pytest.raises(RiskDataUnavailableError):
+        engine.record_loss(float("nan"))
+    def missing_instrument(symbol):
+        raise RiskDataUnavailableError("unknown contract")
+    engine = RiskEngine(_settings(max_concurrent_positions=5), instruments=missing_instrument)
+    with pytest.raises(RiskDataUnavailableError):
+        engine.assess(_signal(), _account(), [{"symbol": "OTHER", "qty": 1}])

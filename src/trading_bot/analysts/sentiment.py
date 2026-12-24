@@ -8,7 +8,7 @@ neutral read (never blocks on its own).
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from trading_bot.analysts.base import Analysis, Bias
 from trading_bot.data.news_sentiment import NewsSentimentProvider

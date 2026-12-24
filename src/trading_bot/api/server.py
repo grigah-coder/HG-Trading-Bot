@@ -46,7 +46,8 @@ class _StateRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/state":
             return self._state(engine), 200
         if path == "/api/positions":
-            return self._positions(engine), 200
+            positions = self._positions(engine)
+            return positions, 200 if positions["positions"] is not None else 503
         return {"error": f"unknown path {path}"}, 404
 
     @staticmethod
@@ -90,10 +91,10 @@ class _StateRequestHandler(BaseHTTPRequestHandler):
     def _positions(engine: Any) -> Dict[str, Any]:
         broker = getattr(engine, "broker_adapter", None)
         call = getattr(broker, "get_positions", None) if broker else None
-        positions = []
+        positions = None
         if callable(call):
             try:
-                positions = call() or []
+                positions = call()
             except Exception as exc:  # noqa: BLE001
                 logger.debug("positions fetch failed: %s", exc)
         return {"positions": positions}

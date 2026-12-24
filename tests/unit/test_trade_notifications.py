@@ -889,3 +889,81 @@ def test_sentiment_unavailable_fail_closed_blocks():
     summary = engine.run_iteration()
     assert order_mgr.submissions == []
     assert summary["entries_blocked"] >= 1
+
+
+def test_income_events_count_loss_without_fake_fills_and_retry_publication():
+    deal = {
+        "deal_id": "binance:COMMISSION:123", "order_id": "123", "symbol": "BTCUSDT",
+        "side": "", "quantity": 0.0, "price": 0.0, "time": datetime.now(timezone.utc),
+        "net": -2.5, "is_exit": False, "position_id": 0,
+        "record_type": "income", "income_type": "COMMISSION",
+    }
+    risk, mon, db = _StubRisk(), RecordingMonitoring(), _StubDatabase()
+    engine, _ = _engine(broker=_DealsBroker([deal]), risk=risk, db=db, mon=mon)
+    class Publisher:
+        configured = True
+        publish_trades = True
+        def __init__(self):
+            self.calls = 0
+        def publish_trade(self, event):
+            self.calls += 1
+            return self.calls > 1
+    engine.state_publisher = Publisher()
+    assert engine._sync_deals({"errors": []})
+    assert engine._sync_deals({"errors": []})
+    assert engine._sync_deals({"errors": []})
+    assert risk.losses == [2.5]
+    assert db.fills == []
+    assert mon.find("TRADE OPENED") == []
+    assert mon.find("TRADE CLOSED") == []
+    assert engine.state_publisher.calls == 2
+
+
+def test_flip_does_not_reopen_if_loss_history_fails_and_reserves_binance_pnl():
+    engine, state = _engine(broker=_DealsBroker([]))
+    engine.broker_adapter.get_deals = lambda since: None
+    assert engine._account_after_close({}, [{"unrealized_pnl": -12}], "buy", {"errors": []}) is None
+    assert state.is_data_stale()
+    engine.broker_adapter.get_deals = lambda since: []
+    result = engine._account_after_close({}, [{"unrealized_pnl": -12}], "buy", {"errors": []})
+    assert result == {"unrecorded_loss_usd": 12}
+
+
+def test_income_summary_uses_recent_events_without_inventing_trade_counts():
+    now = datetime(2026, 12, 22, 22, 5, tzinfo=timezone.utc)
+    broker = FakeBroker(positions=[{"symbol": "BTCUSDT", "qty": 0.5, "entry_price": 100, "unrealized_pnl": 5}])
+    broker.income_history_only = True
+    requested = []
+    def get_income(since):
+        requested.append(since)
+        return [{"deal_id": "income-1", "time": now - timedelta(hours=1), "net": -2.0}]
+    broker.get_deals = get_income
+    broker.is_connected = lambda: True
+    database = SimpleNamespace(last_system_event=lambda event_type: "2000-01-01", save_system_event=lambda event: None)
+    mon = RecordingMonitoring()
+    reporter = Reporter(settings=_settings(daily_summary_time="22:00"), monitoring=mon,
+                        broker=broker, database=database, clock=lambda: now)
+    reporter.daily_summary()
+    (message,) = mon.find("Daily income summary")
+    assert requested[0] == datetime(2026, 12, 21, 22, 0, tzinfo=timezone.utc)
+    assert "Tracked income/debits: -2.00 USDT (1 events)" in message
+    assert "Income events are not complete trades" in message
+    assert "Open: 0.50 lots BTCUSDT" in message
+    assert "Opened:" not in message
+
+
+def test_supervisor_can_close_on_broker_mark_when_market_data_is_missing():
+    from trading_bot.supervisor.trade_supervisor import TradeSupervisor
+    manager = _StubOrderManager()
+    engine, _ = _engine(order_mgr=manager)
+    engine.data_provider = None
+    engine.supervisor = TradeSupervisor()
+    engine.broker_adapter.get_positions = lambda: [{
+        "symbol": "BTCUSDT", "side": "long", "qty": 1, "ticket": 7,
+        "entry_price": 100, "mark_price": 90,
+    }]
+    result = engine.run_iteration()
+    assert result["approved"] == 0
+    assert result["exits"] == 1
+    assert manager.submissions[0]["position_ticket"] == 7
+    assert manager.submissions[0]["side"] == "sell"

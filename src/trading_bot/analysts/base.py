@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -35,7 +36,12 @@ class Analysis:
     timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
     def __post_init__(self) -> None:
-        self.confidence = max(0.0, min(1.0, float(self.confidence)))
+        """Normalize confidence and infer the suggested side."""
+        try:
+            confidence = float(self.confidence)
+        except (TypeError, ValueError):
+            confidence = 0.0
+        self.confidence = max(0.0, min(1.0, confidence)) if math.isfinite(confidence) else 0.0
         if self.bias == Bias.BULLISH:
             self.suggested_side = self.suggested_side or "buy"
         elif self.bias == Bias.BEARISH:

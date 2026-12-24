@@ -7,8 +7,8 @@ deduplicating submissions by ``client_order_id`` so a retry never double-fills.
 
 Responsibilities
 ----------------
-* Translate an engine order dict into a broker market-order call (with
-  stop-loss/take-profit attached when the risk decision carries them).
+* Translate an engine order dict into a broker market-order call. Exchange
+  protection depends on the adapter; Binance entries currently fail closed.
 * Track each order's lifecycle (pending -> open -> filled/cancelled/rejected).
 * Apply fills (full or partial) via :meth:`on_fill`.
 * Reconcile the in-memory view against broker-reported positions and orders
@@ -230,9 +230,9 @@ class OrderManager:
     ) -> Optional[Dict[str, Any]]:
         """Send ``pending`` to the broker. Must be called without the lock.
 
-        Entries are market orders; protective stop/take prices ride on the
-        same broker deal (the broker has no bracket orders). ``use_bracket`` is kept
-        only for call-site compatibility and no longer changes routing.
+        Entries are market orders; the adapter must implement any exchange
+        protection. ``use_bracket`` is kept for call-site compatibility and
+        does not itself create protective orders.
         """
         adapter = self.broker_adapter
         assert adapter is not None

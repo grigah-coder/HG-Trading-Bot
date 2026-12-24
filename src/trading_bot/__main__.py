@@ -24,17 +24,20 @@ import time
 import uuid
 from typing import Any
 
+from trading_bot.analysts import (
+    Analyst,
+    MomentumAnalyst,
+    MovingAverageAnalyst,
+    SentimentAnalyst,
+    VolatilityAnalyst,
+)
+from trading_bot.api.publisher import StatePublisher
+from trading_bot.api.server import StateAPIServer
 from trading_bot.backtest.engine import (
     GOLD_MINUTES_PER_SESSION,
     BacktestConfig,
     BacktestEngine,
     periods_per_year_for_timeframe,
-)
-from trading_bot.analysts import (
-    MomentumAnalyst,
-    MovingAverageAnalyst,
-    SentimentAnalyst,
-    VolatilityAnalyst,
 )
 from trading_bot.broker.binance_adapter import BinanceBrokerAdapter
 from trading_bot.committee.engine import Committee
@@ -53,13 +56,11 @@ from trading_bot.order.manager import OrderManager
 from trading_bot.risk.engine import RiskEngine
 from trading_bot.scheduler import Scheduler
 from trading_bot.state import AppState
-from trading_bot.supervisor.trade_supervisor import TradeSupervisor
-from trading_bot.api.publisher import StatePublisher
-from trading_bot.api.server import StateAPIServer
 from trading_bot.strategy.signals import (
     DonchianBreakoutStrategy,
     MovingAverageCrossStrategy,
 )
+from trading_bot.supervisor.trade_supervisor import TradeSupervisor
 
 logger = get_logger(__name__)
 
@@ -135,7 +136,7 @@ def _build_committee(settings: Settings, news_provider):
         return None
 
     allow_short = bool(getattr(settings, "allow_short", True))
-    analysts = [
+    analysts: list[Analyst] = [
         MovingAverageAnalyst(
             fast_period=settings.ma_fast_period,
             slow_period=settings.ma_slow_period,
@@ -179,7 +180,7 @@ def _build_committee(settings: Settings, news_provider):
 def _build_supervisor(settings: Settings):
     """Build the Phase B Trade Supervisor, or ``None`` when disabled."""
     if not getattr(settings, "supervisor_enabled", True):
-        logger.info("Trade supervisor disabled; broker SL/TP manage exits")
+        logger.warning("Trade supervisor disabled; verify protection at the broker")
         return None
     return TradeSupervisor(
         early_exit_stop_fraction=settings.supervisor_early_exit_stop_fraction,
@@ -230,7 +231,7 @@ def _build_components(settings, state: AppState):
     )
     data_provider = BinanceDataProvider(
         symbol=cfg["symbol"], futures=cfg["futures"],
-        testnet=cfg["testnet"],
+        testnet=cfg["testnet"], timeframe=settings.indicator_timeframe,
     )
     logger.info(
         "Broker: Binance %s (%s)",
@@ -450,7 +451,7 @@ def _run_backtest(settings: Settings) -> int:
     )
     data_provider = BinanceDataProvider(
         symbol=cfg["symbol"], futures=cfg["futures"],
-        testnet=cfg["testnet"],
+        testnet=cfg["testnet"], timeframe=settings.indicator_timeframe,
     )
     try:
         broker.verify_connection()

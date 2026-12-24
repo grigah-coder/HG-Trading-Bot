@@ -30,7 +30,6 @@ from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 from trading_bot.committee.decision import DecisionAction
 from trading_bot.config.settings import Settings
 from trading_bot.data.events import UsdEventCalendar, events_file_is_fresh
-from trading_bot.supervisor.trade_supervisor import ExitAction, TradeSupervisor
 from trading_bot.exceptions import (
     ConfigurationError,
     RiskDataUnavailableError,
@@ -40,6 +39,7 @@ from trading_bot.monitoring.reports import Reporter
 from trading_bot.order.lifecycle import OPEN_STATES
 from trading_bot.scheduler import Scheduler
 from trading_bot.state import AppState
+from trading_bot.supervisor.trade_supervisor import ExitAction, TradeSupervisor
 
 logger = get_logger(__name__)
 
@@ -86,7 +86,7 @@ class BrokerAdapter(Protocol):
     """Broker adapter protocol (paper trading only)."""
 
     def get_account(self) -> Optional[Dict[str, Any]]: ...
-    def get_positions(self) -> List[Dict[str, Any]]: ...
+    def get_positions(self) -> Optional[List[Dict[str, Any]]]: ...
     def get_orders(self) -> List[Dict[str, Any]]: ...
     def submit_order(self, order: Dict[str, Any]) -> Optional[Dict[str, Any]]: ...
     def cancel_order(self, order_id: str) -> bool: ...
@@ -197,9 +197,8 @@ class TradingEngine:
         self.committee = committee
         # symbol -> committee Decision for the current pass (recomputed once).
         self._committee_cache: Dict[str, Optional[Any]] = {}
-        # Phase B: Trade Supervisor. Actively watches open trades each pass —
-        # trails winners, early-exits losers, lets runners run. None disables
-        # it (broker SL/TP alone manage exits).
+        # Phase B: in-process supervisor. None disables its exit checks;
+        # exchange-side protection must be verified independently.
         self.supervisor = supervisor
         # Phase C: State publisher. Pushes live state/positions/signals/trades
         # to Supabase for the web dashboard (real-time). None disables it.
@@ -220,6 +219,9 @@ class TradingEngine:
         self._status_iteration = 0
         # Broker deals already recorded, and when they were last read.
         self._processed_deals: set[str] = set()
+        # Publishing is separately retried; the database also deduplicates by
+        # broker id so a restart cannot duplicate an income event.
+        self._published_deals: set[str] = set()
         self._deals_synced_at: Optional[datetime] = None
         # Positions whose closing deal has been recorded.
         self._recorded_exits: set[int] = set()
@@ -240,6 +242,8 @@ class TradingEngine:
         self._last_signal_result = "not evaluated yet"
         self._last_order_attempt = "none"
         self._last_bar_times: Dict[str, str] = {}
+        # Latest validated bars, published for a read-only dashboard chart.
+        self._latest_market_bars: Dict[str, List[Dict[str, Any]]] = {}
         self._last_data_fresh = True
         self._last_open_positions = 0
         # (symbol, closing side) exits not executed yet. Persisted to
@@ -331,6 +335,8 @@ class TradingEngine:
             "errors": [],
         }
 
+        # Never republish old candles as a fresh snapshot after an early exit.
+        self._latest_market_bars = {}
         try:
             if not self.state.is_running():
                 summary["errors"].append("application not running")
@@ -347,11 +353,15 @@ class TradingEngine:
             # 1. Market data, then losses realized since the last pass (a
             #    stop-loss may have been hit in between).
             bars = self._load_bars(summary)
+            self._latest_market_bars = bars or {}
             losses_known = self._sync_deals(summary)
             # A halt blocks new entries only; open positions can still exit.
             halted = self._check_halt(summary)
             if bars is None:
                 self._last_signal_result = "not evaluated (no market data)"
+                # A broker mark may still allow the supervisor to reduce an
+                # existing position; missing chart data must not block exits.
+                self._run_supervisor(summary, {})
                 return self._finish(summary)
 
             self._review_after_missed_bars(bars, summary)
@@ -468,9 +478,12 @@ class TradingEngine:
                     )
                     if not closed_ok or not allow_short or not entries_allowed:
                         continue
-                    account = self._account_after_close(
+                    refreshed_account = self._account_after_close(
                         account, held, "sell", summary,
                     )
+                    if refreshed_account is None:
+                        continue
+                    account = refreshed_account
                     # fall through: open the short in the same pass
                 elif side == "buy" and held_short:
                     self._add_pending_exit(symbol_u, "buy")
@@ -482,9 +495,12 @@ class TradingEngine:
                     )
                     if not closed_ok or not entries_allowed:
                         continue
-                    account = self._account_after_close(
+                    refreshed_account = self._account_after_close(
                         account, held, "buy", summary,
                     )
+                    if refreshed_account is None:
+                        continue
+                    account = refreshed_account
                     # fall through: open the long in the same pass
                 elif side == "sell" and held_short:
                     self._discard_pending_exit(symbol_u, "sell")
@@ -806,9 +822,9 @@ class TradingEngine:
 
         Converts each strategy signal into the committee's direction. The
         committee only *directs*: entries still pass through the risk engine,
-        and exits still go through ``_handle_close``. A committee failure
-        (unavailable / exception) leaves the signals untouched so a flaky LLM
-        cannot stall trading.
+        and exits still go through ``_handle_close``. If the enabled committee
+        fails or returns an invalid verdict, entries fail closed while signals
+        that can close an existing position remain eligible as exit-only.
         """
         held_by_symbol: Dict[str, List[Dict[str, Any]]] = {}
         for pos in positions or []:
@@ -816,20 +832,23 @@ class TradingEngine:
             if float(pos.get("qty") or 0) != 0:
                 held_by_symbol.setdefault(sym, []).append(pos)
 
+        committee = self.committee
+        if committee is None:
+            return signals
         decisions: Dict[str, Optional[Any]] = {}
         def decide_for(symbol: str) -> Optional[Any]:
             symbol = symbol.upper()
             if symbol not in decisions:
                 sym_positions = held_by_symbol.get(symbol, [])
                 try:
-                    decisions[symbol] = self.committee.decide(
+                    decisions[symbol] = committee.decide(
                         symbol, bars.get(symbol, []), sym_positions, account,
                     )
                     # Phase C: log the committee decision to Supabase.
                     publisher = getattr(self, "state_publisher", None)
                     if publisher is not None:
                         try:
-                            publisher.publish_signal(decisions[symbol])
+                            publisher.publish_signal(decisions[symbol], symbol=symbol)
                         except Exception as exc:  # noqa: BLE001
                             logger.debug(
                                 "signal publish failed for %s: %s", symbol, exc
@@ -849,11 +868,16 @@ class TradingEngine:
                 rewritten.append(signal)
                 continue
             decision = decide_for(symbol)
-            if decision is None:
-                # No committee verdict (disabled or failed): leave as-is.
-                rewritten.append(signal)
+            action = getattr(decision, "action", None)
+            valid = action in {DecisionAction.EXECUTE, DecisionAction.HOLD, DecisionAction.CLOSE}
+            if action == DecisionAction.EXECUTE:
+                valid = valid and getattr(decision, "side", None) in {"buy", "sell"}
+            if not valid:
+                if not signal.get("exit_only"):
+                    summary["entries_blocked"] += 1
+                logger.warning("Committee unavailable or invalid for %s; entries suppressed", symbol)
+                rewritten.append({**signal, "exit_only": True})
                 continue
-            action = decision.action
             if action == DecisionAction.CLOSE:
                 held = held_by_symbol.get(symbol, [])
                 if held:
@@ -879,7 +903,7 @@ class TradingEngine:
                 else:
                     rewritten.append(signal)
             else:  # EXECUTE
-                want = (decision.side or "").lower()
+                want = str(getattr(decision, "side", "") or "").lower()
                 got = str(signal.get("side", "buy")).lower()
                 if want and want != got:
                     # Director disagrees with the strategy direction: skip.
@@ -896,7 +920,7 @@ class TradingEngine:
         # held position the committee wants closed this pass.
         for symbol, held in held_by_symbol.items():
             decision = decide_for(symbol)
-            if decision is None or decision.action != DecisionAction.CLOSE:
+            if getattr(decision, "action", None) != DecisionAction.CLOSE:
                 continue
             already = any(
                 str(s.get("symbol", "")).upper() == symbol and s.get("exit_only")
@@ -1115,14 +1139,15 @@ class TradingEngine:
         closed: List[Dict[str, Any]],
         side: str,
         summary: Dict[str, Any],
-    ) -> Dict[str, Any]:
+    ) -> Optional[Dict[str, Any]]:
         """Account state for sizing a flip, with the closing loss counted.
 
         Deals are read again so the loss just taken reduces today's budget
         before the new side is sized. If the broker has not published the
         closing deal yet, the position's last known loss is reserved instead.
         """
-        self._sync_deals(summary)
+        if not self._sync_deals(summary):
+            return None  # Never reopen while the closing loss is unknown.
         unrecorded = 0.0
         for position in closed:
             position_id = int(
@@ -1130,9 +1155,10 @@ class TradingEngine:
             )
             if position_id and position_id in self._recorded_exits:
                 continue
-            result = float(position.get("unrealized_pl") or 0.0) + float(
-                position.get("swap") or 0.0
-            )
+            unrealized = position.get("unrealized_pl")
+            if unrealized is None:
+                unrealized = position.get("unrealized_pnl")
+            result = float(unrealized or 0.0) + float(position.get("swap") or 0.0)
             unrecorded += max(0.0, -result)
         if unrecorded <= 0:
             return account
@@ -1279,7 +1305,9 @@ class TradingEngine:
         counter = getattr(self.broker_adapter, "get_positions", None)
         if callable(counter):
             try:
-                self._last_open_positions = len(counter() or [])
+                positions = counter()
+                if positions is not None:
+                    self._last_open_positions = len(positions)
             except Exception:  # noqa: BLE001 - keep last known count
                 pass
         errors = [e for e in summary.get("errors", []) if e != _HALTED]
@@ -1544,10 +1572,9 @@ class TradingEngine:
     ) -> bool:
         """Close every held position of ``position_side`` for the symbol.
 
-        Returns True when all closes were accepted by the broker. The broker
-        stop-loss/take-profit are attached to the position itself (there
-        are no separate bracket-leg orders to cancel); closing by ticket
-        removes them with the position.
+        Returns True when all closes were accepted by the broker. Exchange
+        protection and outstanding conditional orders must be checked at the
+        broker; this method does not assume attached stops exist.
         """
         symbol = str(signal.get("symbol", "")).upper()
         want_short = position_side == "short"
@@ -1709,7 +1736,9 @@ class TradingEngine:
         if self.broker_adapter is None:
             return []
         try:
-            positions = self.broker_adapter.get_positions() or []
+            positions = self.broker_adapter.get_positions()
+            if positions is None:
+                raise RiskDataUnavailableError("broker returned no position snapshot")
             self._last_open_positions = len(positions)
             return positions
         except Exception as exc:  # noqa: BLE001
@@ -1755,7 +1784,9 @@ class TradingEngine:
         if self.order_manager is None or self.broker_adapter is None:
             return
         try:
-            positions = self.broker_adapter.get_positions() or []
+            positions = self.broker_adapter.get_positions()
+            if positions is None:
+                raise RiskDataUnavailableError("broker returned no position snapshot")
             self._last_open_positions = len(positions)
             orders = self.broker_adapter.get_orders() or []
 
@@ -1797,6 +1828,7 @@ class TradingEngine:
                 self._report_halt("daily loss limit reached")
         except Exception as exc:  # noqa: BLE001
             summary["errors"].append(f"reconciliation failed: {exc}")
+            self.state.set_data_stale(True)
             logger.warning("Reconciliation failed: %s", exc)
 
     def _sync_deals(self, summary: Dict[str, Any]) -> bool:
@@ -1818,18 +1850,55 @@ class TradingEngine:
             deals = get_deals(since)
         except Exception as exc:  # noqa: BLE001
             summary["errors"].append(f"deal history unavailable: {exc}")
+            self.state.set_data_stale(True)
             return False
         if deals is None:
+            summary["errors"].append("deal history unavailable or incomplete")
+            self.state.set_data_stale(True)
             return False
-        self.reporter.remember_entries(deals)
-        for deal in deals:
-            if deal["deal_id"] not in self._processed_deals:
-                self._record_deal(deal, summary)
-                self._processed_deals.add(deal["deal_id"])
+        try:
+            # Income entries are cash movements, not confirmed trade fills.
+            self.reporter.remember_entries([
+                deal for deal in deals if deal.get("record_type") != "income"
+            ])
+            for deal in deals:
+                deal_id = str(deal["deal_id"])
+                if deal_id not in self._processed_deals:
+                    self._record_deal(deal, summary)
+                    self._processed_deals.add(deal_id)
+                self._publish_deal(deal)
+        except Exception as exc:  # noqa: BLE001 - incomplete risk accounting blocks entries
+            summary["errors"].append(f"deal processing failed: {exc}")
+            self.state.set_data_stale(True)
+            logger.warning("Deal processing failed: %s", exc)
+            return False
         self._deals_synced_at = now
         return True
 
+    def _publish_deal(self, deal: Dict[str, Any]) -> None:
+        """Retry failed publications without repeating confirmed writes this run."""
+        publisher = getattr(self, "state_publisher", None)
+        deal_id = str(deal.get("deal_id") or "")
+        if (publisher is None or not deal_id or deal_id in self._published_deals
+                or getattr(publisher, "configured", True) is False
+                or getattr(publisher, "publish_trades", True) is False):
+            return
+        try:
+            if publisher.publish_trade(deal):
+                self._published_deals.add(deal_id)
+        except Exception as exc:  # noqa: BLE001 - publishing never blocks trading
+            logger.debug("trade publish failed for %s: %s", deal_id, exc)
+
     def _record_deal(self, deal: Dict[str, Any], summary: Dict[str, Any]) -> None:
+        if deal.get("record_type") == "income":
+            # Binance income records carry no fill price, side or true
+            # position id; do not invent a trade or a TRADE OPENED alert.
+            if deal["net"] < 0 and self.risk_engine is not None:
+                self.risk_engine.record_loss(
+                    -deal["net"], when=deal["time"], ref=deal["deal_id"],
+                )
+            logger.info("Binance income %s %s: %s USDT", deal.get("income_type"), deal.get("symbol"), deal["net"])
+            return
         # Long and short alike: buy entries open longs / close shorts,
         # sell entries open shorts / close longs.
         saved: Any = None
@@ -1854,13 +1923,6 @@ class TradingEngine:
                 logger.warning("Could not save deal %s: %s", deal["deal_id"], exc)
         if saved is not None:  # not already recorded before a restart
             self.state.increment("orders_filled")
-        # Phase C: log the realized trade to Supabase for the dashboard.
-        publisher = getattr(self, "state_publisher", None)
-        if publisher is not None:
-            try:
-                publisher.publish_trade(deal)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("trade publish failed for %s: %s", deal, exc)
         # Telegram notification, exactly once per broker deal. The persisted
         # notified set (plus the DB's own dedup) makes restarts, reconnects
         # and history backfills safe: an already-reported deal is never

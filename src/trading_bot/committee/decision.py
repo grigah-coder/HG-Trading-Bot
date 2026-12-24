@@ -1,8 +1,9 @@
-"""The committee's decision contract and a tolerant parser."""
+"""The committee's decision contract and a fail-closed parser."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import math
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, Optional
 
@@ -32,7 +33,12 @@ class Decision:
     raw: str = ""
 
     def __post_init__(self) -> None:
-        self.confidence = max(0.0, min(1.0, float(self.confidence)))
+        """Normalize confidence and restrict entry sides."""
+        try:
+            confidence = float(self.confidence)
+        except (TypeError, ValueError):
+            confidence = 0.0
+        self.confidence = max(0.0, min(1.0, confidence)) if math.isfinite(confidence) else 0.0
         if self.action != DecisionAction.EXECUTE:
             self.side = None
         elif self.side is not None:
@@ -41,10 +47,8 @@ class Decision:
                 self.side = None
 
     def allows_entry(self, side: str) -> bool:
-        """True when this decision permits opening ``side``."""
-        if self.action == DecisionAction.EXECUTE and self.side in (None, side):
-            return True
-        return False
+        """Return whether an explicit decision permits opening ``side``."""
+        return self.action == DecisionAction.EXECUTE and self.side in {"buy", "sell"} and self.side == side
 
     def to_dict(self) -> Dict[str, Any]:
         """Return a JSON-serializable view of this decision."""
@@ -63,21 +67,17 @@ def _norm_action(value: Any) -> Optional[DecisionAction]:
     for action in DecisionAction:
         if action.value == text:
             return action
-    # Tolerate lower-case / mixed input.
-    for action in DecisionAction:
-        if action.value.lower() == text.lower():
-            return action
     return None
 
 
 def parse_decision(
     payload: Dict[str, Any], *, min_confidence: float = 0.5
 ) -> Decision:
-    """Build a :class:`Decision` from a Gemini JSON payload.
+    """Parse the director's JSON, converting unsafe entries to ``HOLD``.
 
-    Malformed payloads degrade to a safe ``HOLD``. An ``EXECUTE`` below
-    ``min_confidence`` is downgraded to ``HOLD`` so the risk engine never acts
-    on a half-hearted call.
+    Entry decisions need a finite confidence and an explicit buy/sell side.
+    The director's output is untrusted input; absent, malformed or ambiguous
+    values must never become permission to enter either direction.
     """
     if not isinstance(payload, dict):
         return Decision(DecisionAction.HOLD, rationale="empty LLM payload", source="gemini")
@@ -93,34 +93,33 @@ def parse_decision(
         confidence = float(payload.get("confidence", 0.0))
     except (TypeError, ValueError):
         confidence = 0.0
-    side = payload.get("side") or None
-    if isinstance(side, str) and side.strip().lower() in {"none", "null", "n/a"}:
-        side = None
+    if not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
+        confidence = 0.0
     risk = payload.get("suggested_risk_pct")
     try:
         risk = float(risk) if risk is not None else None
+        if risk is not None and not math.isfinite(risk):
+            risk = None
     except (TypeError, ValueError):
         risk = None
-    rationale = str(payload.get("rationale", ""))[:500]
 
     decision = Decision(
         action=action,
-        side=side,
+        side=payload.get("side"),
         confidence=confidence,
-        rationale=rationale,
+        rationale=str(payload.get("rationale", ""))[:500],
         suggested_risk_pct=risk,
         source="gemini",
         raw=str(payload)[:200],
     )
-    if action == DecisionAction.EXECUTE and confidence < min_confidence:
-        logger.info(
-            "Committee EXECUTE confidence %.2f < %.2f -> HOLD",
-            confidence,
-            min_confidence,
+    if action == DecisionAction.EXECUTE and (
+        decision.confidence < min_confidence or decision.side is None
+    ):
+        reason = "missing or invalid side" if decision.side is None else (
+            f"weak confidence {decision.confidence:.2f} (min {min_confidence:.2f})"
         )
+        logger.info("Committee EXECUTE rejected: %s", reason)
         decision.action = DecisionAction.HOLD
-        decision.rationale = (
-            f"weak EXECUTE confidence {confidence:.2f} (min {min_confidence:.2f}); "
-            + decision.rationale
-        )
+        decision.side = None
+        decision.rationale = f"{reason}; {decision.rationale}"
     return decision

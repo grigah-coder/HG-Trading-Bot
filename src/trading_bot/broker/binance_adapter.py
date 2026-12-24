@@ -11,13 +11,28 @@ stable integer ticket per symbol and remember the mapping for closes.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import math
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
+from trading_bot.exceptions import OrderRejectedError, RiskDataUnavailableError
 from trading_bot.instrument import InstrumentSpec
 from trading_bot.logging_config import get_logger
 
 logger = get_logger(__name__)
+
+# The income endpoint caps each response at 1,000 records and retains only a
+# limited history. Split full responses by time rather than silently losing
+# later events; bound requests so an abnormal account cannot stall the loop.
+_INCOME_LIMIT = 1000
+_INCOME_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
+_INCOME_MAX_REQUESTS = 100
+_INCOME_MAX_LOOKBACK = timedelta(days=89)
+_TRADING_INCOME_TYPES = {
+    "REALIZED_PNL", "COMMISSION", "FUNDING_FEE", "SPECIAL_FUNDING_FEE",
+    "INSURANCE_CLEAR", "DELIVERED_SETTELMENT", "COMMISSION_REBATE",
+}
 
 try:  # ccxt is a runtime dependency; keep the import soft for test collection.
     import ccxt
@@ -25,8 +40,25 @@ except Exception:  # pragma: no cover - only without ccxt installed
     ccxt = None  # type: ignore[assignment]
 
 
+def _precision_step(value: Any, tick_mode: bool) -> float:
+    """Convert CCXT tick-size or decimal-place precision into a step."""
+    if value is None:
+        raise ValueError("missing exchange precision")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("invalid exchange precision")
+    if tick_mode:
+        return number
+    if number < 0 or number > 12 or not number.is_integer():
+        raise ValueError("invalid decimal-place precision")
+    return 10 ** -int(number)
+
+
 class BinanceBrokerAdapter:
     """Broker adapter for Binance USD-M Futures (testnet by default)."""
+
+    # Income events do not establish fill direction, volume, or trade counts.
+    income_history_only = True
 
     def __init__(
         self,
@@ -97,7 +129,7 @@ class BinanceBrokerAdapter:
         return self._connected
 
     def close(self) -> None:
-        """ccxt clients hold no persistent socket; nothing to release."""
+        """Ccxt clients hold no persistent socket; nothing to release."""
 
     # ------------------------------------------------------------------
     # Account / positions
@@ -120,9 +152,14 @@ class BinanceBrokerAdapter:
         else:
             equity = float(balance.get("USDT", {}).get("total", 0.0))
         balance_total = float(info.get("totalWalletBalance", equity or 0.0))
+        can_trade_raw = info.get("canTrade")
+        can_trade = can_trade_raw is True or str(can_trade_raw).lower() == "true"
         return {
             "account_id": "binance-testnet" if self.testnet else "binance",
             "trade_mode": 0 if self.testnet else 2,  # 0=testnet, 2=real
+            # Unknown permission must not be silently treated as tradable.
+            "status": "active" if can_trade else "unknown",
+            "trading_blocked": not can_trade,
             "balance": balance_total,
             "equity": float(equity or 0.0),
             "currency": "USDT",
@@ -137,41 +174,85 @@ class BinanceBrokerAdapter:
             self._next_ticket += 1
         return self._ticket_map[symbol]
 
-    def get_positions(self) -> List[Dict[str, Any]]:
+    def get_positions(self) -> Optional[List[Dict[str, Any]]]:
+        """Return all open positions, or ``None`` when their state is unknown.
+
+        An exchange error is not an empty portfolio. Fetch all symbols so the
+        portfolio risk gate cannot overlook positions outside the watchlist.
+        """
         if not self.ensure_connected():
-            return []
+            return None
         try:
-            raw = self._get_client().fetch_positions([self.symbol])
-        except Exception as exc:  # noqa: BLE001
+            raw = self._get_client().fetch_positions()
+            if raw is None:
+                return None
+            out: List[Dict[str, Any]] = []
+            seen_symbols: set[str] = set()
+            for p in raw:
+                info = p.get("info") if isinstance(p.get("info"), dict) else {}
+                raw_qty = p.get("contracts")
+                if raw_qty is None:
+                    raw_qty = p.get("amount", info.get("positionAmt"))
+                if raw_qty is None:
+                    raise ValueError("position quantity unavailable")
+                qty = float(raw_qty)
+                if not math.isfinite(qty):
+                    raise ValueError("non-finite position quantity")
+                if not qty:
+                    continue
+                # CCXT unified symbols can be BTC/USDT:USDT, while the rest
+                # of the bot uses the exchange id BTCUSDT.
+                raw_symbol = str(info.get("symbol") or p.get("symbol") or "").upper()
+                symbol = raw_symbol.split(":", 1)[0].replace("/", "")
+                if not symbol:
+                    raise ValueError("position has no symbol")
+                if symbol in seen_symbols:
+                    # Tickets and published positions are keyed by symbol.
+                    # Hedge-mode long+short legs cannot safely share one ticket.
+                    raise ValueError("multiple open legs for one symbol are unsupported")
+                seen_symbols.add(symbol)
+                reported_side = str(p.get("side") or "").lower()
+                if reported_side in {"short", "sell"}:
+                    side = "short"
+                elif reported_side in {"long", "buy"}:
+                    side = "long"
+                else:
+                    signed_value = info.get("positionAmt")
+                    if signed_value is None and qty > 0:
+                        raise ValueError("position side unavailable")
+                    signed = float(signed_value if signed_value is not None else qty)
+                    if not math.isfinite(signed) or signed == 0:
+                        raise ValueError("position side unavailable")
+                    side = "short" if signed < 0 else "long"
+                entry = float(p.get("entryPrice") or 0)
+                mark = float(p.get("markPrice") or 0)
+                pnl = float(p.get("unrealizedPnl") or 0)
+                leverage = float(p.get("leverage") or 1)
+                if not all(math.isfinite(v) for v in (entry, mark, pnl, leverage)):
+                    raise ValueError("non-finite position data")
+                ticket = self._assign_ticket(symbol)
+                out.append(
+                    {
+                        "symbol": symbol,
+                        "side": side,
+                        "qty": abs(qty),
+                        "entry_price": entry,
+                        "mark_price": mark,
+                        "unrealized_pnl": pnl,
+                        "leverage": leverage,
+                        "ticket": ticket,
+                        "identifier": ticket,
+                        "position_id": ticket,
+                    }
+                )
+            return out
+        except Exception as exc:  # noqa: BLE001 - unknown is safer than flat
             logger.warning("Binance fetch_positions failed: %s", exc)
-            return []
-        out: List[Dict[str, Any]] = []
-        for p in raw or []:
-            qty = float(p.get("contracts") or p.get("amount") or 0)
-            if not qty:
-                continue
-            symbol = str(p.get("symbol", "")).upper()
-            side = "short" if qty < 0 else "long"
-            ticket = self._assign_ticket(symbol)
-            out.append(
-                {
-                    "symbol": symbol,
-                    "side": side,
-                    "qty": abs(qty),
-                    "entry_price": float(p.get("entryPrice") or 0),
-                    "mark_price": float(p.get("markPrice") or 0),
-                    "unrealized_pnl": float(p.get("unrealizedPnl") or 0),
-                    "leverage": float(p.get("leverage") or 1),
-                    "ticket": ticket,
-                    "identifier": ticket,
-                    "position_id": ticket,
-                }
-            )
-        return out
+            return None
 
     def get_position(self, symbol: str) -> Optional[Dict[str, Any]]:
         symbol = symbol.upper()
-        for p in self.get_positions():
+        for p in self.get_positions() or []:
             if p["symbol"] == symbol:
                 return p
         return None
@@ -188,23 +269,25 @@ class BinanceBrokerAdapter:
             return None
         symbol = str(order.get("symbol", self.symbol)).upper()
         side = str(order.get("side", "buy")).lower()
-        qty = float(order.get("quantity") or 0)
-        if qty <= 0:
-            logger.warning("Binance submit_order: non-positive qty %s", qty)
-            return None
-        params: Dict[str, Any] = {}
-        if order.get("stop_price") is not None:
-            params["stopLoss"] = float(order["stop_price"])
-        if order.get("limit_price") is not None:
-            params["takeProfit"] = float(order["limit_price"])
         try:
-            result = self._get_client().create_order(
-                symbol, "market", side, qty, params=params
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Binance submit_order failed: %s", exc)
+            qty = float(order.get("quantity") or 0)
+        except (TypeError, ValueError):
             return None
-        return self._normalize_order(result, order.get("signal_id"))
+        if not math.isfinite(qty) or qty <= 0 or side not in {"buy", "sell"}:
+            logger.warning("Binance submit_order: invalid side or quantity")
+            return None
+        # CCXT's Binance USD-M adapter does not advertise atomic attached
+        # stop/target orders. The old stopLoss/takeProfit parameters could be
+        # ignored, so do not open an unprotected position. Exits use the
+        # independent reduce-only close_position_ticket path below.
+        logger.error("Binance entry for %s blocked: protected order routing is not implemented", symbol)
+        return None
+
+    def submit_market_order(self, **kwargs: Any) -> Optional[Dict[str, Any]]:
+        """Reject managed entries until exchange protection is implemented."""
+        raise OrderRejectedError(
+            "Binance entries disabled: exchange-protected order routing is not implemented"
+        )
 
     def cancel_order(self, order_id: Any) -> bool:
         if not self.ensure_connected():
@@ -247,79 +330,144 @@ class BinanceBrokerAdapter:
     # Instrument / deals
     # ------------------------------------------------------------------
     def get_instrument(self, symbol: str) -> InstrumentSpec:
+        """Read exchange sizing rules; never guess when rules are unavailable."""
         if not self.ensure_connected():
-            return InstrumentSpec()
+            raise RiskDataUnavailableError(f"Binance instrument unavailable for {symbol}")
         try:
-            market = self._get_client().market(symbol.upper())
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Binance market lookup failed: %s", exc)
-            return InstrumentSpec()
-        limits = market.get("limits", {}) or {}
-        amount = limits.get("amount", {}) or {}
-        price_precision = int(market.get("precision", {}).get("price", 2) or 2)
-        amount_precision = int(market.get("precision", {}).get("amount", 0) or 0)
-        step = float(amount.get("step") or 0)
-        if step <= 0 and amount_precision > 0:
-            step = 1.0 / (10 ** amount_precision)
-        contract_size = float(market.get("contractSize", 1.0) or 1.0)
-        return InstrumentSpec(
-            symbol=symbol.upper(),
-            value_per_lot=contract_size,
-            volume_min=float(amount.get("min", 0.0) or 0.0),
-            volume_step=step,
-            volume_max=float(amount.get("max", float("inf")) or float("inf")),
-            digits=price_precision,
-            commission_per_lot=0.0,
-        )
+            client = self._get_client()
+            market = client.market(symbol.upper())
+            if market.get("active") is False:
+                raise ValueError("market is inactive")
+            limits = market.get("limits", {}) or {}
+            amount = limits.get("amount", {}) or {}
+            precision = market.get("precision", {}) or {}
+            info = market.get("info", {}) or {}
+            filters = {
+                f.get("filterType"): f for f in info.get("filters", [])
+                if isinstance(f, dict)
+            }
+            lot_filter = filters.get("LOT_SIZE", {})
+            price_filter = filters.get("PRICE_FILTER", {})
+            tick_mode = getattr(client, "precisionMode", None) == 4  # CCXT TICK_SIZE
+            step = float(lot_filter.get("stepSize") or amount.get("step") or _precision_step(precision.get("amount"), tick_mode))
+            tick = float(price_filter.get("tickSize") or _precision_step(precision.get("price"), tick_mode))
+            contract_size = float(market.get("contractSize", 1.0) or 1.0)
+            volume_min = float(amount.get("min") or lot_filter.get("minQty") or 0)
+            volume_max = float(amount.get("max") or lot_filter.get("maxQty") or float("inf"))
+            if not all(math.isfinite(v) and v > 0 for v in (step, tick, contract_size)):
+                raise ValueError("invalid market precision or contract size")
+            if not math.isfinite(volume_min) or volume_min < 0 or volume_max <= 0 or math.isnan(volume_max):
+                raise ValueError("invalid market volume limits")
+            exponent = Decimal(str(tick)).normalize().as_tuple().exponent
+            if not isinstance(exponent, int):
+                raise ValueError("invalid price tick")
+            digits = max(0, -exponent)
+            if digits > 12:
+                raise ValueError("unsupported price precision")
+            return InstrumentSpec(
+                symbol=symbol.upper(), value_per_lot=contract_size,
+                volume_min=volume_min, volume_step=step, volume_max=volume_max,
+                digits=digits, commission_per_lot=0.0,
+            )
+        except Exception as exc:  # noqa: BLE001 - unknown sizing fails closed
+            logger.warning("Binance market lookup failed for %s: %s", symbol, exc)
+            raise RiskDataUnavailableError(f"no valid contract specification for {symbol}") from exc
 
     def get_deals(self, since: datetime) -> Optional[List[Dict[str, Any]]]:
-        """Return realized PnL / commission / funding deals since ``since``.
+        """Return complete account-wide income events, or ``None`` if uncertain.
 
-        On Binance futures realized PnL lives in the income history, not in
-        trade prints, so we read it there. Returns ``None`` (not empty) on
-        failure so the engine pauses entries rather than trading blind.
+        Income events are not fills. Negative entries, including fees, funding
+        and other debits, conservatively count against the daily loss budget.
+        A full page is split into smaller time windows; an indivisible full
+        page, unsupported currency, malformed record or exhausted request
+        budget fails closed rather than silently omitting losses.
         """
         if not self.futures or not self.ensure_connected():
-            return [] if not self.futures else None
-        if not hasattr(self._get_client(), "fapiPrivateGetIncome"):
+            return None
+        client = self._get_client()
+        if not hasattr(client, "fapiPrivateGetIncome"):
+            return None
+        now = datetime.now(timezone.utc)
+        if since.tzinfo is None:
+            since = since.replace(tzinfo=timezone.utc)
+        if since < now - _INCOME_MAX_LOOKBACK:
+            logger.warning("Binance income query exceeds the supported history window")
             return None
         start_ms = int(since.timestamp() * 1000)
+        end_ms = int(now.timestamp() * 1000)
+        if start_ms > end_ms:
+            return []
+        windows = []
+        cursor = start_ms
+        while cursor <= end_ms:
+            end = min(cursor + _INCOME_WINDOW_MS - 1, end_ms)
+            windows.append((cursor, end))
+            cursor = end + 1
+        deals: Dict[str, Dict[str, Any]] = {}
+        requests = 0
         try:
-            rows = self._get_client().fapiPrivateGetIncome(  # type: ignore[attr-defined]
-                {
-                    "symbol": self.symbol,
-                    "startTime": start_ms,
-                    "limit": 1000,
-                }
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Binance income history failed: %s", exc)
+            while windows:
+                start, end = windows.pop()
+                requests += 1
+                if requests > _INCOME_MAX_REQUESTS:
+                    raise ValueError("income history request budget exceeded")
+                rows = client.fapiPrivateGetIncome({  # type: ignore[attr-defined]
+                    "startTime": start, "endTime": end, "limit": _INCOME_LIMIT,
+                })
+                if not isinstance(rows, list) or len(rows) > _INCOME_LIMIT:
+                    raise ValueError("invalid income response")
+                # Check even ignored rows: an endpoint ignoring the requested
+                # window would make an apparently short page unreliable.
+                for row in rows:
+                    if not isinstance(row, dict):
+                        raise ValueError("invalid income row")
+                    stamp = int(row["time"])
+                    if not start <= stamp <= end:
+                        raise ValueError("income outside requested window")
+                if len(rows) == _INCOME_LIMIT:
+                    if start == end:
+                        raise ValueError("too many income records at one timestamp")
+                    middle = (start + end) // 2
+                    windows.extend([(start, middle), (middle + 1, end)])
+                    continue
+                for row in rows:
+                    income_type = str(row.get("incomeType") or "").upper()
+                    income = float(row["income"])
+                    if not income_type or not math.isfinite(income):
+                        raise ValueError("invalid income amount or type")
+                    if income_type not in _TRADING_INCOME_TYPES and income >= 0:
+                        continue
+                    asset = str(row.get("asset") or "").upper()
+                    if income != 0 and asset != "USDT":
+                        raise ValueError("income in unsupported or missing currency")
+                    transaction = row.get("tranId")
+                    if transaction is None or str(transaction) == "":
+                        raise ValueError("income has no transaction id")
+                    symbol = str(row.get("symbol") or "ACCOUNT").upper()
+                    ts = int(row["time"])
+                    deal_id = f"binance:{income_type}:{transaction}"
+                    deal = {
+                        "deal_id": deal_id,
+                        "order_id": str(transaction),
+                        "symbol": symbol,
+                        "side": "",
+                        "quantity": 0.0,
+                        "price": 0.0,
+                        "time": datetime.fromtimestamp(ts / 1000, timezone.utc),
+                        "net": income,
+                        "is_exit": False,
+                        "position_id": 0,
+                        "record_type": "income",
+                        "income_type": income_type,
+                    }
+                    previous = deals.get(deal_id)
+                    if previous is not None and previous != deal:
+                        raise ValueError("conflicting income transaction id")
+                    deals[deal_id] = deal
+        except Exception as exc:  # noqa: BLE001 - incomplete history blocks entries
+            logger.warning("Binance income history unavailable or incomplete: %s", exc)
             return None
-        deals: List[Dict[str, Any]] = []
-        for r in rows or []:
-            itype = str(r.get("incomeType", ""))
-            if itype not in {"REALIZED_PNL", "COMMISSION", "FUNDING_FEE"}:
-                continue
-            ts = int(r.get("time", 0))
-            if ts <= 0:
-                continue
-            ticket = self._assign_ticket(self.symbol)
-            income = float(r.get("income", 0.0))
-            deals.append(
-                {
-                    "deal_id": str(r.get("tranId") or f"{self.symbol}-{ts}"),
-                    "order_id": str(r.get("tranId") or ""),
-                    "symbol": self.symbol,
-                    "side": "sell",
-                    "quantity": 0.0,
-                    "price": 0.0,
-                    "time": datetime.fromtimestamp(ts / 1000, timezone.utc),
-                    "net": income,  # negative => loss, counts against daily limit
-                    "is_exit": itype == "REALIZED_PNL",
-                    "position_id": ticket,
-                }
-            )
-        return deals
+        return sorted(deals.values(), key=lambda deal: (deal["time"], deal["deal_id"]))
 
     # ------------------------------------------------------------------
     # Helpers
