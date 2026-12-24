@@ -25,7 +25,11 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-import MetaTrader5 as mt5  # pyright: ignore[reportMissingImports]  # noqa: N813
+try:  # MetaTrader5 is Windows-only; keep the import soft so the module (and
+    # the Binance broker path) loads on other platforms.
+    import MetaTrader5 as mt5  # pyright: ignore[reportMissingImports]  # noqa: N813
+except Exception:  # pragma: no cover - only without the Windows package
+    mt5 = None  # type: ignore[assignment]
 
 from trading_bot.cache import TTLCache
 from trading_bot.config.settings import Settings
@@ -37,6 +41,8 @@ from trading_bot.mt5_time import ServerClock
 
 logger = get_logger(__name__)
 
+_MT5_AVAILABLE = mt5 is not None
+
 # Tolerated disagreement between the broker clock and this PC's clock.
 _MAX_CLOCK_SKEW_MINUTES = 2.0
 # How long to let the terminal download recent bars before giving up.
@@ -46,15 +52,19 @@ _BAR_SYNC_INTERVAL = 0.5
 # Market-local timezone used for session/freshness logic.
 MARKET_TZ = timezone.utc
 
-_TIMEFRAME_MAP: dict[str, int] = {
-    "1 minute": mt5.TIMEFRAME_M1,
-    "5 minutes": mt5.TIMEFRAME_M5,
-    "15 minutes": mt5.TIMEFRAME_M15,
-    "30 minutes": mt5.TIMEFRAME_M30,
-    "1 hour": mt5.TIMEFRAME_H1,
-    "4 hour": mt5.TIMEFRAME_H4,
-    "1 day": mt5.TIMEFRAME_D1,
-}
+_TIMEFRAME_MAP: dict[str, int] = (
+    {
+        "1 minute": mt5.TIMEFRAME_M1,
+        "5 minutes": mt5.TIMEFRAME_M5,
+        "15 minutes": mt5.TIMEFRAME_M15,
+        "30 minutes": mt5.TIMEFRAME_M30,
+        "1 hour": mt5.TIMEFRAME_H1,
+        "4 hour": mt5.TIMEFRAME_H4,
+        "1 day": mt5.TIMEFRAME_D1,
+    }
+    if _MT5_AVAILABLE
+    else {}
+)
 
 _MINUTES_PER_TIMEFRAME: dict[str, int] = {
     "1 minute": 1,

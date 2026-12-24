@@ -27,6 +27,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
+from trading_bot.committee.decision import DecisionAction
 from trading_bot.config.settings import Settings
 from trading_bot.data.events import UsdEventCalendar, events_file_is_fresh
 from trading_bot.exceptions import (
@@ -175,6 +176,7 @@ class TradingEngine:
         database: Optional[Database] = None,
         monitoring: Optional[Monitoring] = None,
         news_sentiment_provider: Optional[Any] = None,
+        committee: Optional[Any] = None,
     ) -> None:
         self.settings = settings
         self.state = state
@@ -186,6 +188,12 @@ class TradingEngine:
         self.database = database
         self.monitoring = monitoring
         self.news_sentiment_provider = news_sentiment_provider
+        # Phase A: AI-directed analyst committee. When present it provides the
+        # final EXECUTE/HOLD/CLOSE intent; the risk engine still approves every
+        # order. Disabled (None) preserves the original single-strategy flow.
+        self.committee = committee
+        # symbol -> committee Decision for the current pass (recomputed once).
+        self._committee_cache: Dict[str, Optional[Any]] = {}
         self.reporter = Reporter(
             settings=settings, monitoring=monitoring,
             broker=broker_adapter, database=database, risk=risk_engine,
@@ -248,19 +256,31 @@ class TradingEngine:
         """
         if not self.settings.is_paper():
             raise ConfigurationError(
-                "system is not configured for paper trading "
-                "(MetaTrader5 DEMO accounts only); refusing to start"
+                "system is not configured for paper/testnet trading; "
+                "refusing to start"
             )
-        # MetaTrader5 DEMO credentials are required to connect to the broker.
-        if (
-            not self.settings.mt5_login
-            or not self.settings.mt5_password
-            or not self.settings.mt5_server
-        ):
-            raise ConfigurationError(
-                "MT5_LOGIN / MT5_PASSWORD / MT5_SERVER are not set; "
-                "refusing to start (MetaTrader5 DEMO accounts only)"
-            )
+        # Broker credentials are required to connect to the account. The
+        # broker is selected by ``BROKER`` (mt5 | binance).
+        broker = str(getattr(self.settings, "broker", "mt5") or "mt5").lower()
+        if broker == "binance":
+            api_key = str(getattr(self.settings, "binance_api_key", "") or "").strip()
+            secret = str(getattr(self.settings, "binance_api_secret", "") or "").strip()
+            if not api_key or not secret:
+                raise ConfigurationError(
+                    "BROKER=binance but BINANCE_API_KEY / BINANCE_API_SECRET "
+                    "are not set; refusing to start"
+                )
+        else:
+            # MetaTrader5 DEMO credentials are required to connect.
+            if (
+                not self.settings.mt5_login
+                or not self.settings.mt5_password
+                or not self.settings.mt5_server
+            ):
+                raise ConfigurationError(
+                    "BROKER=mt5 but MT5_LOGIN / MT5_PASSWORD / MT5_SERVER "
+                    "are not set; refusing to start (MetaTrader5 DEMO only)"
+                )
         # Broker and data provider are required for live/paper operation.
         # Risk engine is mandatory — trades cannot proceed without it.
         if self.risk_engine is None:
@@ -379,6 +399,17 @@ class TradingEngine:
             # Include symbols with open orders so concurrency/already-held
             # checks cannot be bypassed while an entry is still working.
             assess_positions = self._assessment_positions(positions, summary)
+
+            # 2b. Phase A committee gate: the analyst committee (Gemini
+            #     director) turns strategy signals into a final EXECUTE / HOLD /
+            #     CLOSE direction. It only re-writes signals; the risk engine
+            #     still approves every order below. CLOSE can synthesize an
+            #     exit for a held position even without a strategy signal.
+            if self.committee is not None:
+                signals = self._apply_committee_gate(
+                    signals, bars, positions, account, summary,
+                )
+
             closed_symbols: set[str] = set()
 
             approved: List[tuple[Dict[str, Any], Dict[str, Any]]] = []
@@ -756,6 +787,115 @@ class TradingEngine:
             if symbol in fresh and (symbol, side) not in signalled
         ]
         return retries + list(signals)
+
+    # -- Phase A committee gate -------------------------------------------
+    def _apply_committee_gate(
+        self,
+        signals: List[Dict[str, Any]],
+        bars: Dict[str, List[Dict[str, Any]]],
+        positions: List[Dict[str, Any]],
+        account: Optional[Dict[str, Any]],
+        summary: Dict[str, Any],
+    ) -> List[Dict[str, Any]]:
+        """Apply the analyst committee's EXECUTE/HOLD/CLOSE direction.
+
+        Converts each strategy signal into the committee's direction. The
+        committee only *directs*: entries still pass through the risk engine,
+        and exits still go through ``_handle_close``. A committee failure
+        (unavailable / exception) leaves the signals untouched so a flaky LLM
+        cannot stall trading.
+        """
+        held_by_symbol: Dict[str, List[Dict[str, Any]]] = {}
+        for pos in positions or []:
+            sym = str(pos.get("symbol", "")).upper()
+            if float(pos.get("qty") or 0) != 0:
+                held_by_symbol.setdefault(sym, []).append(pos)
+
+        decisions: Dict[str, Optional[Any]] = {}
+        def decide_for(symbol: str) -> Optional[Any]:
+            symbol = symbol.upper()
+            if symbol not in decisions:
+                sym_positions = held_by_symbol.get(symbol, [])
+                try:
+                    decisions[symbol] = self.committee.decide(
+                        symbol, bars.get(symbol, []), sym_positions, account,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    summary["errors"].append(f"committee error: {exc}")
+                    logger.warning(
+                        "Committee decision failed for %s: %s", symbol, exc
+                    )
+                    decisions[symbol] = None
+            return decisions[symbol]
+
+        rewritten: List[Dict[str, Any]] = []
+        for signal in signals:
+            symbol = str(signal.get("symbol", "")).upper()
+            if not symbol:
+                rewritten.append(signal)
+                continue
+            decision = decide_for(symbol)
+            if decision is None:
+                # No committee verdict (disabled or failed): leave as-is.
+                rewritten.append(signal)
+                continue
+            action = decision.action
+            if action == DecisionAction.CLOSE:
+                held = held_by_symbol.get(symbol, [])
+                if held:
+                    # Force the exit side that actually closes the position.
+                    side = held[0].get("side", "long")
+                    close_side = "sell" if str(side).lower() != "short" else "buy"
+                    rewritten.append({**signal, "side": close_side,
+                                      "exit_only": True})
+                else:
+                    summary["ignored_sells"] += 1
+                    logger.info(
+                        "Committee CLOSE for %s ignored: no open position", symbol
+                    )
+            elif action == DecisionAction.HOLD:
+                # Suppress the new entry; a signal meant to close still closes.
+                if not signal.get("exit_only"):
+                    summary["entries_blocked"] += 1
+                    logger.info(
+                        "Committee HOLD suppressed entry for %s %s",
+                        symbol, str(signal.get("side", "buy")).upper(),
+                    )
+                    rewritten.append({**signal, "exit_only": True})
+                else:
+                    rewritten.append(signal)
+            else:  # EXECUTE
+                want = (decision.side or "").lower()
+                got = str(signal.get("side", "buy")).lower()
+                if want and want != got:
+                    # Director disagrees with the strategy direction: skip.
+                    summary["entries_blocked"] += 1
+                    logger.info(
+                        "Committee EXECUTE %s disagrees with signal %s for %s; skipped",
+                        want, got, symbol,
+                    )
+                    rewritten.append({**signal, "exit_only": True})
+                else:
+                    rewritten.append(signal)
+
+        # CLOSE can fire without a strategy signal: synthesize an exit for any
+        # held position the committee wants closed this pass.
+        for symbol, held in held_by_symbol.items():
+            decision = decide_for(symbol)
+            if decision is None or decision.action != DecisionAction.CLOSE:
+                continue
+            already = any(
+                str(s.get("symbol", "")).upper() == symbol and s.get("exit_only")
+                for s in rewritten
+            )
+            if already:
+                continue
+            side = held[0].get("side", "long")
+            close_side = "sell" if str(side).lower() != "short" else "buy"
+            rewritten.append({
+                "symbol": symbol, "side": close_side, "exit_only": True,
+            })
+        return rewritten
 
     # -- pending-exit persistence ----------------------------------------
     def _add_pending_exit(self, symbol: str, side: str) -> None:
