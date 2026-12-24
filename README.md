@@ -229,10 +229,11 @@ returns. Deal notifications are idempotent: broker deal ids already reported
 are persisted (`TELEGRAM_STATE_FILE`), so restarts, reconnects and history
 backfills never resend an old "TRADE OPENED"/"TRADE CLOSED".
 
-Set `BOT_LANGUAGE=ar` for Arabic user-facing messages (Telegram
-notifications and the reporter's terminal lines: startup, trades, blocks,
-failures, heartbeat, daily summary). `BOT_LANGUAGE=en` (the default)
-keeps English. Core engine debug logs stay in English either way.
+Set `BOT_LANGUAGE=ar` for Arabic **Telegram** messages (startup,
+trades, blocks, failures, heartbeat, daily summary). Terminal and
+log output always stays English, so one-line log layouts are never
+garbled by right-to-left text. `BOT_LANGUAGE=en` (the default)
+keeps Telegram in English too.
 
 | Message | Meaning |
 |---|---|
@@ -268,7 +269,7 @@ TELEGRAM_NOTIFY_HEARTBEAT=false       # HEARTBEAT messages to Telegram
 TELEGRAM_HEARTBEAT_INTERVAL_MINUTES=5
 TELEGRAM_RISK_REJECTION_COOLDOWN_MINUTES=30
 DAILY_SUMMARY_TIME=22:00
-BOT_LANGUAGE=en                         # en or ar (Arabic messages)
+BOT_LANGUAGE=en                         # Telegram only: en or ar (Arabic)
 ```
 
 The heartbeat is logged locally every `TELEGRAM_HEARTBEAT_INTERVAL_MINUTES`

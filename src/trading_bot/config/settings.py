@@ -215,9 +215,9 @@ class Settings(BaseModel):
     # Minimum minutes between identical TRADE BLOCKED messages (same symbol,
     # side and reason), so a persistent rejection cannot spam the chat.
     telegram_risk_rejection_cooldown_minutes: int = Field(default=30, ge=0)
-    # Language for user-facing messages (Telegram notifications and the
-    # reporter's terminal lines): "en" or "ar" (Arabic). Core engine
-    # debug logs stay in English either way.
+    # Language for Telegram messages only: "en" or "ar" (Arabic).
+    # Terminal/log output always stays in English so one-line log layouts
+    # are never garbled by right-to-left text.
     bot_language: str = Field(default="en")
     # Local time (HH:MM) of the daily summary; empty turns it off.
     daily_summary_time: str = Field(default="22:00")

@@ -144,7 +144,12 @@ class Monitoring(Protocol):
     """Monitoring / alerting protocol."""
 
     def health_check(self) -> Dict[str, Any]: ...
-    def alert(self, message: str, level: str = "error") -> None: ...
+    def alert(
+        self,
+        message: str,
+        level: str = "error",
+        telegram_message: Optional[str] = None,
+    ) -> None: ...
     def record_metric(self, name: str, value: float) -> None: ...
 
 
