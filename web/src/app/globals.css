@@ -565,6 +565,9 @@ button {
 .dim {
   color: var(--text-dim);
 }
+.warn-text {
+  color: #f0a04b;
+}
 
 /* ---- Placeholder chart / bot views ---- */
 

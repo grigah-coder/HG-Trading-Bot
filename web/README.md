@@ -24,14 +24,22 @@ Built with **Next.js 14 (App Router)**, **TypeScript**, and a dark theme.
 
 ## Data & guardrails
 
+- **Real data from Supabase** — the API layer (`src/lib/api.ts`) reads live
+  rows from the Supabase instance the bot already publishes to:
+  - `trades` → Trades tab (realized PnL, win rate, trade count).
+  - `bot_state` → Bot tab (running, mode, broker, equity, balance, free
+    margin, open positions, last iteration, last signal/decision, circuit
+    breaker, data staleness).
+  - `positions` / `signals` are available for future views.
+- **Graceful mock fallback** — when Supabase is unconfigured
+  (`NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_ANON_KEY` missing) or a
+  query returns nothing, the app falls back to representative mock data so the
+  UI remains usable during development. Real trades are marked `verified: true`;
+  mock ones carry `simulated: true`.
 - **Normalized schemas** for `trades`, `training_runs`, and `evaluations`
-  (see `src/lib/types.ts`). The API layer (`src/lib/api.ts`) is the single
-  seam between UI and backend — it ships with mock data so the app is fully
-  functional standalone.
-- **Mock endpoints first** — when live backend hooks (the bot's HTTP state API
-  or Supabase tables) are unavailable, the app uses stubbed data. Each function
-  maps to a real `fetch` once those endpoints exist; signatures stay the same.
-- **Simulated metrics labeled** — all backtest/simulated figures carry
+  (see `src/lib/types.ts`). The API layer is the single seam between UI and
+  backend — UI components never touch Supabase directly.
+- **Simulated metrics labeled** — backtest/simulated figures carry
   `simulated: true` and are rendered with a "غير موثّق" (non-verified) tag
   until backed by broker execution.
 - **Auth + rate-limiting on training triggers** — `triggerTraining` requires
@@ -72,7 +80,8 @@ web/
 │   │   └── icons.tsx
 │   └── lib/
 │       ├── types.ts         # canonical schemas (trades/training/evals)
-│       ├── api.ts           # API contract + mock endpoints + guards
+│       ├── api.ts           # API contract + Supabase-backed data + guards
+│       ├── supabase.ts      # lightweight PostgREST client
 │       ├── store.tsx        # shared app state (activeAsset, tabs)
 │       └── format.ts        # formatting helpers
 ├── package.json
@@ -82,12 +91,33 @@ web/
 
 ## Connecting to the live bot
 
-The API layer is the integration seam. To wire real data, replace the mock
-bodies in `src/lib/api.ts` with `fetch` calls to:
+Real data wiring is **done**. The app reads directly from the bot's Supabase
+instance via a lightweight PostgREST client (`src/lib/supabase.ts`) — no
+`@supabase/supabase-js` dependency.
 
-- **Bot state API** — `GET /api/state`, `/api/positions` (when
-  `STATE_API_ENABLED=true` on the bot).
-- **Supabase** — the `trades`, `training_runs`, `evaluations` tables.
+The bot already writes to these tables (`src/trading_bot/api/publisher.py` +
+`src/trading_bot/db/migrations.py`):
 
-The function signatures and return types are already normalized, so the UI
-components do not need to change.
+| Supabase table | Written by bot | Read by web app |
+| --- | --- | --- |
+| `trades` | realized deals (symbol, side, qty, price, realized_pl, reason) | Trades tab |
+| `bot_state` | 1-row snapshot (running, equity, positions, last signal/decision) | Bot tab |
+| `positions` | open positions | (available for future views) |
+| `signals` | committee signals | (available for future views) |
+
+To go fully live:
+
+1. **Supabase env vars** — set `NEXT_PUBLIC_SUPABASE_URL` and
+   `NEXT_PUBLIC_SUPABASE_ANON_KEY` on the Vercel project (both already
+   configured for `hg-trading-bot-web`). RLS allows anonymous `SELECT`, so
+   the anon key is enough for reads.
+2. **Run the bot** so it publishes rows — see the root
+   [README](../README.md) for bot setup. The bot's
+   `PUBLISH_TRADES=true` and `STATE_API_ENABLED` settings control what it
+   writes.
+3. **Bot control API** (start/stop/pause, committee toggle) — the UI reserves
+   the control buttons; wire them to the bot's HTTP control endpoints when
+   `STATE_API_ENABLED=true` is set.
+
+The function signatures and return types are normalized, so the UI components
+do not need to change when data sources evolve.
