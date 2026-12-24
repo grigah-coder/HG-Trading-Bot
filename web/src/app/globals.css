@@ -1,0 +1,597 @@
+/* HG Trading Bot — global dark theme, Arabic RTL typography. */
+
+:root {
+  --bg: #0a0e17;
+  --bg-elev: #121826;
+  --bg-elev-2: #1a2236;
+  --bg-card: #141b2d;
+  --border: #232c44;
+  --border-soft: #1c2438;
+  --text: #e8edf7;
+  --text-muted: #8b95ad;
+  --text-dim: #5d6884;
+  --accent: #4f8cff;
+  --accent-soft: rgba(79, 140, 255, 0.14);
+  --profit: #2ecc71;
+  --loss: #ff5c6c;
+  --warn: #f5a623;
+  --radius: 14px;
+  --radius-sm: 10px;
+  --shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: 'Segoe UI', 'Tahoma', system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  min-height: 100vh;
+  overflow-x: hidden;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+button {
+  font-family: inherit;
+  cursor: pointer;
+  border: none;
+  background: none;
+  color: inherit;
+}
+
+/* ---- App shell ---- */
+
+.app-shell {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  max-width: 480px;
+  margin: 0 auto;
+  background: var(--bg);
+  position: relative;
+}
+
+.app-header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 18px 12px;
+  background: linear-gradient(180deg, var(--bg) 70%, rgba(10, 14, 23, 0));
+  backdrop-filter: blur(6px);
+}
+
+.app-title {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.app-title small {
+  display: block;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-dim);
+  margin-top: 2px;
+}
+
+.app-content {
+  flex: 1;
+  padding: 4px 14px 96px;
+}
+
+/* ---- Asset picker ---- */
+
+.asset-picker {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 4px 2px 8px;
+  scrollbar-width: none;
+}
+.asset-picker::-webkit-scrollbar {
+  display: none;
+}
+
+.asset-chip {
+  flex: 0 0 auto;
+  padding: 8px 16px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: var(--bg-elev);
+  border: 1px solid var(--border-soft);
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+
+.asset-chip:hover {
+  color: var(--text);
+  border-color: var(--border);
+}
+
+.asset-chip.active {
+  color: #fff;
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+/* ---- Bottom navigation ---- */
+
+.bottom-nav {
+  position: fixed;
+  bottom: 0;
+  right: 0;
+  left: 0;
+  z-index: 30;
+  max-width: 480px;
+  margin: 0 auto;
+  display: flex;
+  justify-content: space-around;
+  align-items: stretch;
+  padding: 8px 6px calc(8px + env(safe-area-inset-bottom));
+  background: rgba(18, 24, 38, 0.92);
+  backdrop-filter: blur(14px);
+  border-top: 1px solid var(--border);
+}
+
+.nav-item {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 2px;
+  border-radius: var(--radius-sm);
+  color: var(--text-dim);
+  transition: color 0.15s ease;
+}
+
+.nav-item svg {
+  width: 22px;
+  height: 22px;
+}
+
+.nav-item span {
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.nav-item.active {
+  color: var(--accent);
+}
+
+/* ---- Cards ---- */
+
+.card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  padding: 16px;
+  margin-bottom: 12px;
+}
+
+.card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-bottom: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+/* ---- KPI strip ---- */
+
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.kpi {
+  background: var(--bg-card);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  padding: 12px 10px;
+  text-align: center;
+}
+
+.kpi-label {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-dim);
+  margin-bottom: 6px;
+}
+
+.kpi-value {
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.kpi-value.profit {
+  color: var(--profit);
+}
+.kpi-value.loss {
+  color: var(--loss);
+}
+
+/* ---- Sub-tabs ---- */
+
+.sub-tabs {
+  display: flex;
+  gap: 4px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  padding: 4px;
+  margin-bottom: 14px;
+}
+
+.sub-tab {
+  flex: 1;
+  padding: 8px 0;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  transition: all 0.15s ease;
+}
+
+.sub-tab.active {
+  background: var(--accent);
+  color: #fff;
+}
+
+/* ---- Trade rows ---- */
+
+.trade-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border-soft);
+}
+.trade-row:last-child {
+  border-bottom: none;
+}
+
+.trade-asset {
+  flex: 0 0 56px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.trade-asset-label {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.trade-asset-sym {
+  font-size: 10px;
+  color: var(--text-dim);
+}
+
+.trade-side {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 6px;
+  text-align: center;
+}
+.trade-side.buy {
+  color: var(--profit);
+  background: rgba(46, 204, 113, 0.12);
+}
+.trade-side.sell {
+  color: var(--loss);
+  background: rgba(255, 92, 108, 0.12);
+}
+
+.trade-details {
+  flex: 1;
+  min-width: 0;
+}
+
+.trade-price-line {
+  font-size: 12px;
+  color: var(--text);
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.trade-price-line span:last-child {
+  color: var(--text-muted);
+}
+
+.trade-meta {
+  font-size: 11px;
+  color: var(--text-dim);
+  margin-top: 3px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.trade-pnl {
+  text-align: right;
+  flex: 0 0 auto;
+}
+.trade-pnl-val {
+  font-size: 13px;
+  font-weight: 700;
+}
+.trade-pnl-val.profit {
+  color: var(--profit);
+}
+.trade-pnl-val.loss {
+  color: var(--loss);
+}
+
+.trade-source-badge {
+  font-size: 9px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--bg-elev-2);
+  color: var(--text-muted);
+}
+.trade-source-badge.bot {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+/* ---- Badges / verdicts ---- */
+
+.badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 999px;
+  display: inline-block;
+}
+.badge.matured {
+  color: var(--profit);
+  background: rgba(46, 204, 113, 0.14);
+}
+.badge.cooldown {
+  color: var(--warn);
+  background: rgba(245, 166, 35, 0.14);
+}
+.badge.ready {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.badge.running {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.badge.stale {
+  color: var(--text-muted);
+  background: var(--bg-elev-2);
+}
+
+.verified-tag {
+  font-size: 9px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 5px;
+  color: var(--warn);
+  background: rgba(245, 166, 35, 0.12);
+}
+.verified-tag.ok {
+  color: var(--profit);
+  background: rgba(46, 204, 113, 0.12);
+}
+
+/* ---- Training card ---- */
+
+.training-verdict-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 16px;
+}
+
+.objective-select {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 18px;
+}
+
+.objective-btn {
+  flex: 1;
+  padding: 9px 4px;
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: var(--bg-elev);
+  border: 1px solid var(--border-soft);
+  transition: all 0.15s ease;
+}
+.objective-btn.active {
+  color: #fff;
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.accuracy-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.accuracy-bar-label {
+  flex: 0 0 96px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.accuracy-track {
+  flex: 1;
+  position: relative;
+  height: 10px;
+  background: var(--bg-elev-2);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.accuracy-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), #7aa8ff);
+}
+
+.accuracy-breakeven {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  background: var(--warn);
+  z-index: 2;
+}
+
+.accuracy-value {
+  flex: 0 0 44px;
+  text-align: right;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.counter-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin: 16px 0;
+}
+
+.counter {
+  background: var(--bg-elev);
+  border-radius: var(--radius-sm);
+  padding: 10px 6px;
+  text-align: center;
+}
+.counter-val {
+  font-size: 16px;
+  font-weight: 700;
+}
+.counter-label {
+  font-size: 9px;
+  font-weight: 600;
+  color: var(--text-dim);
+  margin-top: 3px;
+}
+
+.btn-primary {
+  width: 100%;
+  padding: 13px;
+  border-radius: var(--radius-sm);
+  font-size: 14px;
+  font-weight: 700;
+  color: #fff;
+  background: var(--accent);
+  transition: opacity 0.15s ease;
+}
+.btn-primary:hover {
+  opacity: 0.9;
+}
+.btn-primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.notice {
+  font-size: 11px;
+  color: var(--text-muted);
+  background: var(--bg-elev);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  margin-top: 12px;
+  line-height: 1.5;
+}
+
+/* ---- Home / simple views ---- */
+
+.hero-stat {
+  font-size: 30px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+.hero-stat.profit {
+  color: var(--profit);
+}
+.hero-stat.loss {
+  color: var(--loss);
+}
+
+.section-head {
+  font-size: 14px;
+  font-weight: 700;
+  margin: 18px 0 10px;
+}
+
+.muted {
+  color: var(--text-muted);
+}
+.dim {
+  color: var(--text-dim);
+}
+
+/* ---- Placeholder chart / bot views ---- */
+
+.placeholder-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 240px;
+  text-align: center;
+  color: var(--text-dim);
+}
+.placeholder-card svg {
+  width: 44px;
+  height: 44px;
+  opacity: 0.5;
+}
+
+.spark {
+  width: 100%;
+  height: 120px;
+}
+
+.empty-state {
+  padding: 40px 20px;
+  text-align: center;
+  color: var(--text-dim);
+  font-size: 13px;
+}
