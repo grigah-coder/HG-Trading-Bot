@@ -1,7 +1,9 @@
 """Concrete strategies and signal generation.
 
 Provides :class:`MovingAverageCrossStrategy`, a dual-SMA trend-following
-strategy, plus helpers for building idempotent signals.
+strategy, and :class:`DonchianBreakoutStrategy`, a Donchian channel
+breakout with an EMA trend filter, plus helpers for building idempotent
+signals.
 
 Optional upgrades (all off by default, so the baseline MA crossover is
 unchanged unless enabled):
@@ -22,7 +24,7 @@ from trading_bot.config.settings import Settings
 from trading_bot.exceptions import StrategyError
 from trading_bot.logging_config import get_logger
 from trading_bot.strategy.base import Signal, Strategy
-from trading_bot.strategy.indicators import atr, crossover, crossunder, sma
+from trading_bot.strategy.indicators import atr, crossover, crossunder, ema, sma
 
 logger = get_logger(__name__)
 
@@ -346,5 +348,242 @@ class MovingAverageCrossStrategy(Strategy):
         logger.info(
             "MA cross signal %s %s @ %.4f (fast=%.4f slow=%.4f)",
             side, symbol, price, fast[-1], slow[-1],
+        )
+        return signal
+
+
+class DonchianBreakoutStrategy(Strategy):
+    """Donchian channel breakout with an EMA trend filter.
+
+    Emits a ``buy`` when the last closed bar closes above the highest high
+    of the previous ``channel_period`` bars **and** the close is above the
+    ``ema_period`` EMA; a ``sell`` on the mirror-image break below the
+    lowest low while the close is below the EMA. Breakouts against the EMA
+    trend are ignored (logged), so entries only agree with the major
+    trend. Signals are priced at the last close and keyed by
+    ``(symbol, side, last_bar_timestamp)`` like the MA strategy.
+
+    Stops follow the tested form: ``atr_stop_multiple`` x
+    ATR(``atr_period``) for the stop and that distance times
+    ``reward_risk`` for the target (default 2.0 x ATR stop, 3R target).
+    Fixed ``stop_loss_pct`` / ``take_profit_pct`` are used until an ATR
+    value is available, or when ``atr_period`` is 0. Exits are the
+    bracket stop/target plus an opposite Donchian entry (the engine's
+    flip = close then open).
+
+    Parameters mirror :class:`MovingAverageCrossStrategy`; the Donchian
+    ATR settings fall back to ``settings.donchian_*`` when not passed.
+    """
+
+    name = "donchian"
+
+    def __init__(
+        self,
+        settings: Optional[Settings] = None,
+        *,
+        channel_period: int = 20,
+        ema_period: int = 200,
+        stop_loss_pct: float = 0.012,
+        take_profit_pct: float = 0.04,
+        quantity: float = 10.0,
+        strength: float = 1.0,
+        atr_period: Optional[int] = None,
+        atr_stop_multiple: Optional[float] = None,
+        reward_risk: Optional[float] = None,
+        clock=None,
+    ) -> None:
+        super().__init__(settings=settings, clock=clock)
+        if channel_period < 2:
+            raise StrategyError("channel_period must be at least 2")
+        if ema_period < 2:
+            raise StrategyError("ema_period must be at least 2")
+        self.channel_period = channel_period
+        self.ema_period = ema_period
+        self.stop_loss_pct = stop_loss_pct
+        self.take_profit_pct = take_profit_pct
+        self.quantity = quantity
+        self.strength = strength
+        if atr_period is None:
+            atr_period = (
+                int(getattr(settings, "donchian_atr_period", 14))
+                if settings is not None else 14
+            )
+        if atr_stop_multiple is None:
+            atr_stop_multiple = (
+                float(getattr(settings, "donchian_stop_atr_multiple", 2.0))
+                if settings is not None else 2.0
+            )
+        if reward_risk is None:
+            reward_risk = (
+                float(getattr(settings, "donchian_reward_risk", 3.0))
+                if settings is not None else 3.0
+            )
+        if atr_stop_multiple <= 0:
+            raise StrategyError("atr_stop_multiple must be positive")
+        if reward_risk <= 0:
+            raise StrategyError("reward_risk must be positive")
+        self.atr_period = atr_period
+        self.atr_stop_multiple = atr_stop_multiple
+        self.reward_risk = reward_risk
+
+    # ------------------------------------------------------------------
+    # Strategy protocol
+    # ------------------------------------------------------------------
+    def generate_signals(
+        self, bars: Dict[str, List[Dict[str, Any]]]
+    ) -> List[Dict[str, Any]]:
+        signals: List[Dict[str, Any]] = []
+        for symbol, symbol_bars in bars.items():
+            if not symbol_bars:
+                continue
+            try:
+                signal = self._eval_symbol(symbol, symbol_bars)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Signal eval failed for %s: %s", symbol, exc)
+                continue
+            if signal is not None:
+                signals.append(signal.to_dict())
+        return signals
+
+    def desired_side(
+        self, symbol_bars: List[Dict[str, Any]],
+    ) -> Optional[str]:
+        """Return the major-trend side from the EMA state.
+
+        Used by the live engine at startup to close or keep a position
+        that was open while the bot was off: ``buy`` when the last close
+        is above the EMA, ``sell`` when below, else ``None``.
+        """
+        closes: List[Optional[float]] = []
+        for bar in symbol_bars or []:
+            try:
+                closes.append(float(bar.get("close") or 0))
+            except (TypeError, ValueError):
+                closes.append(None)
+        if len(closes) < self.ema_period:
+            return None
+        ema_values = ema(closes, self.ema_period)
+        if not ema_values or ema_values[-1] is None or closes[-1] is None:
+            return None
+        if closes[-1] > ema_values[-1]:
+            return "buy"
+        if closes[-1] < ema_values[-1]:
+            return "sell"
+        return None
+
+    # ------------------------------------------------------------------
+    # Per-symbol evaluation
+    # ------------------------------------------------------------------
+    def _eval_symbol(
+        self, symbol: str, symbol_bars: List[Dict[str, Any]]
+    ) -> Optional[Signal]:
+        closes = [_bar_float(bar, "close") for bar in symbol_bars]
+        highs = [_bar_float(bar, "high") for bar in symbol_bars]
+        lows = [_bar_float(bar, "low") for bar in symbol_bars]
+
+        required = max(self.channel_period + 1, self.ema_period)
+        if len(closes) < required:
+            logger.debug(
+                "Strategy %s %s: HOLD (insufficient bars: %d < %d)",
+                self.name, symbol, len(closes), required,
+            )
+            return None
+
+        last_bar = symbol_bars[-1]
+        price = closes[-1]
+        if price is None or price <= 0:
+            logger.debug(
+                "Strategy %s %s: HOLD (no usable close on last bar)",
+                self.name, symbol,
+            )
+            return None
+
+        prior_highs = highs[-1 - self.channel_period:-1]
+        prior_lows = lows[-1 - self.channel_period:-1]
+        if len(prior_highs) != self.channel_period or any(
+            value is None for value in prior_highs
+        ) or len(prior_lows) != self.channel_period or any(
+            value is None for value in prior_lows
+        ):
+            logger.debug(
+                "Strategy %s %s: HOLD (channel not ready: holes in prior "
+                "%d bars)", self.name, symbol, self.channel_period,
+            )
+            return None
+        channel_high = max(value for value in prior_highs if value is not None)
+        channel_low = min(value for value in prior_lows if value is not None)
+
+        ema_values = ema(closes, self.ema_period)
+        ema_last = ema_values[-1] if ema_values else None
+        if ema_last is None:
+            logger.debug(
+                "Strategy %s %s: HOLD (EMA%d not ready)",
+                self.name, symbol, self.ema_period,
+            )
+            return None
+
+        last_ts = str(last_bar.get("timestamp", ""))
+        above = price > channel_high
+        below = price < channel_low
+        if above and price > ema_last:
+            side = "buy"
+        elif below and price < ema_last:
+            side = "sell"
+        elif above or below:
+            logger.info(
+                "Donchian breakout %s %s blocked by EMA%d trend filter "
+                "(close=%.4f ema=%.4f)",
+                "buy" if above else "sell", symbol, self.ema_period,
+                price, ema_last,
+            )
+            return None
+        else:
+            logger.debug(
+                "Strategy %s %s: HOLD (inside channel %.4f..%.4f) "
+                "close=%.4f ema%d=%.4f bar=%s",
+                self.name, symbol, channel_low, channel_high, price,
+                self.ema_period, ema_last, last_ts,
+            )
+            return None
+
+        # Stop/target distances: ATR-based when enabled and available.
+        stop_pct = self.stop_loss_pct
+        take_pct = self.take_profit_pct
+        stop_source = "pct"
+        if self.atr_period > 0:
+            atr_values = atr(highs, lows, closes, self.atr_period)
+            atr_last = atr_values[-1] if atr_values else None
+            if atr_last is not None and atr_last > 0:
+                stop_pct = self.atr_stop_multiple * atr_last / price
+                take_pct = (
+                    self.atr_stop_multiple * self.reward_risk * atr_last / price
+                )
+                stop_source = "atr"
+
+        signal_id = f"{self.name}:{symbol.upper()}:{side}:{last_ts}"
+        if not self._dedup(signal_id):
+            return None
+
+        signal = self._make_signal(
+            symbol=symbol,
+            side=side,
+            price=price,
+            quantity=self.quantity,
+            stop_loss_pct=stop_pct,
+            take_profit_pct=take_pct,
+            signal_id=signal_id,
+            strength=self.strength,
+            metadata={
+                "donchian_high": channel_high,
+                "donchian_low": channel_low,
+                "ema": ema_last,
+                "trigger_bar": last_ts,
+                "stop_source": stop_source,
+            },
+        )
+        logger.info(
+            "Donchian breakout %s %s @ %.4f (channel=%.4f..%.4f ema%d=%.4f)",
+            side, symbol, price, channel_low, channel_high,
+            self.ema_period, ema_last,
         )
         return signal

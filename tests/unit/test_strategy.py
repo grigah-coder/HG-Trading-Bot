@@ -10,7 +10,10 @@ import pytest
 from trading_bot.exceptions import StrategyError
 from trading_bot.strategy.base import Signal, Strategy
 from trading_bot.strategy.indicators import atr, crossover, crossunder, ema, sma
-from trading_bot.strategy.signals import MovingAverageCrossStrategy
+from trading_bot.strategy.signals import (
+    DonchianBreakoutStrategy,
+    MovingAverageCrossStrategy,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -251,3 +254,136 @@ def test_trend_filter_blocks_the_entry_but_keeps_the_exit():
         )
         (signal,) = strategy.generate_signals({"XAUUSD": bars})
         assert (signal["side"], signal["exit_only"]) == ("sell", exit_only)
+
+
+# ---------------------------------------------------------------------------
+# Donchian breakout strategy
+# ---------------------------------------------------------------------------
+
+_DONCHIAN_EPOCH = datetime(2024, 1, 1, tzinfo=timezone.utc)
+
+
+def _ohlc_bar(index: int, close: float, high=None, low=None):
+    return {
+        "timestamp": (
+            _DONCHIAN_EPOCH + timedelta(minutes=5 * index)
+        ).isoformat(),
+        "open": close,
+        "high": close if high is None else high,
+        "low": close if low is None else low,
+        "close": close,
+        "volume": 100.0,
+        "symbol": "XAUUSD",
+        "timeframe": "5 minutes",
+    }
+
+
+def _ohlc_bars(closes, high_off: float = 0.5, low_off: float = 0.5):
+    return [
+        _ohlc_bar(i, c, c + high_off, c - low_off)
+        for i, c in enumerate(closes)
+    ]
+
+
+class TestDonchianBreakoutStrategy:
+    def _strat(self, **kwargs):
+        kwargs.setdefault("channel_period", 5)
+        kwargs.setdefault("ema_period", 10)
+        return DonchianBreakoutStrategy(**kwargs)
+
+    def _buy_bars(self):
+        closes = [100.0 + i for i in range(10)] + [115.0]
+        return {"XAUUSD": _ohlc_bars(closes)}
+
+    def test_buy_breakout_with_trend(self):
+        signals = self._strat().generate_signals(self._buy_bars())
+        assert len(signals) == 1
+        signal = signals[0]
+        assert signal["side"] == "buy"
+        assert signal["strategy_name"] == "donchian"
+        assert signal["metadata"]["donchian_high"] == pytest.approx(109.5)
+
+    def test_sell_breakout_with_trend(self):
+        closes = [109.0 - i for i in range(10)] + [85.0]
+        signals = self._strat().generate_signals({"XAUUSD": _ohlc_bars(closes)})
+        assert len(signals) == 1
+        assert signals[0]["side"] == "sell"
+        assert signals[0]["metadata"]["donchian_low"] == pytest.approx(99.5)
+
+    def test_countertrend_breakout_blocked_by_ema(self):
+        closes = [200.0 - 2 * i for i in range(25)] + [165.0]
+        bars = _ohlc_bars(closes)
+        highs = [b["high"] for b in bars]
+        channel_high = max(highs[-6:-1])
+        ema_values = ema([float(c) for c in closes], 20)
+        # Preconditions: a real up-breakout, but still below the EMA trend.
+        assert closes[-1] > channel_high
+        assert closes[-1] < ema_values[-1]
+        strat = self._strat(channel_period=5, ema_period=20)
+        assert strat.generate_signals({"XAUUSD": bars}) == []
+
+    def test_inside_channel_no_signal(self):
+        strat = self._strat()
+        assert strat.generate_signals(
+            {"XAUUSD": _ohlc_bars([100.0] * 15)}
+        ) == []
+
+    def test_insufficient_bars_no_signal(self):
+        strat = self._strat()
+        assert strat.generate_signals(
+            {"XAUUSD": _ohlc_bars([100.0, 101.0, 102.0, 103.0, 120.0])}
+        ) == []
+
+    def test_same_bar_does_not_emit_twice(self):
+        strat = self._strat()
+        bars = self._buy_bars()
+        assert len(strat.generate_signals(bars)) == 1
+        assert strat.generate_signals(bars) == []
+
+    def test_desired_side_follows_ema(self):
+        strat = self._strat()
+        rising = _ohlc_bars([100.0 + i for i in range(15)])
+        falling = _ohlc_bars([115.0 - i for i in range(15)])
+        assert strat.desired_side(rising) == "buy"
+        assert strat.desired_side(falling) == "sell"
+        assert strat.desired_side(_ohlc_bars([1.0, 2.0])) is None
+
+    def test_atr_stops_use_reward_risk_multiple(self):
+        closes = [100.0 + i for i in range(30)] + [131.0]
+        bars = _ohlc_bars(closes, high_off=1.0, low_off=1.0)
+        strat = self._strat(
+            atr_period=2, atr_stop_multiple=2.0, reward_risk=3.0,
+        )
+        (signal,) = strat.generate_signals({"XAUUSD": bars})
+        assert signal["metadata"]["stop_source"] == "atr"
+        assert signal["take_profit_pct"] / signal["stop_loss_pct"] == pytest.approx(3.0)
+
+    def test_fixed_stops_when_atr_disabled(self):
+        (signal,) = self._strat(atr_period=0).generate_signals(self._buy_bars())
+        assert signal["metadata"]["stop_source"] == "pct"
+        assert signal["stop_loss_pct"] == pytest.approx(0.012)
+        assert signal["take_profit_pct"] == pytest.approx(0.04)
+
+    def test_invalid_parameters_raise(self):
+        with pytest.raises(StrategyError):
+            DonchianBreakoutStrategy(channel_period=1)
+        with pytest.raises(StrategyError):
+            DonchianBreakoutStrategy(ema_period=1)
+        with pytest.raises(StrategyError):
+            DonchianBreakoutStrategy(atr_stop_multiple=0)
+        with pytest.raises(StrategyError):
+            DonchianBreakoutStrategy(reward_risk=0)
+
+    def test_settings_supply_atr_defaults(self):
+        from trading_bot.config.settings import Settings
+
+        strat = DonchianBreakoutStrategy(
+            settings=Settings(
+                donchian_atr_period=7,
+                donchian_stop_atr_multiple=2.5,
+                donchian_reward_risk=2.0,
+            )
+        )
+        assert strat.atr_period == 7
+        assert strat.atr_stop_multiple == pytest.approx(2.5)
+        assert strat.reward_risk == pytest.approx(2.0)

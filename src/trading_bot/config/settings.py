@@ -126,6 +126,19 @@ class Settings(BaseModel):
     # Higher-timeframe trend filter (closed bars only). Empty disables it.
     htf_timeframe: str = Field(default="")
     htf_trend_period: int = Field(default=30, ge=1)
+    # Strategy selection: "ma_cross" (dual-SMA baseline) or "donchian"
+    # (Donchian channel breakout with an EMA trend filter).
+    strategy: str = Field(default="ma_cross")
+    # Donchian breakout parameters (used when strategy="donchian"): enter
+    # on a close beyond the prior channel_period-bar high/low, only with
+    # the EMA trend (close vs the ema_period EMA). Stops are
+    # donchian_stop_atr_multiple x ATR(donchian_atr_period) with the target
+    # donchian_reward_risk times the stop distance (default 3R).
+    donchian_period: int = Field(default=20, ge=2)
+    donchian_ema_period: int = Field(default=200, ge=2)
+    donchian_atr_period: int = Field(default=14, ge=0)
+    donchian_stop_atr_multiple: float = Field(default=2.0, gt=0)
+    donchian_reward_risk: float = Field(default=3.0, gt=0)
 
     # ------------------------------------------------------------------
     # Entry filters (new entries only; exits are never filtered)
@@ -146,6 +159,17 @@ class Settings(BaseModel):
     news_events_file: str = Field(default="")
     news_blackout_before_minutes: int = Field(default=15, ge=0)
     news_blackout_after_minutes: int = Field(default=30, ge=0)
+    # Live headline sentiment (opt-in): an RSS/Atom feed is scored for
+    # gold-supportive (+1) vs gold-hostile (-1) headlines; entries running
+    # strongly against the score are blocked. Unavailable feed fails open
+    # unless news_sentiment_fail_closed is set.
+    news_sentiment_enabled: bool = Field(default=False)
+    news_feed_url: str = Field(default="")
+    news_sentiment_cache_seconds: int = Field(default=900, ge=0)
+    news_sentiment_max_items: int = Field(default=25, ge=1, le=200)
+    news_sentiment_block_threshold: float = Field(default=0.35, ge=0.0, le=1.0)
+    news_sentiment_fail_closed: bool = Field(default=False)
+    news_feed_timeout_seconds: float = Field(default=5.0, gt=0)
 
     # ------------------------------------------------------------------
     # Risk controls
@@ -207,6 +231,10 @@ class Settings(BaseModel):
     # Minimum minutes between identical TRADE BLOCKED messages (same symbol,
     # side and reason), so a persistent rejection cannot spam the chat.
     telegram_risk_rejection_cooldown_minutes: int = Field(default=30, ge=0)
+    # Language for Telegram messages only: "en" or "ar" (Arabic).
+    # Terminal/log output always stays in English so one-line log layouts
+    # are never garbled by right-to-left text.
+    bot_language: str = Field(default="en")
     # Local time (HH:MM) of the daily summary; empty turns it off.
     daily_summary_time: str = Field(default="22:00")
 
@@ -245,6 +273,24 @@ class Settings(BaseModel):
         if not value.strip():
             return ""
         return cls._parse_hhmm("DAILY_SUMMARY_TIME", value)
+
+    @field_validator("strategy")
+    @classmethod
+    def _validate_strategy(cls, value: str) -> str:
+        normalized = str(value).strip().lower()
+        if normalized not in {"ma_cross", "donchian"}:
+            raise ValueError("STRATEGY must be 'ma_cross' or 'donchian'")
+        return normalized
+
+    @field_validator("bot_language")
+    @classmethod
+    def _validate_bot_language(cls, value: str) -> str:
+        normalized = str(value).strip().lower()
+        if normalized.startswith("ar"):
+            return "ar"
+        if normalized.startswith("en"):
+            return "en"
+        raise ValueError("BOT_LANGUAGE must be 'en' or 'ar'")
 
     @staticmethod
     def _parse_hhmm(name: str, value: str) -> str:
@@ -366,6 +412,14 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         atr_take_profit_multiple=float(os.getenv("ATR_TAKE_PROFIT_MULTIPLE", "3.0")),
         htf_timeframe=os.getenv("HTF_TIMEFRAME", "").strip(),
         htf_trend_period=int(os.getenv("HTF_TREND_PERIOD", "30")),
+        strategy=os.getenv("STRATEGY", "ma_cross").strip().lower() or "ma_cross",
+        donchian_period=int(os.getenv("DONCHIAN_PERIOD", "20")),
+        donchian_ema_period=int(os.getenv("DONCHIAN_EMA_PERIOD", "200")),
+        donchian_atr_period=int(os.getenv("DONCHIAN_ATR_PERIOD", "14")),
+        donchian_stop_atr_multiple=float(
+            os.getenv("DONCHIAN_STOP_ATR_MULTIPLE", "2.0")
+        ),
+        donchian_reward_risk=float(os.getenv("DONCHIAN_REWARD_RISK", "3.0")),
         time_filter_enabled=os.getenv("TIME_FILTER_ENABLED", "true").strip().lower() in {
             "1", "true", "yes", "y", "on",
         },
@@ -377,6 +431,21 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         news_events_file=os.getenv("NEWS_EVENTS_FILE", "").strip(),
         news_blackout_before_minutes=int(os.getenv("NEWS_BLACKOUT_BEFORE_MINUTES", "15")),
         news_blackout_after_minutes=int(os.getenv("NEWS_BLACKOUT_AFTER_MINUTES", "30")),
+        news_sentiment_enabled=_env_bool("NEWS_SENTIMENT_ENABLED", False),
+        news_feed_url=os.getenv("NEWS_FEED_URL", "").strip(),
+        news_sentiment_cache_seconds=int(
+            os.getenv("NEWS_SENTIMENT_CACHE_SECONDS", "900")
+        ),
+        news_sentiment_max_items=int(os.getenv("NEWS_SENTIMENT_MAX_ITEMS", "25")),
+        news_sentiment_block_threshold=float(
+            os.getenv("NEWS_SENTIMENT_BLOCK_THRESHOLD", "0.35")
+        ),
+        news_sentiment_fail_closed=_env_bool(
+            "NEWS_SENTIMENT_FAIL_CLOSED", False
+        ),
+        news_feed_timeout_seconds=float(
+            os.getenv("NEWS_FEED_TIMEOUT_SECONDS", "5.0")
+        ),
         position_size_pct=float(os.getenv("POSITION_SIZE_PCT", "1.0")),
         max_position_notional=float(os.getenv("MAX_POSITION_NOTIONAL", "0")),
         max_portfolio_risk_pct=float(os.getenv("MAX_PORTFOLIO_RISK_PCT", "0.0025")),
@@ -417,6 +486,7 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
             os.getenv("TELEGRAM_RISK_REJECTION_COOLDOWN_MINUTES", "30"),
         ),
         daily_summary_time=os.getenv("DAILY_SUMMARY_TIME", "22:00"),
+        bot_language=os.getenv("BOT_LANGUAGE", "en").strip().lower() or "en",
         risk_state_file=os.getenv("RISK_STATE_FILE", "logs/risk_state.json"),
         pending_exits_file=os.getenv("PENDING_EXITS_FILE", "logs/pending_exits.json"),
         telegram_state_file=os.getenv(

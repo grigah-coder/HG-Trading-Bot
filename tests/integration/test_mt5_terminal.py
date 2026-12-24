@@ -454,3 +454,31 @@ def test_exit_only_signal_closes_without_opening_the_other_side(bot, terminal):
     summary = bot.step(CROSS_DOWN)
     assert summary["exits"] == 1
     assert terminal.positions == []
+
+
+def test_news_sentiment_refuses_the_entry_but_keeps_the_exit(bot, terminal):
+    """Headlines veto the new side of a flip, never the close of the old one."""
+    class Bullish:
+        def score(self):
+            return 0.9
+
+    bot.buy()
+    bot.engine.news_sentiment_provider = Bullish()
+    terminal.bid = 3640.0
+    summary = bot.step(CROSS_DOWN)
+    assert (summary["exits"], summary["entries_blocked"]) == (1, 1)
+    assert terminal.positions == []
+
+
+def test_news_sentiment_keeps_a_waiting_exit(bot, terminal):
+    """An exit queued by a position review is not an entry to veto."""
+    class Bullish:
+        def score(self):
+            return 0.9
+
+    bot.buy()
+    bot.engine.news_sentiment_provider = Bullish()
+    bot.engine._add_pending_exit("XAUUSD", "sell")
+    summary = bot.step(FLAT)
+    assert (summary["exits"], summary["entries_blocked"]) == (1, 0)
+    assert terminal.positions == []

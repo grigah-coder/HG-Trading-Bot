@@ -182,3 +182,25 @@ def test_account_too_small_to_trade_is_explained(capsys):
     assert report["trade_count"] == 0
     assert "raise --capital" in report["warning"]
     assert "WARNING" in capsys.readouterr().err
+
+
+def test_parser_strategy_defaults():
+    args = research._parse_args(["--data", "data/x.csv"])
+    assert args.strategy == "ma_cross"
+    assert args.donchian_period == 20
+    assert args.donchian_ema_period == 200
+    assert args.donchian_reward_risk == 3.0
+
+
+def test_donchian_run_once_trades_on_trend():
+    report = _run(
+        _bars(2500, seed=7),
+        strategy_name="donchian",
+        donchian_period=20,
+        donchian_ema_period=200,
+        donchian_atr_period=14,
+        donchian_stop_atr_multiple=2.0,
+        donchian_reward_risk=3.0,
+    )
+    assert report["trade_count"] > 0
+    assert all(t["side"] in {"buy", "sell"} for t in report["trades"])

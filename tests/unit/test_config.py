@@ -188,3 +188,56 @@ def test_log_file_default_matches_env_example():
     repo = Path(__file__).resolve().parents[2]
     env_example = (repo / ".env.example").read_text(encoding="utf-8")
     assert f"LOG_FILE={Settings().log_file}" in env_example
+
+def test_strategy_and_language_defaults():
+    settings = Settings()
+    assert settings.strategy == "ma_cross"
+    assert settings.bot_language == "en"
+    assert settings.donchian_period == 20
+    assert settings.donchian_ema_period == 200
+    assert settings.donchian_atr_period == 14
+    assert settings.donchian_reward_risk == 3.0
+
+
+def test_invalid_strategy_rejected():
+    with pytest.raises(ValueError, match="STRATEGY"):
+        Settings(strategy="magic")
+
+
+def test_invalid_bot_language_rejected():
+    with pytest.raises(ValueError, match="BOT_LANGUAGE"):
+        Settings(bot_language="fr")
+
+
+def test_bot_language_normalizes_arabic_variants():
+    assert Settings(bot_language="AR").bot_language == "ar"
+    assert Settings(bot_language="ar-MA").bot_language == "ar"
+    assert Settings(bot_language="EN").bot_language == "en"
+
+
+def test_strategy_env_loading(monkeypatch):
+    monkeypatch.setenv("STRATEGY", "donchian")
+    monkeypatch.setenv("BOT_LANGUAGE", "ar")
+    monkeypatch.setenv("DONCHIAN_PERIOD", "33")
+    monkeypatch.setenv("DONCHIAN_EMA_PERIOD", "150")
+    settings = load_settings()
+    assert settings.strategy == "donchian"
+    assert settings.bot_language == "ar"
+    assert settings.donchian_period == 33
+    assert settings.donchian_ema_period == 150
+
+
+def test_load_settings_reads_news_sentiment_env(monkeypatch):
+    monkeypatch.setenv("NEWS_SENTIMENT_ENABLED", "true")
+    monkeypatch.setenv("NEWS_FEED_URL", "https://example.invalid/feed.xml")
+    monkeypatch.setenv("NEWS_SENTIMENT_BLOCK_THRESHOLD", "0.5")
+    monkeypatch.setenv("NEWS_SENTIMENT_FAIL_CLOSED", "true")
+    monkeypatch.setenv("NEWS_SENTIMENT_CACHE_SECONDS", "120")
+    monkeypatch.setenv("NEWS_SENTIMENT_MAX_ITEMS", "10")
+    settings = load_settings()
+    assert settings.news_sentiment_enabled is True
+    assert settings.news_feed_url == "https://example.invalid/feed.xml"
+    assert settings.news_sentiment_block_threshold == 0.5
+    assert settings.news_sentiment_fail_closed is True
+    assert settings.news_sentiment_cache_seconds == 120
+    assert settings.news_sentiment_max_items == 10

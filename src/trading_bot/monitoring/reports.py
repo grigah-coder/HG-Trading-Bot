@@ -56,6 +56,21 @@ _RETCODE_TEXT = {
     10036: "position already closed",
 }
 
+_RETCODE_TEXT_AR = {
+    10004: "تغيّر السعر",
+    10006: "رفض الوسيط الطلب",
+    10014: "حجم غير صالح",
+    10016: "وقف خسارة/هدف غير صالح",
+    10017: "التداول معطّل على هذا الحساب",
+    10018: "السوق مغلق",
+    10019: "رصيد غير كافٍ",
+    10021: "لا توجد أسعار",
+    10026: "التداول الآلي معطّل من الوسيط",
+    10027: "شغّل زر 'Algo Trading' في منصة MT5",
+    10030: "وضع تنفيذ غير مدعوم",
+    10036: "المركز أُغلق مسبقًا",
+}
+
 # Broker deal close reasons (as normalized by the MT5 adapter) -> label.
 # Anything unrecognized stays "Unknown": never guess why a position closed.
 _REASON_LABELS = (
@@ -68,10 +83,25 @@ _REASON_LABELS = (
     ("expert", "Signal exit"),
 )
 
+_REASON_LABELS_AR = (
+    ("stop-loss", "وقف الخسارة"),
+    ("take-profit", "جني الأرباح"),
+    ("by hand", "يدوي"),
+    ("sell signal", "خروج حسب الإشارة"),
+    ("buy signal", "خروج حسب الإشارة"),
+    ("margin", "إيقاف إجباري من الوسيط"),
+    ("expert", "خروج حسب الإشارة"),
+)
 
-def _close_reason_label(deal: Dict[str, Any]) -> str:
-    """Human label for a closing deal's reason; ``Unknown`` when unsure."""
+
+def _close_reason_label(deal: Dict[str, Any], language: str = "en") -> str:
+    """Human label for a closing deal's reason; unknown when unsure."""
     raw = str(deal.get("reason") or "").strip().lower()
+    if language == "ar":
+        for needle, label in _REASON_LABELS_AR:
+            if needle in raw:
+                return label
+        return "غير معروف"
     for needle, label in _REASON_LABELS:
         if needle in raw:
             return label
@@ -157,12 +187,21 @@ class Reporter:
         database: Any = None,
         risk: Any = None,
         clock: Optional[Callable[[], datetime]] = None,
+        language: Optional[str] = None,
     ) -> None:
         self.settings = settings
         self.monitoring = monitoring
         self.broker = broker
         self.database = database
         self.risk = risk
+        language_text = str(
+            language or getattr(settings, "bot_language", "en") or "en"
+        ).strip().lower()
+        self.language = "ar" if language_text.startswith("ar") else "en"
+        # (english, arabic) renderings recorded by _t while a report is
+        # built. Terminal/log output is always English; the Arabic twin
+        # is passed to the monitor as Telegram-only text (see _send).
+        self._i18n_pairs: List[Tuple[str, str]] = []
         # An aware datetime in local time.
         self._now = clock or (lambda: datetime.now(timezone.utc).astimezone())
         self._currency = "USD"
@@ -187,11 +226,24 @@ class Reporter:
     def _flag(self, name: str, default: bool) -> bool:
         return bool(getattr(self.settings, name, default))
 
+    def _t(self, en: str, ar: str) -> str:
+        """Return the English wording; record the Arabic twin for Telegram.
+
+        Local terminal/log output is always English (Arabic right-to-left
+        text garbles the one-line log layout). When BOT_LANGUAGE=ar,
+        _send rebuilds the Arabic version from the recorded pairs and
+        passes it to the monitor as the Telegram-only text.
+        """
+        if en != ar:
+            self._i18n_pairs.append((en, ar))
+        return en
+
     def _report(self, lines: List[str], level: str, enabled: bool = True) -> None:
         """Send via monitoring when enabled; otherwise only log locally."""
         if enabled:
             self._send(lines, level)
         else:
+            self._i18n_pairs = []
             logger.info("Not sent (disabled in settings): %s", lines[0] if lines else "")
 
     # ------------------------------------------------------------------
@@ -200,8 +252,14 @@ class Reporter:
     @_never_raise
     def started(self) -> None:
         lines = [
-            f"HG Trading Bot started (v{__version__})",
-            "Mode: DEMO (paper trading only — live trading is disabled)",
+            self._t(
+                f"HG Trading Bot started (v{__version__})",
+                f"بدأ بوت HG للتداول (الإصدار {__version__})",
+            ),
+            self._t(
+                "Mode: DEMO (paper trading only — live trading is disabled)",
+                "الوضع: تجريبي DEMO (تداول افتراضي فقط — التداول الحقيقي معطّل)",
+            ),
         ]
         account = None
         try:
@@ -213,44 +271,64 @@ class Reporter:
         )
         if masked:
             server = str((account or {}).get("server") or "").strip()
-            lines.append(
-                f"MT5 account: {masked}" + (f" on {server}" if server else "")
-            )
+            lines.append(self._t(
+                f"MT5 account: {masked}" + (f" on {server}" if server else ""),
+                f"حساب MT5: {masked}" + (f" على {server}" if server else ""),
+            ))
         timeframe = str(
             getattr(self.settings, "indicator_timeframe", "") or ""
         ).strip()
         watched = ", ".join(self.settings.watchlist)
-        lines.append(
-            f"Watching: {watched}" + (f" ({timeframe})" if timeframe else "")
-        )
+        lines.append(self._t(
+            f"Watching: {watched}" + (f" ({timeframe})" if timeframe else ""),
+            f"المراقبة: {watched}" + (f" ({timeframe})" if timeframe else ""),
+        ))
         lines += self._account_lines(account)
         try:
             positions = self.broker.get_positions() if self.broker else []
         except Exception:  # noqa: BLE001
             positions = []
-        lines.append(f"Open positions: {len(positions)}")
+        lines.append(self._t(
+            f"Open positions: {len(positions)}",
+            f"المراكز المفتوحة: {len(positions)}",
+        ))
         if positions:
             lines += self._position_lines(positions)
         if self.settings.daily_summary_time:
-            lines.append(f"Daily summary at {self.settings.daily_summary_time}")
+            lines.append(self._t(
+                f"Daily summary at {self.settings.daily_summary_time}",
+                f"ملخص اليوم الساعة {self.settings.daily_summary_time}",
+            ))
         self._send(lines, "info")
 
     @_never_raise
     def stopped(self) -> None:
         lines = [
-            f"HG Trading Bot stopped (v{__version__})",
-            "Mode: DEMO (paper trading only — live trading is disabled)",
+            self._t(
+                f"HG Trading Bot stopped (v{__version__})",
+                f"توقف بوت HG للتداول (الإصدار {__version__})",
+            ),
+            self._t(
+                "Mode: DEMO (paper trading only — live trading is disabled)",
+                "الوضع: تجريبي DEMO (تداول افتراضي فقط — التداول الحقيقي معطّل)",
+            ),
         ]
         try:
             count = len(self.broker.get_positions())
         except Exception:  # noqa: BLE001 - MT5 may already be gone
-            lines.append("Could not check for open positions; look in MT5.")
+            lines.append(self._t(
+                "Could not check for open positions; look in MT5.",
+                "تعذّر التحقق من المراكز المفتوحة؛ راجع منصة MT5.",
+            ))
         else:
-            lines.append(
+            lines.append(self._t(
                 f"Still open in MT5: {count}. The stop-loss and take-profit stay "
                 "active, but the bot cannot sell on a signal while it is off."
-                if count else "No open positions."
-            )
+                if count else "No open positions.",
+                f"ما زال مفتوحًا في MT5: {count}. أوامر وقف الخسارة وجني الأرباح "
+                "تبقى نشطة، لكن البوت لا يستطيع البيع حسب إشارة وهو مطفأ."
+                if count else "لا توجد مراكز مفتوحة.",
+            ))
         self._send(lines, "info")
 
     # ------------------------------------------------------------------
@@ -296,14 +374,23 @@ class Reporter:
             return
         self._opened_reported.add(deal["position_id"])
         is_long = deal.get("side") == "buy"
-        direction = (
-            "BUY (long)" if is_long else "SELL (short)"
-        )
+        direction_en = "BUY (long)" if is_long else "SELL (short)"
+        direction_ar = "شراء (طويل)" if is_long else "بيع (قصير)"
+        emoji = "🟢" if is_long else "🔴"
         lines = [
-            f"{'🟢' if is_long else '🔴'} TRADE OPENED — {deal['symbol']}",
-            f"Side: {direction}",
-            f"Volume: {deal['quantity']:.2f} lots",
-            f"Entry: {deal['price']:,.2f}",
+            self._t(
+                f"{emoji} TRADE OPENED — {deal['symbol']}",
+                f"{emoji} تم فتح صفقة — {deal['symbol']}",
+            ),
+            self._t(f"Side: {direction_en}", f"الاتجاه: {direction_ar}"),
+            self._t(
+                f"Volume: {deal['quantity']:.2f} lots",
+                f"الحجم: {deal['quantity']:.2f} لوت",
+            ),
+            self._t(
+                f"Entry: {deal['price']:,.2f}",
+                f"سعر الدخول: {deal['price']:,.2f}",
+            ),
         ]
         position = self._find_position(deal["position_id"])
         if position:
@@ -312,22 +399,31 @@ class Reporter:
                     deal["symbol"]).value_per_lot
             except Exception:  # noqa: BLE001
                 value = 0.0
-            for label, level in (
-                ("Stop-loss", position.get("sl") or 0),
-                ("Take-profit", position.get("tp") or 0),
+            for label_en, label_ar, level in (
+                ("Stop-loss", "وقف الخسارة", position.get("sl") or 0),
+                ("Take-profit", "جني الأرباح", position.get("tp") or 0),
             ):
+                label = self._t(label_en, label_ar)
                 if level and value:
                     sign = 1.0 if is_long else -1.0
                     result = sign * (level - deal["price"]) * deal["quantity"] * value
-                    lines.append(f"{label}: {level:,.2f} (about {self._signed(result)})")
+                    lines.append(self._t(
+                        f"{label_en}: {level:,.2f} (about {self._signed(result)})",
+                        f"{label_ar}: {level:,.2f} (حوالي {self._signed(result)})",
+                    ))
                 elif level:
                     lines.append(f"{label}: {level:,.2f}")
                 else:
-                    lines.append(f"{label}: NOT SET")
+                    lines.append(self._t(
+                        f"{label_en}: NOT SET", f"{label_ar}: غير مضبوط",
+                    ))
         lines += [
-            f"Ticket: {deal['position_id']}",
+            self._t(
+                f"Ticket: {deal['position_id']}",
+                f"رقم الصفقة: {deal['position_id']}",
+            ),
             self._when(deal["time"]),
-            "Mode: DEMO",
+            self._t("Mode: DEMO", "الوضع: DEMO"),
         ]
         protected = position is None or bool(
             position.get("sl") and position.get("tp"))
@@ -354,44 +450,93 @@ class Reporter:
         remaining = self._find_position(pid)
         is_partial = remaining is not None
         entry_price, entry_time = self._entry_info.get(pid, (None, None))
-        original = "BUY" if deal.get("side") == "sell" else "SELL"
-        header = (
+        original_en = "BUY" if deal.get("side") == "sell" else "SELL"
+        original_ar = "شراء" if original_en == "BUY" else "بيع"
+        header_en = (
             "🟡 TRADE PARTIALLY CLOSED" if is_partial else "⚪ TRADE CLOSED"
         )
-        lines = [f"{header} — {deal['symbol']}", f"Original side: {original}"]
+        header_ar = (
+            "🟡 أُغلق جزء من الصفقة" if is_partial else "⚪ أُغلقت الصفقة"
+        )
+        lines = [
+            self._t(
+                f"{header_en} — {deal['symbol']}",
+                f"{header_ar} — {deal['symbol']}",
+            ),
+            self._t(
+                f"Original side: {original_en}",
+                f"الاتجاه الأصلي: {original_ar}",
+            ),
+        ]
         if entry_price:
-            lines.append(f"Entry: {entry_price:,.2f}")
-        lines.append(f"Exit: {deal['price']:,.2f}")
-        lines.append(f"Volume closed: {deal['quantity']:.2f} lots")
+            lines.append(self._t(
+                f"Entry: {entry_price:,.2f}",
+                f"سعر الدخول: {entry_price:,.2f}",
+            ))
+        lines.append(self._t(
+            f"Exit: {deal['price']:,.2f}",
+            f"سعر الخروج: {deal['price']:,.2f}",
+        ))
+        lines.append(self._t(
+            f"Volume closed: {deal['quantity']:.2f} lots",
+            f"الحجم المغلق: {deal['quantity']:.2f} لوت",
+        ))
         if remaining is not None:
             left = float(remaining.get("qty") or 0)
-            lines.append(f"Still open: {left:.2f} lots")
+            lines.append(self._t(
+                f"Still open: {left:.2f} lots",
+                f"ما زال مفتوحًا: {left:.2f} لوت",
+            ))
         has_parts = any(
             field in deal for field in ("profit", "commission", "swap", "fee")
         )
         if has_parts:
-            lines.append(f"Gross P/L: {self._signed(totals['profit'])}")
-            lines.append(f"Commission: {self._signed(totals['commission'])}")
-            lines.append(f"Swap: {self._signed(totals['swap'])}")
+            lines.append(self._t(
+                f"Gross P/L: {self._signed(totals['profit'])}",
+                f"الربح/الخسارة الإجمالي: {self._signed(totals['profit'])}",
+            ))
+            lines.append(self._t(
+                f"Commission: {self._signed(totals['commission'])}",
+                f"العمولة: {self._signed(totals['commission'])}",
+            ))
+            lines.append(self._t(
+                f"Swap: {self._signed(totals['swap'])}",
+                f"السواب: {self._signed(totals['swap'])}",
+            ))
             if totals["fee"]:
-                lines.append(f"Fee: {self._signed(totals['fee'])}")
-        net_label = (
-            "Realized P/L so far" if is_partial else "Realized P/L"
+                lines.append(self._t(
+                    f"Fee: {self._signed(totals['fee'])}",
+                    f"الرسوم: {self._signed(totals['fee'])}",
+                ))
+        net_label_en = "Realized P/L so far" if is_partial else "Realized P/L"
+        net_label_ar = (
+            "الربح/الخسارة المحقق حتى الآن" if is_partial
+            else "الربح/الخسارة المحقق"
         )
-        lines.append(f"{net_label}: {self._signed(totals['net'])}")
+        lines.append(self._t(
+            f"{net_label_en}: {self._signed(totals['net'])}",
+            f"{net_label_ar}: {self._signed(totals['net'])}",
+        ))
         if is_partial and totals["quantity"]:
-            lines.append(
-                f"Closed so far: {totals['quantity']:.2f} lots")
-        lines.append(f"Reason: {_close_reason_label(deal)}")
-        lines.append(f"Ticket: {pid}")
+            lines.append(self._t(
+                f"Closed so far: {totals['quantity']:.2f} lots",
+                f"المغلق حتى الآن: {totals['quantity']:.2f} لوت",
+            ))
+        lines.append(self._t(
+            f"Reason: {_close_reason_label(deal)}",
+            f"السبب: {_close_reason_label(deal, 'ar')}",
+        ))
+        lines.append(self._t(f"Ticket: {pid}", f"رقم الصفقة: {pid}"))
         if entry_time is not None and deal.get("time") is not None:
             try:
-                lines.append(
-                    f"Duration: {_duration_text(deal['time'] - entry_time)}")
+                lines.append(self._t(
+                    f"Duration: {_duration_text(deal['time'] - entry_time)}",
+                    f"المدة: {_duration_text(deal['time'] - entry_time)}",
+                ))
             except TypeError:
                 pass
         lines.append(self._when(deal["time"]))
-        lines.append("Mode: DEMO")
+        lines.append(self._t("Mode: DEMO", "الوضع: DEMO"))
         enabled = self._flag("telegram_notify_trades", True)
         self._report(lines, "info", enabled)
         if not is_partial:
@@ -406,37 +551,59 @@ class Reporter:
     def signal_detected(self, signal: Dict[str, Any]) -> None:
         """Report a strategy signal. This is NOT an executed trade."""
         side = str(signal.get("side", "buy")).strip().lower()
-        direction = "BUY" if side == "buy" else "SELL"
+        direction_en = "BUY" if side == "buy" else "SELL"
+        direction_ar = "شراء" if side == "buy" else "بيع"
         lines = [
-            f"📊 SIGNAL — {signal.get('symbol', '')}",
-            f"Direction: {direction}",
+            self._t(
+                f"📊 SIGNAL — {signal.get('symbol', '')}",
+                f"📊 إشارة — {signal.get('symbol', '')}",
+            ),
+            self._t(
+                f"Direction: {direction_en}", f"الاتجاه: {direction_ar}",
+            ),
         ]
         timeframe = str(
             getattr(self.settings, "indicator_timeframe", "") or ""
         ).strip()
         if timeframe:
-            lines.append(f"Timeframe: {timeframe}")
+            lines.append(self._t(
+                f"Timeframe: {timeframe}", f"الإطار الزمني: {timeframe}",
+            ))
         price = signal.get("price")
         if price:
             try:
-                lines.append(f"Price: {float(price):,.2f}")
+                lines.append(self._t(
+                    f"Price: {float(price):,.2f}",
+                    f"السعر: {float(price):,.2f}",
+                ))
             except (TypeError, ValueError):
                 pass
         metadata = signal.get("metadata") or {}
-        for label, key in (("Fast MA", "fast"), ("Slow MA", "slow")):
+        for label_en, label_ar, key in (
+            ("Fast MA", "المتوسط السريع", "fast"),
+            ("Slow MA", "المتوسط البطيء", "slow"),
+        ):
             value = metadata.get(key)
             if value is not None:
                 try:
-                    lines.append(f"{label}: {float(value):,.2f}")
+                    lines.append(self._t(
+                        f"{label_en}: {float(value):,.2f}",
+                        f"{label_ar}: {float(value):,.2f}",
+                    ))
                 except (TypeError, ValueError):
                     pass
         bar_time = metadata.get("trigger_bar") or signal.get("timestamp")
         if bar_time:
-            lines.append(f"Bar time: {bar_time}")
+            lines.append(self._t(
+                f"Bar time: {bar_time}", f"وقت الشمعة: {bar_time}",
+            ))
         lines += [
-            "Status: SIGNAL only — not an executed trade; "
-            "awaiting risk checks",
-            "Mode: DEMO",
+            self._t(
+                "Status: SIGNAL only — not an executed trade; "
+                "awaiting risk checks",
+                "الحالة: إشارة فقط — ليست صفقة منفذة؛ بانتظار فحوصات المخاطر",
+            ),
+            self._t("Mode: DEMO", "الوضع: DEMO"),
         ]
         enabled = self._flag("telegram_notify_signals", True)
         self._report(lines, "info", enabled)
@@ -466,13 +633,17 @@ class Reporter:
             )
             return
         self._blocked_sent[key] = now
-        verb = "BUY" if str(side).strip().lower() == "buy" else "SELL"
+        verb_en = "BUY" if str(side).strip().lower() == "buy" else "SELL"
+        verb_ar = "شراء" if verb_en == "BUY" else "بيع"
         self._send([
-            f"⚠️ TRADE BLOCKED — {symbol}",
-            f"Signal: {verb}",
-            f"Reason: {reason}",
-            "No order was sent.",
-            "Mode: DEMO",
+            self._t(
+                f"⚠️ TRADE BLOCKED — {symbol}",
+                f"⚠️ تم حظر الصفقة — {symbol}",
+            ),
+            self._t(f"Signal: {verb_en}", f"إشارة: {verb_ar}"),
+            self._t(f"Reason: {reason}", f"السبب: {reason}"),
+            self._t("No order was sent.", "لم يُرسل أي أمر."),
+            self._t("Mode: DEMO", "الوضع: DEMO"),
         ], "warning")
 
     @_never_raise
@@ -486,19 +657,28 @@ class Reporter:
         comment: str = "",
     ) -> None:
         """Report an order MT5 rejected or that could not be confirmed."""
-        verb = "BUY" if str(side or "buy").strip().lower() == "buy" else "SELL"
+        verb_en = "BUY" if str(side or "buy").strip().lower() == "buy" else "SELL"
+        verb_ar = "شراء" if verb_en == "BUY" else "بيع"
         lines = [
-            f"❌ ORDER FAILED — {symbol}",
-            f"Side: {verb}",
+            self._t(
+                f"❌ ORDER FAILED — {symbol}",
+                f"❌ فشل الأمر — {symbol}",
+            ),
+            self._t(f"Side: {verb_en}", f"الاتجاه: {verb_ar}"),
         ]
         if retcode is not None:
-            text = _RETCODE_TEXT.get(int(retcode)) or comment or ""
-            lines.append(
-                f"MT5 retcode: {int(retcode)}" + (f" ({text})" if text else "")
-            )
+            en_text = _RETCODE_TEXT.get(int(retcode)) or comment or ""
+            ar_text = _RETCODE_TEXT_AR.get(int(retcode)) or en_text
+            lines.append(self._t(
+                f"MT5 retcode: {int(retcode)}" + (f" ({en_text})" if en_text else ""),
+                f"رمز MT5: {int(retcode)}" + (f" ({ar_text})" if ar_text else ""),
+            ))
         if reason:
-            lines.append(f"Detail: {reason}")
-        lines += ["No position was opened.", "Mode: DEMO"]
+            lines.append(self._t(f"Detail: {reason}", f"التفاصيل: {reason}"))
+        lines += [
+            self._t("No position was opened.", "لم تُفتح أي صفقة."),
+            self._t("Mode: DEMO", "الوضع: DEMO"),
+        ]
         enabled = self._flag("telegram_notify_order_failures", True)
         self._report(lines, "error", enabled)
 
@@ -517,10 +697,16 @@ class Reporter:
         if ticket in self._failed_exits:
             return
         self._failed_exits.add(ticket)
-        verb = "BUY" if str(side).lower() == "buy" else "SELL"
+        verb_en = "BUY" if str(side).lower() == "buy" else "SELL"
+        verb_ar = "شراء" if verb_en == "BUY" else "بيع"
         lines = [
-            f"{verb} {symbol} FAILED; the position is still open",
-            reason, "The bot keeps retrying.", "Mode: DEMO",
+            self._t(
+                f"{verb_en} {symbol} FAILED; the position is still open",
+                f"فشل {verb_ar} {symbol}؛ المركز ما زال مفتوحًا",
+            ),
+            reason,
+            self._t("The bot keeps retrying.", "البوت يواصل المحاولة."),
+            self._t("Mode: DEMO", "الوضع: DEMO"),
         ]
         enabled = self._flag("telegram_notify_order_failures", True)
         self._report(lines, "error", enabled)
@@ -542,14 +728,19 @@ class Reporter:
     @_never_raise
     def paused(self, cause: str) -> None:
         self._send([
-            "New buys are paused",
-            f"Reason: {cause}",
-            "Open positions can still be closed.",
+            self._t("New buys are paused", "شراء جديد متوقف مؤقتًا"),
+            self._t(f"Reason: {cause}", f"السبب: {cause}"),
+            self._t(
+                "Open positions can still be closed.",
+                "يمكن إغلاق المراكز المفتوحة.",
+            ),
         ], "critical")
 
     @_never_raise
     def resumed(self) -> None:
-        self._send(["New buys are allowed again"], "info")
+        self._send([self._t(
+            "New buys are allowed again", "الشراء الجديد مسموح مرة أخرى",
+        )], "info")
 
     @_never_raise
     def status(self, errors: List[str]) -> None:
@@ -558,9 +749,13 @@ class Reporter:
         if not errors:
             if self._problem_reported and self._problem_since:
                 self._send([
-                    "Working again",
-                    f"The problem lasted from {self._clock_text(self._problem_since)} "
-                    f"to {self._clock_text(now)}.",
+                    self._t("Working again", "عاد البوت للعمل"),
+                    self._t(
+                        f"The problem lasted from {self._clock_text(self._problem_since)} "
+                        f"to {self._clock_text(now)}.",
+                        f"استمر المشكل من {self._clock_text(self._problem_since)} "
+                        f"إلى {self._clock_text(now)}.",
+                    ),
                 ], "info")
             self._problem_since, self._problem_reported = None, False
             return
@@ -573,16 +768,31 @@ class Reporter:
         if self._problem_reported or lasted < (_STALE_AFTER if stale else _PROBLEM_AFTER):
             return
         self._problem_reported = True
-        lines = [f"Problem since {self._clock_text(self._problem_since)}"]
+        lines = [self._t(
+            f"Problem since {self._clock_text(self._problem_since)}",
+            f"مشكل منذ {self._clock_text(self._problem_since)}",
+        )]
         if stale:
             lines += [
-                "MT5 is sending no new prices, so the bot is not trading.",
-                "Normal on a market holiday; otherwise check MT5 and the internet.",
+                self._t(
+                    "MT5 is sending no new prices, so the bot is not trading.",
+                    "منصة MT5 لا ترسل أسعارًا جديدة، لذلك البوت لا يتداول.",
+                ),
+                self._t(
+                    "Normal on a market holiday; otherwise check MT5 and the internet.",
+                    "هذا طبيعي أثناء عطلة السوق؛ وإلا تحقق من MT5 والإنترنت.",
+                ),
             ]
         elif "broker not connected" in errors:
             lines += [
-                "MT5 is not connected, so the bot is not trading.",
-                "Check that MT5 is open, logged in and online.",
+                self._t(
+                    "MT5 is not connected, so the bot is not trading.",
+                    "MT5 غير متصل، لذلك البوت لا يتداول.",
+                ),
+                self._t(
+                    "Check that MT5 is open, logged in and online.",
+                    "تحقق من أن MT5 مفتوح ومسجّل الدخول ومتصل بالإنترنت.",
+                ),
             ]
         else:
             lines += errors
@@ -595,27 +805,63 @@ class Reporter:
         """Format a heartbeat from an engine snapshot (truthful state)."""
         ok = bool(snapshot.get("ok", True))
         lines = [
-            f"HEARTBEAT — {'OK' if ok else 'DEGRADED'}",
-            f"MT5: {'connected' if snapshot.get('mt5_connected') else 'NOT connected'}",
-            f"Market data: {'fresh' if snapshot.get('data_fresh') else 'STALE'}",
+            self._t(
+                f"HEARTBEAT — {'OK' if ok else 'DEGRADED'}",
+                "نبض البوت — سليم" if ok else "نبض البوت — متدهور",
+            ),
+            self._t(
+                f"MT5: {'connected' if snapshot.get('mt5_connected') else 'NOT connected'}",
+                "MT5: متصل" if snapshot.get("mt5_connected") else "MT5: غير متصل",
+            ),
+            self._t(
+                f"Market data: {'fresh' if snapshot.get('data_fresh') else 'STALE'}",
+                "بيانات السوق: جديدة" if snapshot.get("data_fresh")
+                else "بيانات السوق: قديمة (لا توجد أسعار حديثة)",
+            ),
         ]
         if snapshot.get("symbol"):
-            lines.append(f"Symbol: {snapshot['symbol']}")
+            lines.append(self._t(
+                f"Symbol: {snapshot['symbol']}",
+                f"الرمز: {snapshot['symbol']}",
+            ))
         if snapshot.get("timeframe"):
-            lines.append(f"Timeframe: {snapshot['timeframe']}")
+            lines.append(self._t(
+                f"Timeframe: {snapshot['timeframe']}",
+                f"الإطار الزمني: {snapshot['timeframe']}",
+            ))
         lines += [
-            f"Last bar: {snapshot.get('last_bar') or 'unknown'}",
-            f"Last strategy evaluation: "
-            f"{snapshot.get('last_evaluation') or 'unknown'}",
-            f"Last signal: {snapshot.get('last_signal') or 'none'}",
-            f"Open positions: {snapshot.get('open_positions', 'unknown')}",
-            f"Last order attempt: {snapshot.get('last_order_attempt') or 'none'}",
+            self._t(
+                f"Last bar: {snapshot.get('last_bar') or 'unknown'}",
+                f"آخر شمعة: {snapshot.get('last_bar') or 'غير معروف'}",
+            ),
+            self._t(
+                f"Last strategy evaluation: {snapshot.get('last_evaluation') or 'unknown'}",
+                f"آخر تقييم للاستراتيجية: {snapshot.get('last_evaluation') or 'غير معروف'}",
+            ),
+            self._t(
+                f"Last signal: {snapshot.get('last_signal') or 'none'}",
+                f"آخر إشارة: {snapshot.get('last_signal') or 'لا شيء'}",
+            ),
+            self._t(
+                f"Open positions: {snapshot.get('open_positions', 'unknown')}",
+                f"المراكز المفتوحة: {snapshot.get('open_positions', 'غير معروف')}",
+            ),
+            self._t(
+                f"Last order attempt: {snapshot.get('last_order_attempt') or 'none'}",
+                f"آخر محاولة أمر: {snapshot.get('last_order_attempt') or 'لا شيء'}",
+            ),
         ]
         if snapshot.get("iteration") is not None:
-            lines.append(f"Iteration: {snapshot['iteration']}")
+            lines.append(self._t(
+                f"Iteration: {snapshot['iteration']}",
+                f"التكرار: {snapshot['iteration']}",
+            ))
         errors = snapshot.get("errors") or []
         if errors:
-            lines.append(f"Problems: {'; '.join(str(e) for e in errors)}")
+            lines.append(self._t(
+                f"Problems: {'; '.join(str(e) for e in errors)}",
+                f"مشاكل: {'; '.join(str(e) for e in errors)}",
+            ))
         return lines
 
     @_never_raise
@@ -695,32 +941,65 @@ class Reporter:
             swap = sum(_deal_part(d, "swap") for d in today)
             net = sum(_deal_part(d, "net") for d in today)
             lines = [
-                f"Daily summary, {due:%a %d %b %Y}",
-                f"24 hours up to {due:%H:%M} (PC local time)",
-                f"Daily loss day: {getattr(self.settings, 'market_timezone', 'local')}",
+                self._t(
+                    f"Daily summary, {due:%a %d %b %Y}",
+                    f"ملخص اليوم، {due:%Y-%m-%d}",
+                ),
+                self._t(
+                    f"24 hours up to {due:%H:%M} (PC local time)",
+                    f"آخر 24 ساعة حتى {due:%H:%M} (توقيت الجهاز المحلي)",
+                ),
+                self._t(
+                    f"Daily loss day: {getattr(self.settings, 'market_timezone', 'local')}",
+                    f"يوم حد الخسارة اليومي: {getattr(self.settings, 'market_timezone', 'local')}",
+                ),
                 "",
-                f"Result: {self._signed(net)}",
-                f"Opened: {len(opened_ids)} (BUY {buys}, SELL {sells}), "
-                f"closed: {len(closed_net)}",
-                f"Gross P/L: {self._signed(gross)}, "
-                f"commission: {self._signed(commission)}, "
-                f"swap: {self._signed(swap)}, net P/L: {self._signed(net)}",
+                self._t(
+                    f"Result: {self._signed(net)}",
+                    f"النتيجة: {self._signed(net)}",
+                ),
+                self._t(
+                    f"Opened: {len(opened_ids)} (BUY {buys}, SELL {sells}), "
+                    f"closed: {len(closed_net)}",
+                    f"فُتحت: {len(opened_ids)} (شراء {buys}، بيع {sells})، "
+                    f"أُغلقت: {len(closed_net)}",
+                ),
+                self._t(
+                    f"Gross P/L: {self._signed(gross)}, "
+                    f"commission: {self._signed(commission)}, "
+                    f"swap: {self._signed(swap)}, net P/L: {self._signed(net)}",
+                    f"الإجمالي: {self._signed(gross)}، "
+                    f"العمولة: {self._signed(commission)}، "
+                    f"السواب: {self._signed(swap)}، الصافي: {self._signed(net)}",
+                ),
             ]
             if closed_values:
                 lines += [
-                    f"Won: {sum(n > 0 for n in closed_values)}, "
-                    f"lost: {sum(n < 0 for n in closed_values)}",
-                    f"Best: {self._signed(max(closed_values))}, "
-                    f"worst: {self._signed(min(closed_values))}",
+                    self._t(
+                        f"Won: {sum(n > 0 for n in closed_values)}, "
+                        f"lost: {sum(n < 0 for n in closed_values)}",
+                        f"رابحة: {sum(n > 0 for n in closed_values)}، "
+                        f"خاسرة: {sum(n < 0 for n in closed_values)}",
+                    ),
+                    self._t(
+                        f"Best: {self._signed(max(closed_values))}, "
+                        f"worst: {self._signed(min(closed_values))}",
+                        f"الأفضل: {self._signed(max(closed_values))}، "
+                        f"الأسوأ: {self._signed(min(closed_values))}",
+                    ),
                 ]
             lines += self._daily_risk_lines(account)
             exits = len({
                 d["position_id"] for d in all_deals if d["is_exit"]})
             lines += [
                 "", *self._account_lines(account), *self._position_lines(positions),
-                f"All trades so far: {exits} closed, "
-                f"{self._signed(sum(_deal_part(d, 'net') for d in all_deals))}",
-                "Mode: DEMO",
+                self._t(
+                    f"All trades so far: {exits} closed, "
+                    f"{self._signed(sum(_deal_part(d, 'net') for d in all_deals))}",
+                    f"كل الصفقات حتى الآن: {exits} مغلقة، "
+                    f"{self._signed(sum(_deal_part(d, 'net') for d in all_deals))}",
+                ),
+                self._t("Mode: DEMO", "الوضع: DEMO"),
             ]
             self._send(lines, "info")
         self._mark_summary(key)
@@ -742,14 +1021,20 @@ class Reporter:
         except Exception:  # noqa: BLE001 - summary must still go out
             return []
         if limit > 0:
-            line = (
+            line = self._t(
                 f"Daily loss limit: {self._signed(-loss)} of "
-                f"{self._money(limit)} used"
+                f"{self._money(limit)} used",
+                f"حد الخسارة اليومي: {self._signed(-loss)} من "
+                f"{self._money(limit)} مستخدم",
             )
         else:
-            line = "Daily loss limit: disabled"
+            line = self._t(
+                "Daily loss limit: disabled", "حد الخسارة اليومي: معطّل",
+            )
         if halted:
-            line += " — new trades HALTED"
+            line += self._t(
+                " — new trades HALTED", " — الصفقات الجديدة متوقفة",
+            )
         return [line]
 
     def _mark_summary(self, key: str) -> None:
@@ -769,23 +1054,33 @@ class Reporter:
             return []
         self._currency = str(account.get("currency") or "USD")
         return [
-            f"Balance: {self._money(account['balance'])}",
-            f"Equity: {self._money(account['equity'])}",
+            self._t(
+                f"Balance: {self._money(account['balance'])}",
+                f"الرصيد: {self._money(account['balance'])}",
+            ),
+            self._t(
+                f"Equity: {self._money(account['equity'])}",
+                f"حقوق الملكية: {self._money(account['equity'])}",
+            ),
         ]
 
     def _position_lines(self, positions: List[Dict[str, Any]]) -> List[str]:
         if not positions:
-            return ["Open positions: none"]
+            return [self._t("Open positions: none", "المراكز المفتوحة: لا شيء")]
         positions = [
             p for p in positions
             if isinstance(p, dict) and "qty" in p and "symbol" in p
             and "avg_entry_price" in p and "unrealized_pl" in p
         ]
         if not positions:
-            return ["Open positions: none"]
+            return [self._t("Open positions: none", "المراكز المفتوحة: لا شيء")]
         return [
-            f"Open: {p['qty']:.2f} lots {p['symbol']} from "
-            f"{p['avg_entry_price']:,.2f}, now {self._signed(p['unrealized_pl'])}"
+            self._t(
+                f"Open: {p['qty']:.2f} lots {p['symbol']} from "
+                f"{p['avg_entry_price']:,.2f}, now {self._signed(p['unrealized_pl'])}",
+                f"مفتوح: {p['qty']:.2f} لوت {p['symbol']} من "
+                f"{p['avg_entry_price']:,.2f}، الآن {self._signed(p['unrealized_pl'])}",
+            )
             for p in positions
         ]
 
@@ -805,11 +1100,41 @@ class Reporter:
         return f"{local:%H:%M}" if local.date() == now.date() else f"{local:%d %b %H:%M}"
 
     def _when(self, when: datetime) -> str:
-        return f"Time: {self._clock_text(when)}"
+        return self._t(
+            f"Time: {self._clock_text(when)}",
+            f"الوقت: {self._clock_text(when)}",
+        )
+
+    def _telegram_text(self, english_text: str) -> Optional[str]:
+        """Arabic twin of ``english_text`` for Telegram, or None.
+
+        Applies the (english, arabic) pairs recorded by _t while the
+        report was built, longest first so a short label cannot corrupt a
+        longer line containing it. Consumes the recorded pairs. Returns
+        None when BOT_LANGUAGE is not Arabic (Telegram then receives the
+        English text through the normal alert path).
+        """
+        pairs, self._i18n_pairs = self._i18n_pairs, []
+        if self.language != "ar" or not pairs:
+            return None
+        text = english_text
+        for en, ar in sorted(pairs, key=lambda pair: -len(pair[0])):
+            text = text.replace(en, ar, 1)
+        return text if text != english_text else None
 
     def _send(self, lines: List[str], level: str) -> None:
-        if self.monitoring is not None:
-            self.monitoring.alert("\n".join(lines), level=level)
+        if self.monitoring is None:
+            self._i18n_pairs = []
+            return
+        text = "\n".join(lines)
+        telegram_text = self._telegram_text(text)
+        try:
+            self.monitoring.alert(
+                text, level=level, telegram_message=telegram_text,
+            )
+        except TypeError:
+            # Monitoring implementations predating telegram_message.
+            self.monitoring.alert(text, level=level)
 
 
 __all__ = ["Reporter"]

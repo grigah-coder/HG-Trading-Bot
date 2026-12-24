@@ -32,6 +32,7 @@ from trading_bot.backtest.engine import (
 from trading_bot.broker.mt5_adapter import Mt5BrokerAdapter
 from trading_bot.config.settings import Settings, load_settings
 from trading_bot.data.mt5_provider import Mt5DataProvider
+from trading_bot.data.news_sentiment import NewsSentimentProvider
 from trading_bot.db.repository import Repository
 from trading_bot.engine import TradingEngine
 from trading_bot.exceptions import TradingBotError
@@ -43,7 +44,10 @@ from trading_bot.order.manager import OrderManager
 from trading_bot.risk.engine import RiskEngine
 from trading_bot.scheduler import Scheduler
 from trading_bot.state import AppState
-from trading_bot.strategy.signals import MovingAverageCrossStrategy
+from trading_bot.strategy.signals import (
+    DonchianBreakoutStrategy,
+    MovingAverageCrossStrategy,
+)
 
 logger = get_logger(__name__)
 
@@ -78,7 +82,19 @@ def _parse_sleep_time(value: Any) -> float:
         return _DEFAULT_SLEEP_SECONDS
 
 
-def _build_strategy(settings: Settings) -> MovingAverageCrossStrategy:
+def _build_strategy(settings: Settings):
+    """Build the configured strategy (``STRATEGY=ma_cross|donchian``)."""
+    if str(getattr(settings, "strategy", "ma_cross")).strip().lower() == "donchian":
+        return DonchianBreakoutStrategy(
+            settings=settings,
+            channel_period=settings.donchian_period,
+            ema_period=settings.donchian_ema_period,
+            stop_loss_pct=settings.stop_loss_pct,
+            take_profit_pct=settings.take_profit_pct,
+            atr_period=settings.donchian_atr_period,
+            atr_stop_multiple=settings.donchian_stop_atr_multiple,
+            reward_risk=settings.donchian_reward_risk,
+        )
     return MovingAverageCrossStrategy(
         settings=settings,
         fast_period=settings.ma_fast_period,
@@ -204,6 +220,14 @@ def main(backtest: bool = False) -> int:
         return 1
 
     broker_adapter = components["broker_adapter"]
+    news_sentiment_provider = None
+    if getattr(settings, "news_sentiment_enabled", False):
+        news_sentiment_provider = NewsSentimentProvider(
+            settings.news_feed_url,
+            cache_seconds=settings.news_sentiment_cache_seconds,
+            max_items=settings.news_sentiment_max_items,
+            timeout=settings.news_feed_timeout_seconds,
+        )
     engine = TradingEngine(
         settings=settings,
         state=state,
@@ -214,6 +238,7 @@ def main(backtest: bool = False) -> int:
         order_manager=components["order_manager"],
         database=components["database"],
         monitoring=components["monitoring"],
+        news_sentiment_provider=news_sentiment_provider,
     )
 
     try:

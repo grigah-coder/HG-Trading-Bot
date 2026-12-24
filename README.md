@@ -139,6 +139,16 @@ it to any chart, and it writes `USD_high_impact_events.csv`. Point
 missing or stale file, or one without any upcoming event, blocks all entries
 (fail closed). A new export is picked up without restarting the bot.
 
+Optional live headline sentiment (`NEWS_SENTIMENT_ENABLED=true` plus a
+`NEWS_FEED_URL` RSS/Atom feed): recent gold/USD headlines are scored with a
+keyword lexicon (+1 gold-supportive, -1 gold-hostile); a buy is blocked when
+the score is at or below `-NEWS_SENTIMENT_BLOCK_THRESHOLD` (default 0.35)
+and a sell when at or above the threshold. Exits are never gated. If the
+feed is unreachable the bot trades as usual unless
+`NEWS_SENTIMENT_FAIL_CLOSED=true`. Treat this as a blunt veto on fighting
+the headlines, not a loss guarantee: keyword scoring misses context, and
+the scheduled-event blackout above remains the stricter news protection.
+
 ## Research harness
 
 One command backtests exported CSVs through the *same* strategy and risk code
@@ -167,6 +177,19 @@ results and the buy-and-hold comparison.
   (`ALLOW_SHORT`, default `true`), one open trade at a time, flip = close
   then open. With `ALLOW_SHORT=false` a sell cross only closes a long and
   is ignored when flat — selling to close is never a short entry.
+* Donchian breakout (`STRATEGY=donchian`, optional; the default remains
+  `ma_cross`): buy when a closed bar closes above the highest high of the
+  prior `DONCHIAN_PERIOD` bars (default 20) **and** above the
+  `DONCHIAN_EMA_PERIOD` EMA (default 200); sell on the mirror-image break
+  below the lowest low while under the EMA. Breakouts against the EMA
+  trend are ignored. Stops are `DONCHIAN_STOP_ATR_MULTIPLE` (default 2.0)
+  x ATR(`DONCHIAN_ATR_PERIOD`, default 14) with the target
+  `DONCHIAN_REWARD_RISK` (default 3.0) times the stop distance; fixed
+  `STOP_LOSS_PCT`/`TAKE_PROFIT_PCT` apply until ATR is available. Give the
+  EMA time to warm up (`INDICATOR_LOOKBACK` of 500 is a good start) and
+  backtest on your own exported bars before trusting it — published
+  Donchian-on-gold results come mostly from H4/H1 data in a strong
+  uptrend. Research harness: `--strategy donchian` (see above).
 * Optional higher-timeframe trend filter using **closed** HTF bars only. It
   refuses entries; an opposite cross still closes the held position.
 * Stops: ATR-based when `ATR_PERIOD > 0`, otherwise fixed percentages with a
@@ -222,6 +245,12 @@ returns. Deal notifications are idempotent: broker deal ids already reported
 are persisted (`TELEGRAM_STATE_FILE`), so restarts, reconnects and history
 backfills never resend an old "TRADE OPENED"/"TRADE CLOSED".
 
+Set `BOT_LANGUAGE=ar` for Arabic **Telegram** messages (startup,
+trades, blocks, failures, heartbeat, daily summary). Terminal and
+log output always stays English, so one-line log layouts are never
+garbled by right-to-left text. `BOT_LANGUAGE=en` (the default)
+keeps Telegram in English too.
+
 | Message | Meaning |
 |---|---|
 | `Bot started` / `Bot stopped` | Process started/stopped (DEMO mode, masked account, balance/equity, open positions). |
@@ -256,6 +285,7 @@ TELEGRAM_NOTIFY_HEARTBEAT=false       # HEARTBEAT messages to Telegram
 TELEGRAM_HEARTBEAT_INTERVAL_MINUTES=5
 TELEGRAM_RISK_REJECTION_COOLDOWN_MINUTES=30
 DAILY_SUMMARY_TIME=22:00
+BOT_LANGUAGE=en                         # Telegram only: en or ar (Arabic)
 ```
 
 The heartbeat is logged locally every `TELEGRAM_HEARTBEAT_INTERVAL_MINUTES`

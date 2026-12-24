@@ -9,10 +9,11 @@ engine, and Telegram startup validation. MT5 and Telegram are mocked.
 
 from __future__ import annotations
 
+import logging
 import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import pytest
 
@@ -44,8 +45,13 @@ class RecordingMonitoring:
     def __init__(self) -> None:
         self.alerts: List[Any] = []
 
-    def alert(self, message: str, level: str = "error") -> None:
-        self.alerts.append((message, level))
+    def alert(
+        self,
+        message: str,
+        level: str = "error",
+        telegram_message: Optional[str] = None,
+    ) -> None:
+        self.alerts.append((message, level, telegram_message))
 
     def health_check(self) -> Dict[str, Any]:
         return {"ok": True}
@@ -58,10 +64,21 @@ class RecordingMonitoring:
 
     @property
     def messages(self) -> List[str]:
-        return [m for m, _ in self.alerts]
+        return [a[0] for a in self.alerts]
+
+    @property
+    def telegram_messages(self) -> List[str]:
+        """Texts routed to Telegram (logged text when no twin was given)."""
+        return [
+            a[2] if len(a) > 2 and a[2] is not None else a[0]
+            for a in self.alerts
+        ]
 
     def find(self, needle: str) -> List[str]:
         return [m for m in self.messages if needle in m]
+
+    def find_telegram(self, needle: str) -> List[str]:
+        return [m for m in self.telegram_messages if needle in m]
 
 
 class FakeBroker:
@@ -349,7 +366,7 @@ def test_heartbeat_lines_truthful_and_gated():
     bad = dict(snapshot, ok=False, data_fresh=False,
                errors=["stale/missing data for XAUUSD"])
     reporter2.heartbeat(bad)
-    (message, level) = mon2.alerts[0]
+    (message, level, _telegram) = mon2.alerts[0]
     assert "DEGRADED" in message
     assert "STALE" in message
     assert level == "warning"
@@ -532,7 +549,8 @@ class _DealsBroker:
 
 
 def _engine(settings=None, *, broker=None, strategy=None, risk=None,
-            order_mgr=None, db=None, mon=None, data=None):
+            order_mgr=None, db=None, mon=None, data=None,
+            news_sentiment_provider=None):
     state = AppState()
     state.start("test")
     engine = TradingEngine(
@@ -545,6 +563,7 @@ def _engine(settings=None, *, broker=None, strategy=None, risk=None,
         order_manager=order_mgr,
         database=db,
         monitoring=mon,
+        news_sentiment_provider=news_sentiment_provider,
     )
     return engine, state
 
@@ -618,7 +637,7 @@ def test_order_manager_none_failure_reports_retcode():
 
 def test_telegram_failure_neither_crashes_nor_duplicates_orders():
     class ExplodingMonitoring(RecordingMonitoring):
-        def alert(self, message, level="error"):
+        def alert(self, message, level="error", telegram_message=None):
             raise RuntimeError("telegram down")
 
     strategy = _StubStrategy(signals=[
@@ -719,3 +738,155 @@ def test_default_per_trade_risk_fits_daily_limit():
 def test_heartbeat_interval_must_be_positive():
     with pytest.raises(ValueError):
         _settings(telegram_heartbeat_interval_minutes=0)
+
+# ---------------------------------------------------------------------------
+# Arabic messages (BOT_LANGUAGE=ar)
+# ---------------------------------------------------------------------------
+
+def test_reporter_arabic_trade_opened_and_closed():
+    broker = FakeBroker(positions=[_position()])
+    reporter, mon = _reporter(
+        broker=broker, settings=_settings(bot_language="ar"),
+    )
+    reporter.deal(_deal())
+    # Terminal/log stays English; Arabic goes to Telegram only.
+    assert mon.find("TRADE OPENED —")
+    assert mon.find("تم فتح صفقة") == []
+    assert mon.find_telegram("تم فتح صفقة")
+    assert mon.find_telegram("شراء (طويل)")
+    assert mon.find_telegram("وقف الخسارة")
+    assert not mon.find_telegram("TRADE OPENED —")
+
+    mon.alerts.clear()
+    broker.positions = []
+    reporter.deal(_deal(
+        side="sell", is_exit=True, price=3700.0, quantity=0.05,
+        profit=2.5, commission=-0.25, swap=0.0, fee=0.0, net=2.25,
+        reason="take-profit",
+    ))
+    assert mon.find("TRADE CLOSED")
+    assert mon.find("أُغلقت الصفقة") == []
+    assert mon.find_telegram("أُغلقت الصفقة")
+    assert mon.find_telegram("جني الأرباح")
+    assert mon.find_telegram("الربح/الخسارة المحقق")
+    assert not mon.find_telegram("TRADE CLOSED")
+
+
+def test_reporter_arabic_signal_and_startup():
+    reporter, mon = _reporter(settings=_settings(bot_language="ar"))
+    reporter.signal_detected({
+        "symbol": "XAUUSD", "side": "buy", "price": 3650.23,
+    })
+    assert mon.find("SIGNAL — XAUUSD")
+    assert mon.find("إشارة") == []
+    assert mon.find_telegram("إشارة — XAUUSD")
+    assert mon.find_telegram("ليست صفقة منفذة")
+    assert not mon.find_telegram("SIGNAL —")
+
+    reporter.started()
+    assert mon.find("HG Trading Bot started")
+    assert mon.find_telegram("بدأ بوت HG")
+    assert mon.find_telegram("المراكز المفتوحة")
+
+
+def test_reporter_language_resolution():
+    reporter_en, _ = _reporter(settings=_settings())
+    assert reporter_en.language == "en"
+    reporter_ar, _ = _reporter(settings=_settings(bot_language="ar"))
+    assert reporter_ar.language == "ar"
+
+
+def test_reporter_english_mode_has_no_separate_telegram_text():
+    reporter, mon = _reporter()
+    reporter.signal_detected({
+        "symbol": "XAUUSD", "side": "buy", "price": 3650.23,
+    })
+    assert mon.alerts and all(a[2] is None for a in mon.alerts)
+    assert mon.find("SIGNAL — XAUUSD")
+    assert mon.telegram_messages == mon.messages
+
+
+def test_health_monitor_logs_english_forwards_telegram_text(caplog):
+    from trading_bot.monitoring.health import HealthMonitor
+
+    class _Notifier:
+        def __init__(self) -> None:
+            self.sent: List[str] = []
+
+        def notify(self, message: str, level: str = "error") -> None:
+            self.sent.append(message)
+
+    notifier = _Notifier()
+    monitor = HealthMonitor(notifier=notifier)
+    with caplog.at_level(
+        logging.INFO, logger="trading_bot.monitoring.health",
+    ):
+        monitor.alert(
+            "TRADE OPENED — XAUUSD",
+            level="info",
+            telegram_message="تم فتح صفقة — XAUUSD",
+        )
+    assert notifier.sent == ["تم فتح صفقة — XAUUSD"]
+    assert "TRADE OPENED — XAUUSD" in caplog.text
+    assert "تم فتح صفقة" not in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# News sentiment gate (opt-in)
+# ---------------------------------------------------------------------------
+
+class _StubSentiment:
+    def __init__(self, value):
+        self._value = value
+        self.calls = 0
+
+    def score(self):
+        self.calls += 1
+        return self._value
+
+
+def _sentiment_engine(provider, side="buy", **overrides):
+    strategy = _StubStrategy(signals=[
+        {"symbol": "XAUUSD", "side": side, "price": 3650.0}])
+    order_mgr = _StubOrderManager(mode="ok")
+    engine, _ = _engine(
+        settings=_settings(**overrides),
+        strategy=strategy, order_mgr=order_mgr,
+        broker=_DealsBroker([]), news_sentiment_provider=provider,
+    )
+    return engine, order_mgr
+
+
+def test_sentiment_bearish_blocks_buy():
+    engine, order_mgr = _sentiment_engine(_StubSentiment(-0.9))
+    summary = engine.run_iteration()
+    assert order_mgr.submissions == []
+    assert summary["entries_blocked"] >= 1
+
+
+def test_sentiment_bullish_blocks_sell_short():
+    engine, order_mgr = _sentiment_engine(_StubSentiment(0.9), side="sell")
+    summary = engine.run_iteration()
+    assert order_mgr.submissions == []
+    assert summary["entries_blocked"] >= 1
+
+
+def test_sentiment_neutral_allows_buy():
+    engine, order_mgr = _sentiment_engine(_StubSentiment(0.0))
+    engine.run_iteration()
+    assert len(order_mgr.submissions) == 1
+
+
+def test_sentiment_unavailable_fails_open_by_default():
+    engine, order_mgr = _sentiment_engine(_StubSentiment(None))
+    engine.run_iteration()
+    assert len(order_mgr.submissions) == 1
+
+
+def test_sentiment_unavailable_fail_closed_blocks():
+    engine, order_mgr = _sentiment_engine(
+        _StubSentiment(None), news_sentiment_fail_closed=True,
+    )
+    summary = engine.run_iteration()
+    assert order_mgr.submissions == []
+    assert summary["entries_blocked"] >= 1
