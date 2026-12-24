@@ -48,6 +48,7 @@ class GeminiClient:
         Model id, e.g. ``gemini-2.0-flash`` (the free-tier default).
     timeout:
         Per-request timeout in seconds.
+
     """
 
     def __init__(

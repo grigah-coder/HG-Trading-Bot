@@ -7,7 +7,7 @@ JSON object. Concrete clients (Gemini, a local model, a stub) implement
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
 

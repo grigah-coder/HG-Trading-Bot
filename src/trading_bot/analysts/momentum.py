@@ -37,7 +37,8 @@ def _rsi(prices: List[float], period: int = 14) -> Optional[float]:
         avg_gain = (avg_gain * (period - 1) + gains[i]) / period
         avg_loss = (avg_loss * (period - 1) + losses[i]) / period
     if avg_loss == 0:
-        return 100.0
+        # A completely flat market has no momentum in either direction.
+        return 50.0 if avg_gain == 0 else 100.0
     rs = avg_gain / avg_loss
     return 100.0 - (100.0 / (1.0 + rs))
 
@@ -59,9 +60,9 @@ def _macd(
         return None
     ema_fast = _ema_series(prices, fast)
     ema_slow = _ema_series(prices, slow)
-    macd_line = [f - s for f, s in zip(ema_fast, ema_slow)]
+    macd_line = [f - s for f, s in zip(ema_fast, ema_slow, strict=True)]
     signal_line = _ema_series(macd_line, signal)
-    hist = [m - s for m, s in zip(macd_line, signal_line)]
+    hist = [m - s for m, s in zip(macd_line, signal_line, strict=True)]
     return {
         "macd": macd_line[-1],
         "signal": signal_line[-1],
@@ -113,12 +114,17 @@ class MomentumAnalyst:
             )
 
         rising = macd["hist"] > macd["hist_prev"]
+        falling = macd["hist"] < macd["hist_prev"]
         above_zero = macd["macd"] > 0
         score = 0.0
         if rising and above_zero:
             score += 0.6
         elif rising:
             score += 0.3
+        elif falling and not above_zero:
+            score -= 0.6
+        elif falling:
+            score -= 0.3
         if rsi < 35:
             score += 0.3
         elif rsi < 45:

@@ -1,44 +1,28 @@
 'use client';
 
+import { Bot, CandlestickChart, Home, List, Scale } from 'lucide-react';
 import { useAppState } from '@/lib/store';
 import type { TabId } from '@/lib/types';
-import {
-  BotIcon,
-  ChartIcon,
-  HomeIcon,
-  PanelsIcon,
-  TradesIcon,
-} from './icons';
 
-const TABS: ReadonlyArray<{ id: TabId; label: string; Icon: typeof HomeIcon }> = [
-  { id: 'home', label: 'الرئيسية', Icon: HomeIcon },
-  { id: 'trades', label: 'الصفقات', Icon: TradesIcon },
-  { id: 'chart', label: 'الرسم', Icon: ChartIcon },
-  { id: 'bot', label: 'البوت', Icon: BotIcon },
-  { id: 'panels', label: 'اللوحات', Icon: PanelsIcon },
+export const NAV_ITEMS = [
+  { id: 'home' as TabId, label: 'الرئيسية', Icon: Home },
+  { id: 'trades' as TabId, label: 'الصفقات', Icon: List },
+  { id: 'chart' as TabId, label: 'الشارت', Icon: CandlestickChart },
+  { id: 'bot' as TabId, label: 'الروبوت', Icon: Bot },
+  { id: 'panels' as TabId, label: 'اللجان', Icon: Scale },
 ];
 
 export default function BottomNav() {
   const { activeTab, setActiveTab } = useAppState();
-
   return (
     <nav className="bottom-nav" aria-label="التنقل الرئيسي">
-      {TABS.map(({ id, label, Icon }) => {
-        const isActive = activeTab === id;
-        return (
-          <button
-            key={id}
-            type="button"
-            className={`nav-item ${isActive ? 'active' : ''}`}
-            onClick={() => setActiveTab(id)}
-            aria-current={isActive ? 'page' : undefined}
-            aria-label={label}
-          >
-            <Icon />
-            <span>{label}</span>
-          </button>
-        );
-      })}
+      {NAV_ITEMS.map(({ id, label, Icon }) => (
+        <button key={id} type="button" className={`nav-item ${activeTab === id ? 'active' : ''}`}
+          onClick={() => { setActiveTab(id); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
+          aria-current={activeTab === id ? 'page' : undefined}>
+          <Icon size={22} strokeWidth={1.8} /><span>{label}</span>
+        </button>
+      ))}
     </nav>
   );
 }

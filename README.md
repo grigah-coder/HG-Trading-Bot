@@ -3,14 +3,19 @@
 A risk-controlled algorithmic trading system built on a **clean-architecture**
 codebase. A team of analyst components produce structured market analyses that a
 **Gemini** "director" turns into a final `EXECUTE / HOLD / CLOSE` direction.
-An independent **risk engine** remains the sole gatekeeper for every order.
+An independent **risk engine** remains the gatekeeper for new entries.
 A **Trade Supervisor** actively manages exits on open trades, and a
 **State/API layer** publishes the bot's live state to **Supabase** for a
 responsive web dashboard.
 
-**Paper trading only.** The bot trades the **Binance USD-M Futures testnet**.
-Real-money / mainnet trading is disabled by configuration and rejected by the
-settings validator.
+**Testnet only.** Mainnet trading is rejected by configuration and by the
+adapter. **New Binance entries are currently disabled:** the adapter does not
+implement verified exchange-side protective orders, so it fails closed rather
+than submit an unprotected entry. Existing one-way positions can still be
+closed through the reduce-only exit path when broker state is available. The
+software supervisor is not an exchange stop and cannot protect a position while
+the bot is offline. Inspect any open testnet positions and protective orders
+at the exchange. Exchange execution has not been tested with real credentials.
 
 > Default broker: **Binance** (`BROKER=binance`, USD-M Futures **testnet**,
 > symbol `XAUUSDT`). The bot is Binance-only — there is no MetaTrader5/Alpaca
@@ -20,8 +25,8 @@ settings validator.
 
 ## Design principles
 
-* **Risk first** — an independent risk engine approves or rejects every trade.
-  Risk controls can never be bypassed by strategy or AI code.
+* **Risk first** — an independent risk engine approves or rejects new entries;
+  exit-only paths remain available when entries are blocked.
 * **Paper/testnet only** — the broker adapter refuses to send orders unless it
   is connected to the Binance testnet. Live trading is never activated by this
   repository.
@@ -30,12 +35,11 @@ settings validator.
 * **Clean architecture** — market data, broker, risk, strategy, order
   management, persistence, backtesting and monitoring are separated and
   injected into the engine. The engine owns no trading logic — it orchestrates.
-* **No look-ahead bias** — data validation, freshness checks and timezone
-  normalization prevent leakage; backtesting uses realistic execution,
-  slippage, spreads, commission and swap.
-* **Observable** — structured logging, health checks, non-blocking Telegram
-  alerts, and a live Supabase state stream. No API credentials are ever
-  written to logs.
+* **Closed-candle data** — validation and freshness checks exclude malformed
+  or still-forming bars; backtests model costs but do not guarantee live results.
+* **Observable** — structured logging, health checks, Telegram alerts and
+  optional Supabase state publication. Keep API credentials in server-side
+  environment variables, never in the web client.
 
 ---
 
@@ -49,7 +53,7 @@ the same `TradingEngine`.
 | **A** | Analyst committee + Gemini director | Four analysts (MA, momentum, volatility, sentiment) each emit a bias + confidence + rationale. A **Gemini** director packages them, the live position and the risk budget, and returns the final `EXECUTE / HOLD / CLOSE` decision. The risk engine still gates every order. |
 | **B** | Trade Supervisor | Actively watches open trades every engine pass — trails winners, early-exits losers, lets runners run. Broker-agnostic: it submits market closes against positions still reported open and reconciles each pass. |
 | **C** | State/API layer | Publishes live state, positions, signals and trades to **Supabase** (real-time). Also exposes a built-in HTTP state API (`/api/state`, `/api/positions`, `/api/health`) as a fallback/polling channel. |
-| **D** | Web dashboard | A **Next.js** responsive (phone + desktop) dashboard on **Vercel** that subscribes to the same Supabase tables via Realtime — live equity, positions, signals and trades with no terminal babysitting. |
+| **D** | Web dashboard | A responsive **Next.js** dashboard that polls published Supabase state and positions, shows matching bot candles when available, and offers a clearly labelled browser-only practice simulator. |
 
 ### The trading loop (one engine pass)
 
@@ -65,7 +69,7 @@ the same `TradingEngine`.
    6  Position review    re-evaluate positions after missed/stale bars
    7  Risk approval      (gatekeeper) size, cap, approve/reject each signal
    8  Entry filters      news blackout, wide spread, session rules (entries only)
-   9  Order management   submit approved orders → broker execution
+   9  Order management   approved entries remain blocked until protected routing exists
   10  Reconcile          sync positions/orders/fills from the broker
   11  Trade Supervisor   (Phase B) trail winners / early-exit losers / let runners run
   12  Persist + monitor  database, metrics, heartbeat
@@ -183,11 +187,11 @@ design** — the validator rejects `LIVE_TRADING_ENABLED=true`,
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `COMMITTEE_ENABLED` | `true` | Turn on the analyst committee + Gemini director |
+| `COMMITTEE_ENABLED` | `false` | Turn on the analyst committee + Gemini director |
 | `GEMINI_API_KEY` | — | Gemini free API key. **Default path.** |
 | `GEMINI_MODEL` | `gemini-2.0-flash` | Director model |
 | `COMMITTEE_MIN_CONFIDENCE` | `0.5` | `EXECUTE` below this confidence → `HOLD` |
-| `COMMITTEE_REQUIRE_CONSENSUS` | `false` | `true`: require analyst consensus before EXECUTE |
+| `COMMITTEE_REQUIRE_CONSENSUS` | `false` | `true`: an entry needs a strict majority of all configured analysts in its direction, with no directional opposition (neutral analysts abstain) |
 
 When `COMMITTEE_ENABLED=true` but no `GEMINI_API_KEY` is set, the committee
 falls back to deterministic weighted voting so the bot keeps operating. Gemini
@@ -217,15 +221,18 @@ Exit priority: (1) early-exit loser → (2) breakeven at ≥ `breakeven_r` R →
 | `SUPABASE_SERVICE_KEY` | — | Service key (writes; bypasses RLS) |
 | `SUPABASE_PUBLISH_STATE` | `true` | Upsert `bot_state` + `positions` |
 | `SUPABASE_PUBLISH_SIGNALS` | `true` | Insert committee decisions to `signals` |
-| `SUPABASE_PUBLISH_TRADES` | `true` | Insert realized deals to `trades` |
+| `SUPABASE_PUBLISH_TRADES` | `true` | Publish deduplicated broker income events to `trades` (requires the migration below) |
 | `STATE_API_ENABLED` | `false` | Built-in HTTP state API (fallback/polling) |
 | `STATE_API_HOST` / `STATE_API_PORT` | `0.0.0.0` / `8787` | HTTP state API bind |
 
-**Supabase schema** (provisioned in the project): `bot_state` (singleton, id=1),
-`positions` (PK symbol), `signals`, `trades` — Row Level Security enabled with
-permissive `SELECT` policies, all four in the Realtime publication. The bot
-writes with the service key; the dashboard reads/subscribes with the anon key.
-**Any publish error degrades silently** and never affects trading.
+**Supabase schema**: `bot_state` (singleton, id=1), `positions` (PK symbol),
+`signals`, and `trades`. The bot writes with the service key and the dashboard
+polls with the anon key. Review RLS before deployment: anonymous `SELECT`
+exposes account information. Publish failures are logged and never affect the
+trading loop; unavailable snapshots are not published as flat accounts. Apply
+[`supabase/migrations/20261224000000_broker_income_identity.sql`](supabase/migrations/20261224000000_broker_income_identity.sql)
+to the existing Supabase database before enabling income publication. Older
+rows without broker IDs cannot be automatically deduplicated.
 
 ### Strategy, risk, scheduling, alerting
 
@@ -272,9 +279,11 @@ shutdown: the scheduler stops, open work is reconciled and monitoring closes.
 1. **Start the bot** with your Binance testnet keys,
    `COMMITTEE_ENABLED=true`, `GEMINI_API_KEY`, and `SUPABASE_ENABLED=true` +
    `SUPABASE_URL` / `SUPABASE_SERVICE_KEY`.
-2. **Open the dashboard** (Next.js + Vercel + Supabase) to watch it trade
-   live: state cards, open positions with live PnL, the signals feed and
-   realized trades — all updating via Supabase Realtime.
+2. **Open the dashboard** (Next.js + Supabase) to view the latest published
+   testnet state, matching position snapshots and available bot candles. State
+   is polled every 30 seconds. Market cards and the practice simulator use
+   labelled example prices; browser practice orders never reach the broker.
+   See [web/README.md](web/README.md) for setup and data limitations.
 
 ---
 
@@ -298,10 +307,14 @@ HOLD     → suppress the new entry (exits still run)
 CLOSE    → close the held position (can fire without a strategy signal)
 ```
 
-An `EXECUTE` below `COMMITTEE_MIN_CONFIDENCE` is downgraded to `HOLD`. The
-committee only **directs** — the risk engine still approves every order, and a
-committee failure (unavailable/exception) leaves the signals untouched so a
-flaky LLM can never stall trading.
+An `EXECUTE` below `COMMITTEE_MIN_CONFIDENCE`, with an invalid confidence or
+without an explicit side, is downgraded to `HOLD`. Optional consensus and the
+short-selling setting are enforced for both Gemini and fallback voting. The
+fallback averages directional confidence rather than adding weak votes into a
+false high-confidence result. If an analyst or the enabled committee fails,
+new entries are suppressed while exit-only signals remain available; an LLM
+failure still falls back to the deterministic vote. The independent risk
+engine remains the final gatekeeper.
 
 ## Phase B — Trade Supervisor
 
@@ -314,12 +327,14 @@ leaving them to fixed stops:
 * **Breakeven** — move the stop to breakeven once profit reaches `breakeven_r` R.
 * **Trail winners** — after `min_profit_r` R, pull the stop up
   (`trail_pct` or `trail_r`) so winners can run.
-* **Stop hit** — close on the broker stop (`trailing_stop` if already trailing,
-  else `stop_loss`).
+* **Stop hit** — attempt a market close when the software stop is reached
+  (`trailing_stop` or `stop_loss`).
 
-Each `ExitAction` is closed through the normal exit path; a position the broker
-already closed is skipped by the supervisor's reconcile. A failed close is
-retried on the next pass.
+These are in-process checks, not confirmed exchange-side stop orders. They may
+fail or execute late, and do not run while the bot is offline. Each `ExitAction`
+uses the reduce-only close path; a failed close is retried on a later pass when
+broker data is available. Hedge-mode portfolios with multiple legs for the
+same symbol are reported as unavailable rather than being closed ambiguously.
 
 ## Phase C — State/API layer
 
@@ -328,26 +343,36 @@ Supabase over REST:
 
 * **`bot_state`** — equity, balance, open-position count, circuit-breaker,
   data-stale, last signal, last committee decision, iteration.
-* **`positions`** — open positions, upserted by symbol.
-* **`signals`** — committee decisions, inserted.
-* **`trades`** — realized broker deals, inserted.
+* **`positions`** — open positions, upserted by symbol; closed rows are pruned
+  only after a successful, complete broker snapshot and position upsert.
+* **`signals`** — committee decisions, inserted with their symbol.
+* **`trades`** — income records with broker IDs and event timestamps, not
+  necessarily complete entry/exit trades. Publication is idempotent after the
+  migration; previously published legacy rows may still be duplicated.
+* **`bot_state.raw.market_bars`** — up to 100 validated candles per symbol from
+  the latest bot pass, for a read-only chart when its timeframe matches.
 
-`StateAPIServer` (stdlib `ThreadingHTTPServer`) serves `/api/state`,
-`/api/positions` and `/api/health` on `0.0.0.0` as a fallback/polling channel.
+If account or positions are unavailable the publisher skips the snapshot
+rather than reporting a fresh flat account. Binance income history is checked
+account-wide, splitting capped pages; incomplete history or non-USDT income
+blocks entries. Negative income events, including transfers, are conservatively
+reserved against the daily loss budget rather than netted against profits.
+`StateAPIServer` serves
+`/api/state`, `/api/positions` and `/api/health`; it has **no authentication**,
+so keep it on a trusted network or behind an authenticated proxy.
 
 ## Phase D — Web dashboard
 
-A **Next.js 14 (App Router)** responsive dashboard (phone + desktop) deployed
-on **Vercel**, subscribing to the same Supabase tables via **Realtime**:
+The **Next.js 15** Arabic/RTL dashboard works on desktop and mobile. It polls
+published state every 30 seconds, shows only fresh, matching broker-position
+snapshots, and uses matching bot candles when available. Other chart data,
+market cards, educational patterns and browser-only practice positions are
+labelled as examples. The web app cannot place broker orders, control the bot,
+or start training. It does not derive a win rate from income records.
 
-* State cards: equity, open positions, iteration, last signal/decision.
-* Open positions table with live PnL.
-* Recent signals feed (committee decisions).
-* Realized trades table.
-
-It degrades gracefully to a "not configured" state when the Supabase env vars
-are missing. The bot writes with the service key; the dashboard reads and
-subscribes with the anon key (RLS allows `SELECT`).
+See [web/README.md](web/README.md) for setup and data limitations. The anon
+key is public; permissive Supabase `SELECT` policies expose account and trading
+information. Configure suitable RLS/authentication before sharing a deployment.
 
 ---
 
@@ -395,10 +420,9 @@ stays English so one-line log layouts are never garbled by right-to-left text.
 | `📊 SIGNAL` | The strategy produced a signal. **Not a trade.** |
 | `TRADE BLOCKED` | Risk/filter rejection with the exact reason. |
 | `ORDER FAILED` | The broker rejected the order (broker code shown). |
-| `🟢/🔴 TRADE OPENED` | Broker-confirmed opening deal (BUY long / SELL short). |
-| `⚪ TRADE CLOSED` | Broker-confirmed closing deal with realized P/L, reason and duration. |
+| `🟢/🔴 TRADE OPENED` / `⚪ TRADE CLOSED` | Sent for actual fill-type broker deals only; Binance income events do not prove a fill and do not trigger these messages. |
 | `HEARTBEAT` | Periodic health line (`OK` only when connected, data fresh, no errors). |
-| `Daily summary` | Last-24-hours totals: opened/closed, wins/losses, gross/commission/swap/net P/L, open positions, daily-limit status. |
+| `Daily summary` | For Binance, tracked income/debits and risk status, not trade counts or win rates. |
 
 Setup: message `@BotFather`, `/newbot`, copy the token to `TELEGRAM_TOKEN`.
 Open the bot, press **Start**, send a message, then run

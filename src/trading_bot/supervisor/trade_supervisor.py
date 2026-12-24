@@ -10,13 +10,12 @@ priority order:
   the stop is pulled up behind the peak (by ``trail_pct`` or ``trail_r``),
   locking in gains as the trade runs.
 * **Let runners run** — there is *no* fixed take-profit enforced here; winners
-  keep going until either the trail stop or the broker's own target is hit.
+  keep going until the software trail triggers or they close independently.
 
-The supervisor is pure logic: it reads positions + current price and returns a
-list of :class:`ExitAction`. The engine executes each action by submitting a
-market close (reusing its normal exit path). Because it reconciles against the
-broker's reported positions every pass, a position the broker already closed
-(by its own SL/TP) is simply gone and never double-closed.
+The supervisor reads positions + current price and returns :class:`ExitAction`
+objects. The engine attempts a market close through its normal exit path.
+These checks run only while the bot is operating; they are not exchange-side
+stop orders and cannot guarantee an exit.
 """
 
 from __future__ import annotations

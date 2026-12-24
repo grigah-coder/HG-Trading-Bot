@@ -254,12 +254,13 @@ class Reporter:
         ))
         lines += self._account_lines(account)
         try:
-            positions = self.broker.get_positions() if self.broker else []
+            positions = self.broker.get_positions() if self.broker else None
         except Exception:  # noqa: BLE001
-            positions = []
+            positions = None
+        count = str(len(positions)) if positions is not None else self._t("unknown", "غير معروف")
         lines.append(self._t(
-            f"Open positions: {len(positions)}",
-            f"المراكز المفتوحة: {len(positions)}",
+            f"Open positions: {count}",
+            f"المراكز المفتوحة: {count}",
         ))
         if positions:
             lines += self._position_lines(positions)
@@ -291,11 +292,11 @@ class Reporter:
             ))
         else:
             lines.append(self._t(
-                f"Still open on the broker: {count}. The stop-loss and take-profit stay "
-                "active, but the bot cannot sell on a signal while it is off."
+                f"Still open on the broker: {count}. Verify protective orders "
+                "at the broker; the bot cannot manage positions while it is off."
                 if count else "No open positions.",
-                f"ما زال مفتوحًا على الوسيط: {count}. أوامر وقف الخسارة وجني الأرباح "
-                "تبقى نشطة، لكن البوت لا يستطيع البيع حسب إشارة وهو مطفأ."
+                f"ما زال مفتوحًا على الوسيط: {count}. تحقّق من أوامر الحماية لدى "
+                "الوسيط؛ لا يستطيع البوت إدارة المراكز وهو متوقف."
                 if count else "لا توجد مراكز مفتوحة.",
             ))
         self._send(lines, "info")
@@ -870,12 +871,16 @@ class Reporter:
 
         if not self.broker.is_connected():
             return
-        deals = self.broker.get_deals(_ALL_TIME)
+        start = due - timedelta(days=1)
+        income_only = bool(getattr(self.broker, "income_history_only", False))
+        # Binance income history is retention-limited and is not a fill log.
+        deals = self.broker.get_deals(start if income_only else _ALL_TIME)
         account = self.broker.get_account()
         if deals is None or not account:
             return
         positions = self.broker.get_positions()
-        start = due - timedelta(days=1)
+        if positions is None:
+            return  # Never report an unavailable portfolio as flat.
         # Deduplicate by deal id: history queries can repeat a deal, and
         # counting it twice would corrupt every figure below.
         unique: Dict[str, Dict[str, Any]] = {}
@@ -883,6 +888,22 @@ class Reporter:
             unique.setdefault(str(deal.get("deal_id")), deal)
         all_deals = list(unique.values())
         today = [d for d in all_deals if start <= d["time"] < due]
+        if income_only:
+            self._currency = str(account.get("currency") or "USD")
+            net = sum(_deal_part(d, "net") for d in today)
+            lines = [
+                self._t(f"Daily income summary, {due:%Y-%m-%d}", f"ملخص الدخل اليومي، {due:%Y-%m-%d}"),
+                self._t(f"Tracked income/debits: {self._signed(net)} ({len(today)} events)",
+                        f"الدخل والخصومات المتتبعة: {self._signed(net)} ({len(today)} عمليات)"),
+                self._t("Income events are not complete trades; transfers may be included.",
+                        "سجلات الدخل ليست صفقات مكتملة؛ وقد تشمل تحويلات."),
+                *self._daily_risk_lines(account),
+                "", *self._account_lines(account), *self._position_lines(positions),
+                self._t("Mode: TESTNET", "الوضع: TESTNET"),
+            ]
+            self._send(lines, "info")
+            self._mark_summary(key)
+            return
         if today or due.weekday() < 5:
             # Count positions, not deals: partial fills/closes are several
             # deals for one trade. Wins/losses use each closed position's
@@ -1034,22 +1055,26 @@ class Reporter:
     def _position_lines(self, positions: List[Dict[str, Any]]) -> List[str]:
         if not positions:
             return [self._t("Open positions: none", "المراكز المفتوحة: لا شيء")]
-        positions = [
-            p for p in positions
-            if isinstance(p, dict) and "qty" in p and "symbol" in p
-            and "avg_entry_price" in p and "unrealized_pl" in p
-        ]
-        if not positions:
-            return [self._t("Open positions: none", "المراكز المفتوحة: لا شيء")]
-        return [
-            self._t(
-                f"Open: {p['qty']:.2f} lots {p['symbol']} from "
-                f"{p['avg_entry_price']:,.2f}, now {self._signed(p['unrealized_pl'])}",
-                f"مفتوح: {p['qty']:.2f} لوت {p['symbol']} من "
-                f"{p['avg_entry_price']:,.2f}، الآن {self._signed(p['unrealized_pl'])}",
-            )
-            for p in positions
-        ]
+        lines = []
+        for p in positions:
+            if not isinstance(p, dict):
+                continue
+            entry = p.get("avg_entry_price", p.get("entry_price"))
+            pnl = p.get("unrealized_pl", p.get("unrealized_pnl"))
+            if entry is None or pnl is None:
+                continue
+            try:
+                qty, entry, pnl = float(p["qty"]), float(entry), float(pnl)
+                symbol = str(p["symbol"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            lines.append(self._t(
+                f"Open: {qty:.2f} lots {symbol} from {entry:,.2f}, now {self._signed(pnl)}",
+                f"مفتوح: {qty:.2f} لوت {symbol} من {entry:,.2f}، الآن {self._signed(pnl)}",
+            ))
+        if len(lines) != len(positions):
+            lines.append(self._t("Some position details are unavailable.", "بعض تفاصيل المراكز غير متاحة."))
+        return lines
 
     def _money(self, value: float) -> str:
         if self._currency == "USD":

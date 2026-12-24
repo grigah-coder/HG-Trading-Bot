@@ -1,123 +1,67 @@
-# HG Trading Bot — Web App
+# HG Trading — web dashboard
 
-Arabic RTL trading dashboard for the [HG-Trading-Bot](../README.md) project.
-Built with **Next.js 14 (App Router)**, **TypeScript**, and a dark theme.
+A responsive Arabic/RTL dashboard for the [HG Trading Bot](../README.md), built
+with Next.js 15 and TypeScript. The bot itself remains **Binance testnet only**.
 
-## Features
+## What is real and what is an example?
 
-- **RTL & Arabic localization** — `dir="rtl"`, Arabic UI throughout, clean
-  dark theme.
-- **Shared asset state** — `activeAsset` (`All`, `Gold`, `EUR`, `BTC`) is
-  global via a React context store; switching it on one view filters every
-  other view instantly.
-- **Bottom navigation (5 tabs)** — Home, Trades, Chart, Bot, Panels.
-- **Trades tab** — KPI strip (Net PnL, Win Rate %, Trade Count) filtered by
-  asset + time window; `Results` / `History` sub-tabs; trade rows with asset,
-  side, lot size, source badge (`Bot`/`Manual`), `entry → exit` price and
-  realized PnL.
-- **Panels tab** — `Performance`, `Training`, `Manager`, `Members`, `Patterns`
-  sub-tabs. The Training card shows a maturity/cooldown verdict, objective
-  selector (`High Accuracy`, `Balanced`, `Higher Profit`), accuracy bars with
-  a breakeven reference line, a `Train Team Now` action, pause/resume notices
-  on manual trades/exits, and counters (learned hours, pending-outcome hours,
-  included user trades).
+- The chart, market cards, technical summary and pattern library use clearly
+  labelled **illustrative data** unless a matching, recent candle snapshot is
+  published by the bot. Example prices are not live quotes or recommendations.
+- The practice-order panel and its example positions exist only in browser
+  memory. Creating or closing one never calls the bot or Binance. They reset
+  on reload, use example prices, and omit fees and slippage.
+- When configured, `bot_state`, `positions` and `trades` are read from
+  Supabase. Bot state is polled every 30 seconds. A position snapshot is shown
+  only when its rows match a recent bot-state snapshot; otherwise it is marked
+  unavailable. The bot's `trades` table contains individual income records,
+  which can include fees and funding, not necessarily completed trades. The
+  screen shows at most the last 100 published records for the displayed
+  assets and does not calculate a live trade win rate, account return or
+  drawdown from those records. New records use broker event time; legacy
+  records fall back to publication time and may contain duplicates.
+- Without Supabase configuration, the trades screen shows labelled examples.
+  If Supabase is configured but returns an error or an empty result, the app
+  does **not** replace it with fake trades.
+- Training, bot start/stop, and placing or closing broker orders are not wired
+  to a control API. The interface does not claim those actions occurred.
+- The accompanying bot currently blocks new Binance entries until verified
+  exchange-protected order routing is implemented. The in-process supervisor
+  cannot protect positions while the bot is offline; check open testnet
+  positions and protection at the exchange.
 
-## Data & guardrails
-
-- **Real data from Supabase** — the API layer (`src/lib/api.ts`) reads live
-  rows from the Supabase instance the bot already publishes to:
-  - `trades` → Trades tab (realized PnL, win rate, trade count).
-  - `bot_state` → Bot tab (running, mode, broker, equity, balance, free
-    margin, open positions, last iteration, last signal/decision, circuit
-    breaker, data staleness).
-  - `positions` / `signals` are available for future views.
-- **Graceful mock fallback** — when Supabase is unconfigured
-  (`NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_ANON_KEY` missing) or a
-  query returns nothing, the app falls back to representative mock data so the
-  UI remains usable during development. Real trades are marked `verified: true`;
-  mock ones carry `simulated: true`.
-- **Normalized schemas** for `trades`, `training_runs`, and `evaluations`
-  (see `src/lib/types.ts`). The API layer is the single seam between UI and
-  backend — UI components never touch Supabase directly.
-- **Simulated metrics labeled** — backtest/simulated figures carry
-  `simulated: true` and are rendered with a "غير موثّق" (non-verified) tag
-  until backed by broker execution.
-- **Auth + rate-limiting on training triggers** — `triggerTraining` requires
-  an auth token and enforces a 30s cooldown per objective.
-
-## Getting started
+## Run locally
 
 ```bash
 cd web
-npm install
-npm run dev      # http://localhost:3000
+npm ci
+npm run dev          # http://localhost:3000
+npm test
+npm run lint
+npm run build
 ```
 
-## Build & lint
+## Connect the bot's read-only data
 
-```bash
-npm run build    # type-check + production build
-npm run lint     # ESLint
-```
+Set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY` in
+`web/.env.local`, or in your deployment environment, and run the bot with
+Supabase publishing enabled. Use the current bot version: it updates
+`bot_state`, publishes current positions, prunes closed position rows after a
+successful broker snapshot, and includes bounded candle data in the existing
+`bot_state.raw` field. The bot service key belongs **only** on the bot/server;
+never put it in a `NEXT_PUBLIC_` variable. Before publishing income events,
+apply the additive SQL migration
+[`supabase/migrations/20261224000000_broker_income_identity.sql`](../supabase/migrations/20261224000000_broker_income_identity.sql)
+to the existing Supabase database. It adds broker-event IDs and timestamps and
+a unique index for idempotent writes; it does not repair old duplicate rows.
+No exchange or Supabase credentials were used to test this change.
 
-## Structure
+The public key is visible in the browser. Configure Supabase Row Level Security
+and authentication appropriate to your deployment: permissive anonymous
+`SELECT` policies expose account and trading information to anyone with the
+project URL and anon key. The bundled read-only client does not implement user
+login. Do not publish private account data under anonymous policies unless that
+exposure is acceptable.
 
-```text
-web/
-├── src/
-│   ├── app/
-│   │   ├── layout.tsx       # RTL, dark theme root
-│   │   ├── page.tsx         # app shell + tab routing
-│   │   └── globals.css      # dark theme styles
-│   ├── components/
-│   │   ├── BottomNav.tsx    # 5-tab bottom navigation
-│   │   ├── AssetPicker.tsx  # shared activeAsset control
-│   │   ├── HomeView.tsx
-│   │   ├── TradesView.tsx   # KPIs + Results/History + trade rows
-│   │   ├── ChartView.tsx
-│   │   ├── BotView.tsx
-│   │   ├── PanelsView.tsx   # 5 sub-tabs + training card
-│   │   └── icons.tsx
-│   └── lib/
-│       ├── types.ts         # canonical schemas (trades/training/evals)
-│       ├── api.ts           # API contract + Supabase-backed data + guards
-│       ├── supabase.ts      # lightweight PostgREST client
-│       ├── store.tsx        # shared app state (activeAsset, tabs)
-│       └── format.ts        # formatting helpers
-├── package.json
-├── tsconfig.json
-└── next.config.js
-```
-
-## Connecting to the live bot
-
-Real data wiring is **done**. The app reads directly from the bot's Supabase
-instance via a lightweight PostgREST client (`src/lib/supabase.ts`) — no
-`@supabase/supabase-js` dependency.
-
-The bot already writes to these tables (`src/trading_bot/api/publisher.py` +
-`src/trading_bot/db/migrations.py`):
-
-| Supabase table | Written by bot | Read by web app |
-| --- | --- | --- |
-| `trades` | realized deals (symbol, side, qty, price, realized_pl, reason) | Trades tab |
-| `bot_state` | 1-row snapshot (running, equity, positions, last signal/decision) | Bot tab |
-| `positions` | open positions | (available for future views) |
-| `signals` | committee signals | (available for future views) |
-
-To go fully live:
-
-1. **Supabase env vars** — set `NEXT_PUBLIC_SUPABASE_URL` and
-   `NEXT_PUBLIC_SUPABASE_ANON_KEY` on the Vercel project (both already
-   configured for `hg-trading-bot-web`). RLS allows anonymous `SELECT`, so
-   the anon key is enough for reads.
-2. **Run the bot** so it publishes rows — see the root
-   [README](../README.md) for bot setup. The bot's
-   `PUBLISH_TRADES=true` and `STATE_API_ENABLED` settings control what it
-   writes.
-3. **Bot control API** (start/stop/pause, committee toggle) — the UI reserves
-   the control buttons; wire them to the bot's HTTP control endpoints when
-   `STATE_API_ENABLED=true` is set.
-
-The function signatures and return types are normalized, so the UI components
-do not need to change when data sources evolve.
+The optional Python state API has no authentication and is not used by the web
+app. Keep it on a trusted network or behind an authenticated proxy.
