@@ -121,11 +121,19 @@ class HealthMonitor:
             },
         }
 
-    def alert(self, message: str, level: str = "error") -> None:
+    def alert(
+        self,
+        message: str,
+        level: str = "error",
+        telegram_message: Optional[str] = None,
+    ) -> None:
         """Emit a levelled alert.
 
         Logs the message, stores it in the recent-alerts ring buffer, and
         forwards it to the configured notifier (when alerting is enabled).
+        ``telegram_message`` (e.g. an Arabic rendering) is forwarded to the
+        notifier instead of ``message`` when given, so the local log stays
+        in English while the chat receives the localized text.
         Never raises.
         """
         level = (level or "error").strip().lower()
@@ -147,7 +155,10 @@ class HealthMonitor:
         # The console notifier would only log the same alert again.
         if self.notifier is not None and not isinstance(self.notifier, ConsoleNotifier):
             try:
-                self.notifier.notify(message, level=level)
+                self.notifier.notify(
+                    telegram_message if telegram_message is not None else message,
+                    level=level,
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Notifier failed: %s", exc)
 

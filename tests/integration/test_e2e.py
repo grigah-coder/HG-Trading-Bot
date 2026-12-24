@@ -188,7 +188,7 @@ class _FakeMonitoring:
     def health_check(self):
         return {"ok": True, "status": "ok"}
 
-    def alert(self, message, level="error"):
+    def alert(self, message, level="error", telegram_message=None):
         self.alerts.append((message, level))
 
     def record_metric(self, name, value):

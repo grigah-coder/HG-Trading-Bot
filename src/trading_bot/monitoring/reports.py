@@ -198,6 +198,10 @@ class Reporter:
             language or getattr(settings, "bot_language", "en") or "en"
         ).strip().lower()
         self.language = "ar" if language_text.startswith("ar") else "en"
+        # (english, arabic) renderings recorded by _t while a report is
+        # built. Terminal/log output is always English; the Arabic twin
+        # is passed to the monitor as Telegram-only text (see _send).
+        self._i18n_pairs: List[Tuple[str, str]] = []
         # An aware datetime in local time.
         self._now = clock or (lambda: datetime.now(timezone.utc).astimezone())
         self._currency = "USD"
@@ -223,14 +227,23 @@ class Reporter:
         return bool(getattr(self.settings, name, default))
 
     def _t(self, en: str, ar: str) -> str:
-        """Return the English or Arabic wording for a message line."""
-        return ar if self.language == "ar" else en
+        """Return the English wording; record the Arabic twin for Telegram.
+
+        Local terminal/log output is always English (Arabic right-to-left
+        text garbles the one-line log layout). When BOT_LANGUAGE=ar,
+        _send rebuilds the Arabic version from the recorded pairs and
+        passes it to the monitor as the Telegram-only text.
+        """
+        if en != ar:
+            self._i18n_pairs.append((en, ar))
+        return en
 
     def _report(self, lines: List[str], level: str, enabled: bool = True) -> None:
         """Send via monitoring when enabled; otherwise only log locally."""
         if enabled:
             self._send(lines, level)
         else:
+            self._i18n_pairs = []
             logger.info("Not sent (disabled in settings): %s", lines[0] if lines else "")
 
     # ------------------------------------------------------------------
@@ -654,11 +667,11 @@ class Reporter:
             self._t(f"Side: {verb_en}", f"الاتجاه: {verb_ar}"),
         ]
         if retcode is not None:
-            text_map = _RETCODE_TEXT_AR if self.language == "ar" else _RETCODE_TEXT
-            text = text_map.get(int(retcode)) or comment or ""
+            en_text = _RETCODE_TEXT.get(int(retcode)) or comment or ""
+            ar_text = _RETCODE_TEXT_AR.get(int(retcode)) or en_text
             lines.append(self._t(
-                f"MT5 retcode: {int(retcode)}" + (f" ({text})" if text else ""),
-                f"رمز MT5: {int(retcode)}" + (f" ({text})" if text else ""),
+                f"MT5 retcode: {int(retcode)}" + (f" ({en_text})" if en_text else ""),
+                f"رمز MT5: {int(retcode)}" + (f" ({ar_text})" if ar_text else ""),
             ))
         if reason:
             lines.append(self._t(f"Detail: {reason}", f"التفاصيل: {reason}"))
@@ -1092,9 +1105,36 @@ class Reporter:
             f"الوقت: {self._clock_text(when)}",
         )
 
+    def _telegram_text(self, english_text: str) -> Optional[str]:
+        """Arabic twin of ``english_text`` for Telegram, or None.
+
+        Applies the (english, arabic) pairs recorded by _t while the
+        report was built, longest first so a short label cannot corrupt a
+        longer line containing it. Consumes the recorded pairs. Returns
+        None when BOT_LANGUAGE is not Arabic (Telegram then receives the
+        English text through the normal alert path).
+        """
+        pairs, self._i18n_pairs = self._i18n_pairs, []
+        if self.language != "ar" or not pairs:
+            return None
+        text = english_text
+        for en, ar in sorted(pairs, key=lambda pair: -len(pair[0])):
+            text = text.replace(en, ar, 1)
+        return text if text != english_text else None
+
     def _send(self, lines: List[str], level: str) -> None:
-        if self.monitoring is not None:
-            self.monitoring.alert("\n".join(lines), level=level)
+        if self.monitoring is None:
+            self._i18n_pairs = []
+            return
+        text = "\n".join(lines)
+        telegram_text = self._telegram_text(text)
+        try:
+            self.monitoring.alert(
+                text, level=level, telegram_message=telegram_text,
+            )
+        except TypeError:
+            # Monitoring implementations predating telegram_message.
+            self.monitoring.alert(text, level=level)
 
 
 __all__ = ["Reporter"]

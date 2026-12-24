@@ -32,6 +32,7 @@ from trading_bot.backtest.engine import (
 from trading_bot.broker.mt5_adapter import Mt5BrokerAdapter
 from trading_bot.config.settings import Settings, load_settings
 from trading_bot.data.mt5_provider import Mt5DataProvider
+from trading_bot.data.news_sentiment import NewsSentimentProvider
 from trading_bot.db.repository import Repository
 from trading_bot.engine import TradingEngine
 from trading_bot.exceptions import TradingBotError
@@ -219,6 +220,14 @@ def main(backtest: bool = False) -> int:
         return 1
 
     broker_adapter = components["broker_adapter"]
+    news_sentiment_provider = None
+    if getattr(settings, "news_sentiment_enabled", False):
+        news_sentiment_provider = NewsSentimentProvider(
+            settings.news_feed_url,
+            cache_seconds=settings.news_sentiment_cache_seconds,
+            max_items=settings.news_sentiment_max_items,
+            timeout=settings.news_feed_timeout_seconds,
+        )
     engine = TradingEngine(
         settings=settings,
         state=state,
@@ -229,6 +238,7 @@ def main(backtest: bool = False) -> int:
         order_manager=components["order_manager"],
         database=components["database"],
         monitoring=components["monitoring"],
+        news_sentiment_provider=news_sentiment_provider,
     )
 
     try:

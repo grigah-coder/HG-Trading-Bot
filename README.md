@@ -137,6 +137,16 @@ it to any chart, and it writes `USD_high_impact_events.csv`. Point
 `NEWS_EVENTS_FILE` at it; entries are then blocked around those events, and a
 missing/stale file blocks entries (fail closed).
 
+Optional live headline sentiment (`NEWS_SENTIMENT_ENABLED=true` plus a
+`NEWS_FEED_URL` RSS/Atom feed): recent gold/USD headlines are scored with a
+keyword lexicon (+1 gold-supportive, -1 gold-hostile); a buy is blocked when
+the score is at or below `-NEWS_SENTIMENT_BLOCK_THRESHOLD` (default 0.35)
+and a sell when at or above the threshold. Exits are never gated. If the
+feed is unreachable the bot trades as usual unless
+`NEWS_SENTIMENT_FAIL_CLOSED=true`. Treat this as a blunt veto on fighting
+the headlines, not a loss guarantee: keyword scoring misses context, and
+the scheduled-event blackout above remains the stricter news protection.
+
 ## Research harness
 
 One command backtests exported CSVs through the *same* strategy and risk code
@@ -229,10 +239,11 @@ returns. Deal notifications are idempotent: broker deal ids already reported
 are persisted (`TELEGRAM_STATE_FILE`), so restarts, reconnects and history
 backfills never resend an old "TRADE OPENED"/"TRADE CLOSED".
 
-Set `BOT_LANGUAGE=ar` for Arabic user-facing messages (Telegram
-notifications and the reporter's terminal lines: startup, trades, blocks,
-failures, heartbeat, daily summary). `BOT_LANGUAGE=en` (the default)
-keeps English. Core engine debug logs stay in English either way.
+Set `BOT_LANGUAGE=ar` for Arabic **Telegram** messages (startup,
+trades, blocks, failures, heartbeat, daily summary). Terminal and
+log output always stays English, so one-line log layouts are never
+garbled by right-to-left text. `BOT_LANGUAGE=en` (the default)
+keeps Telegram in English too.
 
 | Message | Meaning |
 |---|---|
@@ -268,7 +279,7 @@ TELEGRAM_NOTIFY_HEARTBEAT=false       # HEARTBEAT messages to Telegram
 TELEGRAM_HEARTBEAT_INTERVAL_MINUTES=5
 TELEGRAM_RISK_REJECTION_COOLDOWN_MINUTES=30
 DAILY_SUMMARY_TIME=22:00
-BOT_LANGUAGE=en                         # en or ar (Arabic messages)
+BOT_LANGUAGE=en                         # Telegram only: en or ar (Arabic)
 ```
 
 The heartbeat is logged locally every `TELEGRAM_HEARTBEAT_INTERVAL_MINUTES`

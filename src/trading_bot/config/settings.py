@@ -154,6 +154,17 @@ class Settings(BaseModel):
     news_events_file: str = Field(default="")
     news_blackout_before_minutes: int = Field(default=15, ge=0)
     news_blackout_after_minutes: int = Field(default=30, ge=0)
+    # Live headline sentiment (opt-in): an RSS/Atom feed is scored for
+    # gold-supportive (+1) vs gold-hostile (-1) headlines; entries running
+    # strongly against the score are blocked. Unavailable feed fails open
+    # unless news_sentiment_fail_closed is set.
+    news_sentiment_enabled: bool = Field(default=False)
+    news_feed_url: str = Field(default="")
+    news_sentiment_cache_seconds: int = Field(default=900, ge=0)
+    news_sentiment_max_items: int = Field(default=25, ge=1, le=200)
+    news_sentiment_block_threshold: float = Field(default=0.35, ge=0.0, le=1.0)
+    news_sentiment_fail_closed: bool = Field(default=False)
+    news_feed_timeout_seconds: float = Field(default=5.0, gt=0)
 
     # ------------------------------------------------------------------
     # Risk controls
@@ -215,9 +226,9 @@ class Settings(BaseModel):
     # Minimum minutes between identical TRADE BLOCKED messages (same symbol,
     # side and reason), so a persistent rejection cannot spam the chat.
     telegram_risk_rejection_cooldown_minutes: int = Field(default=30, ge=0)
-    # Language for user-facing messages (Telegram notifications and the
-    # reporter's terminal lines): "en" or "ar" (Arabic). Core engine
-    # debug logs stay in English either way.
+    # Language for Telegram messages only: "en" or "ar" (Arabic).
+    # Terminal/log output always stays in English so one-line log layouts
+    # are never garbled by right-to-left text.
     bot_language: str = Field(default="en")
     # Local time (HH:MM) of the daily summary; empty turns it off.
     daily_summary_time: str = Field(default="22:00")
@@ -414,6 +425,21 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         news_events_file=os.getenv("NEWS_EVENTS_FILE", "").strip(),
         news_blackout_before_minutes=int(os.getenv("NEWS_BLACKOUT_BEFORE_MINUTES", "15")),
         news_blackout_after_minutes=int(os.getenv("NEWS_BLACKOUT_AFTER_MINUTES", "30")),
+        news_sentiment_enabled=_env_bool("NEWS_SENTIMENT_ENABLED", False),
+        news_feed_url=os.getenv("NEWS_FEED_URL", "").strip(),
+        news_sentiment_cache_seconds=int(
+            os.getenv("NEWS_SENTIMENT_CACHE_SECONDS", "900")
+        ),
+        news_sentiment_max_items=int(os.getenv("NEWS_SENTIMENT_MAX_ITEMS", "25")),
+        news_sentiment_block_threshold=float(
+            os.getenv("NEWS_SENTIMENT_BLOCK_THRESHOLD", "0.35")
+        ),
+        news_sentiment_fail_closed=_env_bool(
+            "NEWS_SENTIMENT_FAIL_CLOSED", False
+        ),
+        news_feed_timeout_seconds=float(
+            os.getenv("NEWS_FEED_TIMEOUT_SECONDS", "5.0")
+        ),
         position_size_pct=float(os.getenv("POSITION_SIZE_PCT", "1.0")),
         max_position_notional=float(os.getenv("MAX_POSITION_NOTIONAL", "0")),
         max_portfolio_risk_pct=float(os.getenv("MAX_PORTFOLIO_RISK_PCT", "0.0025")),
