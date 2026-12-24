@@ -35,6 +35,8 @@ class AppState:
         self.database: Optional[Any] = None
         self.monitoring: Optional[Any] = None
         self.committee: Optional[Any] = None
+        self.supervisor: Optional[Any] = None
+        self.state_publisher: Optional[Any] = None
         # Risk/runtime snapshot
         self.circuit_breaker_tripped = False
         self.circuit_breaker_tripped_at: Optional[datetime] = None

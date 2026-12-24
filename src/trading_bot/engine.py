@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 from trading_bot.committee.decision import DecisionAction
 from trading_bot.config.settings import Settings
 from trading_bot.data.events import UsdEventCalendar, events_file_is_fresh
+from trading_bot.supervisor.trade_supervisor import ExitAction, TradeSupervisor
 from trading_bot.exceptions import (
     ConfigurationError,
     RiskDataUnavailableError,
@@ -177,6 +178,8 @@ class TradingEngine:
         monitoring: Optional[Monitoring] = None,
         news_sentiment_provider: Optional[Any] = None,
         committee: Optional[Any] = None,
+        supervisor: Optional[TradeSupervisor] = None,
+        state_publisher: Optional[Any] = None,
     ) -> None:
         self.settings = settings
         self.state = state
@@ -194,6 +197,13 @@ class TradingEngine:
         self.committee = committee
         # symbol -> committee Decision for the current pass (recomputed once).
         self._committee_cache: Dict[str, Optional[Any]] = {}
+        # Phase B: Trade Supervisor. Actively watches open trades each pass —
+        # trails winners, early-exits losers, lets runners run. None disables
+        # it (broker SL/TP alone manage exits).
+        self.supervisor = supervisor
+        # Phase C: State publisher. Pushes live state/positions/signals/trades
+        # to Supabase for the web dashboard (real-time). None disables it.
+        self.state_publisher = state_publisher
         self.reporter = Reporter(
             settings=settings, monitoring=monitoring,
             broker=broker_adapter, database=database, risk=risk_engine,
@@ -588,6 +598,12 @@ class TradingEngine:
                     order.get("stop_price"), order.get("limit_price"),
                     decision.get("planned_risk_usd"),
                 )
+                # Phase B: tell the supervisor the planned entry stop so it can
+                # set the initial stop / risk distance when the fill appears.
+                if self.supervisor is not None:
+                    self.supervisor.note_entry(
+                        str(order.get("symbol") or ""), order.get("stop_price"),
+                    )
                 self._last_order_attempt = (
                     f"{str(order.get('side') or '').upper()} "
                     f"{order.get('symbol')} requested"
@@ -665,6 +681,9 @@ class TradingEngine:
 
             # 8-10. Reconciliation + persistence + monitoring
             self._reconcile(summary)
+            # 8b. Phase B: Trade Supervisor — actively manage exits on open
+            # trades (trail winners, early-exit losers, let runners run).
+            self._run_supervisor(summary, bars)
             self._emit_metrics(summary)
 
         except Exception as exc:  # noqa: BLE001 - never crash the loop
@@ -820,6 +839,15 @@ class TradingEngine:
                     decisions[symbol] = self.committee.decide(
                         symbol, bars.get(symbol, []), sym_positions, account,
                     )
+                    # Phase C: log the committee decision to Supabase.
+                    publisher = getattr(self, "state_publisher", None)
+                    if publisher is not None:
+                        try:
+                            publisher.publish_signal(decisions[symbol])
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug(
+                                "signal publish failed for %s: %s", symbol, exc
+                            )
                 except Exception as exc:  # noqa: BLE001
                     summary["errors"].append(f"committee error: {exc}")
                     logger.warning(
@@ -1243,6 +1271,13 @@ class TradingEngine:
         self.reporter.status([e for e in summary["errors"] if e != _HALTED])
         self.reporter.daily_summary()
         self._maybe_heartbeat(summary)
+        # Phase C: publish live state to Supabase for the web dashboard.
+        publisher = getattr(self, "state_publisher", None)
+        if publisher is not None:
+            try:
+                publisher.publish(self)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("state publish failed: %s", exc)
         return summary
 
     def _heartbeat_snapshot(self, summary: Dict[str, Any]) -> Dict[str, Any]:
@@ -1614,6 +1649,58 @@ class TradingEngine:
         logger.info("Closed position %s (qty=%.4f)", symbol, qty)
         return True
 
+    def _run_supervisor(
+        self, summary: Dict[str, Any], bars: Dict[str, List[Dict[str, Any]]],
+    ) -> None:
+        """Phase B: evaluate and execute active exits for open trades.
+
+        Runs after reconciliation so positions and fills are current. Each
+        :class:`ExitAction` is closed through the normal exit path
+        (:meth:`_close_held`); a position the broker already closed simply
+        won't be reported and is skipped by the supervisor's reconcile.
+        """
+        if self.supervisor is None:
+            return
+        positions = self._fetch_positions(summary)
+        if not positions:
+            return
+        try:
+            actions: List[ExitAction] = self.supervisor.update(positions, bars)
+        except Exception as exc:  # noqa: BLE001
+            summary["errors"].append(f"supervisor error: {exc}")
+            logger.warning("Trade supervisor failed: %s", exc)
+            return
+        for action in actions:
+            pos_side = str(action.state.get("side", "long")).lower()
+            signal = {
+                "symbol": action.symbol,
+                "side": action.side,
+                "signal_id": f"supervisor:{action.reason}:{action.symbol}",
+            }
+            position = {
+                "symbol": action.symbol,
+                "side": pos_side,
+                "qty": action.qty,
+                "ticket": action.ticket,
+            }
+            logger.info(
+                "Supervisor %s %s (%s) entry=%.5f current=%.5f pnl=%.2f%%",
+                action.reason, action.symbol, action.side,
+                action.entry_price, action.current_price, action.pnl_pct * 100,
+            )
+            ok = self._close_held(signal, position, summary)
+            if ok:
+                self.supervisor.drop(action.symbol)
+                self._discard_pending_exit(action.symbol, action.side)
+                # _close_held already counted the order/exit in the summary.
+            else:
+                # Close failed (rejected/not filled): keep watching it and
+                # retry next pass; it stays tracked by the supervisor.
+                summary["failed"] += 1
+                summary["errors"].append(
+                    f"supervisor exit failed for {action.symbol} ({action.reason})"
+                )
+
     def _fetch_account(self, summary: Dict[str, Any]) -> Dict[str, Any]:
         if self.broker_adapter is None:
             return {}
@@ -1781,6 +1868,13 @@ class TradingEngine:
                 logger.warning("Could not save deal %s: %s", deal["deal_id"], exc)
         if saved is not None:  # not already recorded before a restart
             self.state.increment("orders_filled")
+        # Phase C: log the realized trade to Supabase for the dashboard.
+        publisher = getattr(self, "state_publisher", None)
+        if publisher is not None:
+            try:
+                publisher.publish_trade(deal)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("trade publish failed for %s: %s", deal, exc)
         # Telegram notification, exactly once per broker deal. The persisted
         # notified set (plus the DB's own dedup) makes restarts, reconnects
         # and history backfills safe: an already-reported deal is never
