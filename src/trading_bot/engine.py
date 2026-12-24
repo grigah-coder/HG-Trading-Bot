@@ -182,6 +182,7 @@ class TradingEngine:
         self.reporter = Reporter(
             settings=settings, monitoring=monitoring,
             broker=broker_adapter, database=database, risk=risk_engine,
+            language=str(getattr(settings, "bot_language", "en") or "en"),
         )
 
         self._iteration = 0

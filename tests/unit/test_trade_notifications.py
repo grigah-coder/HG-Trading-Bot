@@ -719,3 +719,51 @@ def test_default_per_trade_risk_fits_daily_limit():
 def test_heartbeat_interval_must_be_positive():
     with pytest.raises(ValueError):
         _settings(telegram_heartbeat_interval_minutes=0)
+
+# ---------------------------------------------------------------------------
+# Arabic messages (BOT_LANGUAGE=ar)
+# ---------------------------------------------------------------------------
+
+def test_reporter_arabic_trade_opened_and_closed():
+    broker = FakeBroker(positions=[_position()])
+    reporter, mon = _reporter(
+        broker=broker, settings=_settings(bot_language="ar"),
+    )
+    reporter.deal(_deal())
+    assert mon.find("تم فتح صفقة")
+    assert mon.find("شراء (طويل)")
+    assert mon.find("وقف الخسارة")
+    assert not mon.find("TRADE OPENED —")
+
+    mon.alerts.clear()
+    broker.positions = []
+    reporter.deal(_deal(
+        side="sell", is_exit=True, price=3700.0, quantity=0.05,
+        profit=2.5, commission=-0.25, swap=0.0, fee=0.0, net=2.25,
+        reason="take-profit",
+    ))
+    assert mon.find("أُغلقت الصفقة")
+    assert mon.find("جني الأرباح")
+    assert mon.find("الربح/الخسارة المحقق")
+    assert not mon.find("TRADE CLOSED")
+
+
+def test_reporter_arabic_signal_and_startup():
+    reporter, mon = _reporter(settings=_settings(bot_language="ar"))
+    reporter.signal_detected({
+        "symbol": "XAUUSD", "side": "buy", "price": 3650.23,
+    })
+    assert mon.find("إشارة — XAUUSD")
+    assert mon.find("ليست صفقة منفذة")
+    assert not mon.find("SIGNAL —")
+
+    reporter.started()
+    assert mon.find("بدأ بوت HG")
+    assert mon.find("المراكز المفتوحة")
+
+
+def test_reporter_language_resolution():
+    reporter_en, _ = _reporter(settings=_settings())
+    assert reporter_en.language == "en"
+    reporter_ar, _ = _reporter(settings=_settings(bot_language="ar"))
+    assert reporter_ar.language == "ar"
