@@ -29,7 +29,7 @@ import MetaTrader5 as mt5  # pyright: ignore[reportMissingImports]  # noqa: N813
 
 from trading_bot.cache import TTLCache
 from trading_bot.config.settings import Settings
-from trading_bot.data.events import is_friday_no_entry, is_rollover_blackout
+from trading_bot.data.events import is_entry_session_open
 from trading_bot.data.validation import DataValidationError, validate_bar, validate_bars
 from trading_bot.exceptions import MarketDataError
 from trading_bot.logging_config import get_logger
@@ -282,19 +282,12 @@ class Mt5DataProvider:
         except Exception:  # noqa: BLE001
             tz = timezone.utc
         local = self._clock().astimezone(tz)
-        if local.weekday() == 5:  # Saturday
-            return False
-        if is_friday_no_entry(local, _hhmm(getattr(settings, "friday_no_entry_time", "17:00"), 17, 0)):
-            return False
-        if local.weekday() == 6 and local.time() < datetime_time(18, 0):
-            return False
-        if is_rollover_blackout(
+        return is_entry_session_open(
             local,
-            _hhmm(getattr(settings, "rollover_time", "17:00"), 17, 0),
-            int(getattr(settings, "rollover_blackout_minutes", 0) or 0),
-        ):
-            return False
-        return True
+            friday_cutoff=_hhmm(getattr(settings, "friday_no_entry_time", "17:00"), 17, 0),
+            rollover=_hhmm(getattr(settings, "rollover_time", "17:00"), 17, 0),
+            blackout_minutes=int(getattr(settings, "rollover_blackout_minutes", 0) or 0),
+        )
 
     def is_data_fresh(self, symbol: str, max_age_minutes: float = 5.0) -> bool:
         """Return True when the latest data for ``symbol`` is recent enough."""

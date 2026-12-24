@@ -6,15 +6,14 @@
 //| script (run inside the terminal on a DEMO chart) is how the bot   |
 //| obtains calendar events — past values for backtests and future    |
 //| scheduled releases for the live news blackout. Re-run it about    |
-//| weekly with ToDate a couple of weeks ahead so future releases     |
-//| are present in the file the bot reads (NEWS_EVENTS_FILE).         |
+//| weekly: with ToDate left at 0 it exports DaysAhead days ahead, so |
+//| future releases are in the file the bot reads (NEWS_EVENTS_FILE). |
 //|                                                                   |
-//| Compile in MetaEditor first. This file was rewritten against the  |
-//| documented MQL5 calendar API (MqlCalendarValue,                   |
-//| CalendarValueHistory with an importance filter,                   |
-//| CalendarEventById) but could not be compiled in the environment   |
-//| it was written in — verify the CalendarValueHistory overload     |
-//| against your terminal build in MetaEditor before relying on it.   |
+//| Compile in MetaEditor first. Importance and name belong to the    |
+//| event (MqlCalendarEvent), not to the value, and                   |
+//| CalendarValueHistory filters by currency, not by importance. This |
+//| follows the published MQL5 reference but has not been compiled    |
+//| where it was written: MetaEditor's result is the final word.      |
 // +------------------------------------------------------------------+
 #property copyright "HG Trading Bot"
 #property link      ""
@@ -24,7 +23,8 @@
 // Inputs
 input string   OutFile                = "USD_high_impact_events.csv"; // TSV output (Common Files folder)
 input datetime FromDate               = D'2018-01-01 00:00';          // export from (broker server time)
-input datetime ToDate                 = D'2026-11-30 23:59';          // export to (broker server time; may be future)
+input datetime ToDate                 = 0;                            // export to (broker server time); 0 = DaysAhead from now
+input int      DaysAhead              = 21;                           // future days to include when ToDate is 0
 input double   ServerStandardOffsetHrs = 2.0;                         // server UTC offset in winter (EET = 2)
 input bool     UseEuropeanDst         = true;                         // DST: last Sun Mar -> last Sun Oct
 input double   DstExtraHours          = 1.0;                          // extra offset during DST
@@ -79,24 +79,12 @@ datetime ServerToUtc(datetime server_time)
    return server_time - (datetime)ServerOffsetSeconds(server_time);
   }
 
-string ImpactName(ulong impact)
+// ISO date (2026-12-23 13:30:00); TimeToString alone writes 2026.12.23.
+string Stamp(datetime moment)
   {
-   switch(impact)
-     {
-      case CALENDAR_IMPACT_NONE:     return "none";
-      case CALENDAR_IMPACT_LOW:      return "low";
-      case CALENDAR_IMPACT_MODERATE: return "moderate";
-      case CALENDAR_IMPACT_HIGH:     return "high";
-      default:                       return "unknown";
-     }
-  }
-
-string EventName(ulong event_id)
-  {
-   MqlCalendarEvent event;
-   if(CalendarEventById(event_id, event))
-      return event.name;
-   return "";
+   string text = TimeToString(moment, TIME_DATE | TIME_MINUTES | TIME_SECONDS);
+   StringReplace(text, ".", "-");
+   return text;
   }
 
 string Clean(string text)
@@ -113,14 +101,18 @@ string Clean(string text)
 void OnStart()
   {
    Print("=== ExportUSDEvents.mq5 ===");
-   Print("Terminal build: ", TerminalInfoString(TERMINAL_BUILD));
+   Print("Terminal build: ", TerminalInfoInteger(TERMINAL_BUILD));
    Print("Terminal name:  ", TerminalInfoString(TERMINAL_NAME));
 
    // ---- Server-time sanity check (sign matters) ----
    // offset = server_now - UTC_now. Compare with the configured rule
    // evaluated at server_now; warn loudly on a mismatch.
-   long actual_offset = (long)(TimeCurrent() - TimeGMT());
-   long expected_now  = ServerOffsetSeconds(TimeCurrent());
+   // TimeCurrent() is the time of the last tick, so it lags the clock, and
+   // by hours on a closed market. TimeTradeServer() keeps running; rounding
+   // to half an hour removes the remaining seconds of clock difference.
+   datetime server_now = TimeTradeServer();
+   long actual_offset  = (long)MathRound((double)(server_now - TimeGMT()) / 1800.0) * 1800;
+   long expected_now   = ServerOffsetSeconds(server_now);
    Print("Server offset from UTC now: actual ", actual_offset / 3600.0,
          "h, configured rule ", expected_now / 3600.0, "h");
    if(actual_offset != expected_now)
@@ -128,27 +120,23 @@ void OnStart()
             "not match the live server offset. Fix the inputs — historical "
             "UTC conversion depends on them.");
 
-   // ---- Fetch high-impact USD calendar values ----
-   // Importance-filter overload of CalendarValueHistory. Empty country /
-   // event arrays mean "all"; USD is enforced by the currency post-filter.
-   ulong importance_filter[1];
-   importance_filter[0] = CALENDAR_IMPACT_HIGH;
-   int country_ids[];
-   int event_ids[];
+   // ---- Fetch USD calendar values ----
+   datetime to_date = ToDate;
+   if(to_date == 0)
+      to_date = TimeTradeServer() + DaysAhead * 86400;
 
    MqlCalendarValue values[];
-   int total = CalendarValueHistory(values, FromDate, ToDate,
-                                    importance_filter, country_ids, event_ids);
-   // CalendarValueHistory returns the number of values (a negative value
-   // with GetLastError() set means the call failed, e.g. wrong overload
-   // for this terminal build).
-   if(total < 0)
+   ResetLastError();
+   CalendarValueHistory(values, FromDate, to_date, NULL, "USD");
+   int total      = ArraySize(values);
+   int last_error = GetLastError();
+   if(total == 0)
      {
-      Print("ERROR: CalendarValueHistory failed with error ", GetLastError(),
-            ". Verify the overload signature in MetaEditor for this build.");
+      Print("ERROR: CalendarValueHistory returned nothing (error ", last_error,
+            "). Nothing was written.");
       return;
      }
-   Print("CalendarValueHistory returned ", total, " values.");
+   Print("CalendarValueHistory returned ", total, " USD values.");
 
    // ---- Write TSV (tab-separated; event names may contain commas) ----
    int handle = FileOpen(OutFile, FILE_WRITE | FILE_TXT | FILE_COMMON | FILE_ANSI);
@@ -159,41 +147,40 @@ void OnStart()
      }
 
    FileWrite(handle,
-             "timestamp_utc\tserver_time\tcountry_id\tcurrency\tevent_id\t"
-             "event\timpact\tactual\tforecast\tprevious\trevised\tperiod");
+             "timestamp_utc\tserver_time\tcurrency\tevent_id\t"
+             "event\timpact\tactual\tforecast\tprevious");
 
-   long written = 0;
+   long     written     = 0;
+   datetime last_server = 0;
    for(int i = 0; i < total; i++)
      {
-      MqlCalendarValue value = values[i];
-      if(value.impact != CALENDAR_IMPACT_HIGH)
+      MqlCalendarEvent event;
+      if(!CalendarEventById(values[i].event_id, event))
          continue;
-      if(StringCompare(value.currency, "USD", false) != 0)
+      if(event.importance != CALENDAR_IMPORTANCE_HIGH)
          continue;
 
-      datetime server_ts = value.time;
+      datetime server_ts = values[i].time;
       datetime utc_ts    = ServerToUtc(server_ts);
 
-      string line = StringFormat(
-         "%s\t%s\t%d\t%s\t%I64u\t%s\t%s\t%f\t%f\t%f\t%f\t%s",
-         TimeToString(utc_ts, TIME_DATE | TIME_MINUTES | TIME_SECONDS),
-         TimeToString(server_ts, TIME_DATE | TIME_MINUTES | TIME_SECONDS),
-         value.country_id,
-         value.currency,
-         value.event_id,
-         Clean(EventName(value.event_id)),
-         ImpactName(value.impact),
-         value.actual,
-         value.forecast,
-         value.previous,
-         value.revised,
-         Clean(value.period));
+      // DoubleToString of an unset value prints "nan"; the bot ignores it.
+      string line = Stamp(utc_ts) + "\t" + Stamp(server_ts) + "\tUSD\t"
+                    + IntegerToString((long)values[i].event_id) + "\t"
+                    + Clean(event.name) + "\thigh\t"
+                    + DoubleToString(values[i].GetActualValue(), 4) + "\t"
+                    + DoubleToString(values[i].GetForecastValue(), 4) + "\t"
+                    + DoubleToString(values[i].GetPreviousValue(), 4);
       FileWrite(handle, line);
+      last_server = MathMax(last_server, server_ts);
       written++;
      }
 
    FileClose(handle);
-   Print("Wrote ", written, " high-impact USD events to ", OutFile);
+   Print("Wrote ", written, " high-impact USD events to ", OutFile,
+         "; the last one is at ", Stamp(last_server), " server time.");
+   if(last_server <= TimeTradeServer())
+      Print("WARNING: no future events in the file. The bot refuses new "
+            "entries until an export includes upcoming releases.");
    Print("Copy the file into the bot's NEWS_EVENTS_FILE path and do not "
          "commit it if it embeds broker/account specifics (it should not).");
    Print("=== done ===");

@@ -24,6 +24,7 @@ from trading_bot.backtest.metrics import (
     total_return,
     win_rate,
 )
+from trading_bot.config.settings import Settings
 
 # ---------------------------------------------------------------------------
 # Test doubles
@@ -618,8 +619,6 @@ class TestPeriodsPerYear:
 
     def test_settings_timeframe_is_used(self):
         """The configured indicator timeframe drives the default."""
-        from trading_bot.config.settings import Settings
-
         settings = Settings(
             mt5_login=12345,
             mt5_password="password",
@@ -632,3 +631,52 @@ class TestPeriodsPerYear:
             {}, FakeStrategy(), FakeRiskEngine()
         )
         assert result.periods_per_year == pytest.approx(78 * 252)
+
+
+def test_backtest_flip_is_sized_after_the_realized_loss():
+    """The new side of a flip sees the loss of the position it replaces."""
+
+    class BudgetRisk(PassThroughRisk):
+        lost = 0.0
+
+        def record_loss(self, usd, **_kwargs):
+            self.lost += usd
+
+        def assess(self, signal, account, positions):
+            decision = super().assess(signal, account, positions)
+            decision["qty"] = 4.0 if self.lost else 10.0
+            return decision
+
+    bars = {"AAPL": [
+        _tbar("AAPL", 100, 101, 99, 100, 0),
+        _tbar("AAPL", 100, 101, 99, 100, 1),
+        _tbar("AAPL", 95, 96, 94, 95, 2),
+        _tbar("AAPL", 95, 96, 94, 95, 3),
+        _tbar("AAPL", 95, 96, 94, 95, 4),
+    ]}
+    strategy = ScriptedStrategy({1: [_signal()], 3: [_signal(side="sell")]})
+    result = BacktestEngine(BacktestConfig(slippage_pct=0.0, spread_pct=0.0)).run(
+        bars, strategy, BudgetRisk(),
+    )
+    assert [(t.side, t.quantity) for t in result.trades] == [("buy", 10.0), ("sell", 4.0)]
+
+
+def test_exit_only_signal_closes_but_never_opens():
+    bars = {"AAPL": [_tbar("AAPL", 100, 101, 99, 100, i) for i in range(5)]}
+    strategy = ScriptedStrategy({
+        1: [_signal()], 2: [{**_signal(side="sell"), "exit_only": True}],
+        4: [{**_signal(), "exit_only": True}],
+    })
+    result = BacktestEngine().run(bars, strategy, PassThroughRisk())
+    assert [t.side for t in result.trades] == ["buy"]
+    assert result.trades[0].exit_reason == "sell_signal"
+
+
+def test_backtest_allows_sunday_evening_entries_like_the_live_bot():
+    engine = BacktestEngine(settings=Settings(risk_state_file=""))
+    for stamp, blocked in (
+        ("2026-12-13T22:30:00+00:00", True),   # Sunday 17:30 New York
+        ("2026-12-13T23:30:00+00:00", False),  # Sunday 18:30 New York
+        ("2026-12-12T15:00:00+00:00", True),   # Saturday
+    ):
+        assert engine._entry_filter_blocks({"timestamp": stamp, "close": 3600.0}) is blocked

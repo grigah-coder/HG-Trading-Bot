@@ -310,15 +310,19 @@ def _run_backtest(settings: Settings) -> int:
         )
         return 1
 
-    spread_pct = max(
-        specs[symbol].spread / 2 / float(symbol_bars[-1]["close"])
-        for symbol, symbol_bars in bars.items()
-    )
+    if settings.backtest_commission_per_lot is None and not any(
+        spec.commission_per_lot or spec.commission_per_fill for spec in specs.values()
+    ):
+        logger.warning(
+            "Backtest charges no commission: MT5 does not report one. If your "
+            "account pays commission, set BACKTEST_COMMISSION_PER_LOT in .env"
+        )
     engine = BacktestEngine(
         config=BacktestConfig(
             initial_capital=100_000.0,
             slippage_pct=_BACKTEST_SLIPPAGE_PCT,
-            spread_pct=spread_pct,
+            commission_per_lot=settings.backtest_commission_per_lot,
+            spread_usd=max(spec.spread for spec in specs.values()),
             periods_per_year=periods_per_year_for_timeframe(
                 settings.indicator_timeframe, GOLD_MINUTES_PER_SESSION,
             ),

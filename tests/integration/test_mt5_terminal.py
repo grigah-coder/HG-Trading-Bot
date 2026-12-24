@@ -369,3 +369,116 @@ def test_backtest_ignores_the_live_halt(bot, settings, terminal):
     before = open(settings.risk_state_file).read()
     assert app._run_backtest(settings) == 0
     assert open(settings.risk_state_file).read() == before
+
+
+# ---------------------------------------------------------------------------
+# Flips, missed bars and commission
+# ---------------------------------------------------------------------------
+def test_flip_is_sized_after_the_loss_it_just_realized(bot, terminal):
+    bot.buy()  # 0.05 lots at 3650.23
+    terminal.bid = 3630.0
+    summary = bot.step(CROSS_DOWN)  # about -$101 of the $250 daily budget
+    assert summary["exits"] == 1
+    short = terminal.positions[-1]
+    assert short.type == terminal.POSITION_TYPE_SELL
+    # $149 left / ((3500 * 1.2% + 0.23) * 100) = 0.035 lots, not 0.05.
+    assert short.volume == 0.03
+
+
+def test_flip_reserves_the_loss_when_the_deal_is_published_late(
+    bot, terminal, monkeypatch,
+):
+    position = bot.buy()
+    terminal.bid = 3630.0
+    position.profit = -101.15
+    real = terminal.history_deals_get
+    monkeypatch.setattr(terminal, "history_deals_get", lambda *a, **k: tuple(
+        d for d in real(*a, **k) if d.entry == terminal.DEAL_ENTRY_IN
+    ))
+    bot.step(CROSS_DOWN)
+    assert terminal.positions[-1].volume == 0.03
+
+
+def test_cross_missed_while_disconnected_closes_the_position(
+    bot, terminal, monkeypatch,
+):
+    bot.buy()
+    now = terminal.server_time()
+    # An hour later the cross down is several bars old, so no signal fires.
+    monkeypatch.setattr(terminal, "server_time", lambda: now + 3600)
+    monkeypatch.setattr(bot.parts["data_provider"], "is_data_fresh", lambda _s: True)
+    clock = bot.parts["data_provider"]
+    later = datetime.now(timezone.utc) + timedelta(hours=1)
+    monkeypatch.setattr(clock, "_clock", lambda: later)
+    falling = [*[3650.0 + i * 0.1 for i in range(45)], *[3600.0 - i for i in range(15)]]
+    summary = bot.step(falling)
+    assert summary["exits"] == 1, summary
+    assert terminal.positions == []
+
+
+def test_no_review_while_bars_are_seen_one_by_one(bot, terminal, monkeypatch):
+    bot.step(FLAT)
+    monkeypatch.setattr(
+        bot.engine, "_review_positions",
+        lambda *_a: pytest.fail("no bar was missed"),
+    )
+    bot.step(FLAT)
+
+
+def test_backtest_charges_the_configured_commission(settings, terminal, monkeypatch):
+    results = []
+    real_run = app.BacktestEngine.run
+
+    def run(self, *args, **kwargs):
+        results.append(real_run(self, *args, **kwargs))
+        return results[-1]
+
+    monkeypatch.setattr(app.BacktestEngine, "run", run)
+    terminal.closes = _waves()
+    for commission in (None, 3.5):
+        app._run_backtest(settings.model_copy(
+            update={"backtest_commission_per_lot": commission},
+        ))
+    free, charged = results
+    assert free.trades and all(t.entry_commission == 0 for t in free.trades)
+    first = charged.trades[0]
+    assert first.entry_commission == pytest.approx(3.5 * first.quantity)
+
+
+def test_exit_only_signal_closes_without_opening_the_other_side(bot, terminal):
+    bot.buy()
+    strategy = bot.parts["strategy"]
+    strategy.htf_timeframe = "1 hour"  # no trend bars: every entry is refused
+    bot.engine._load_htf_bars = lambda _symbol: None
+    terminal.bid = 3640.0
+    summary = bot.step(CROSS_DOWN)
+    assert summary["exits"] == 1
+    assert terminal.positions == []
+
+
+def test_news_sentiment_refuses_the_entry_but_keeps_the_exit(bot, terminal):
+    """Headlines veto the new side of a flip, never the close of the old one."""
+    class Bullish:
+        def score(self):
+            return 0.9
+
+    bot.buy()
+    bot.engine.news_sentiment_provider = Bullish()
+    terminal.bid = 3640.0
+    summary = bot.step(CROSS_DOWN)
+    assert (summary["exits"], summary["entries_blocked"]) == (1, 1)
+    assert terminal.positions == []
+
+
+def test_news_sentiment_keeps_a_waiting_exit(bot, terminal):
+    """An exit queued by a position review is not an entry to veto."""
+    class Bullish:
+        def score(self):
+            return 0.9
+
+    bot.buy()
+    bot.engine.news_sentiment_provider = Bullish()
+    bot.engine._add_pending_exit("XAUUSD", "sell")
+    summary = bot.step(FLAT)
+    assert (summary["exits"], summary["entries_blocked"]) == (1, 0)
+    assert terminal.positions == []

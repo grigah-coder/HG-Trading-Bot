@@ -236,6 +236,7 @@ def run_once(
         htf_timeframe=htf_timeframe,
         htf_trend_period=htf_period,
     )
+    # Buy-and-hold enters once, at the first price.
     first_close = float(bars[0]["close"])
     spread_pct = (spread_usd / 2.0) / first_close if first_close > 0 else 0.0
     spec = InstrumentSpec(
@@ -281,7 +282,7 @@ def run_once(
         config=BacktestConfig(
             initial_capital=capital,
             slippage_pct=slippage_pct,
-            spread_pct=spread_pct,
+            spread_usd=spread_usd,
             periods_per_year=periods_per_year,
             allow_short=allow_short,
             events=events,
@@ -304,6 +305,14 @@ def run_once(
         periods_per_year=periods_per_year,
     )
     report["trades"] = [t.to_dict() for t in result.trades]
+    if not result.trades and result.signals_rejected:
+        report["warning"] = (
+            f"no trades: all {result.signals_rejected} entries were rejected by "
+            f"the risk engine. {settings.max_portfolio_risk_pct:.2%} of "
+            f"${capital:,.0f} is ${capital * settings.max_portfolio_risk_pct:,.2f} "
+            f"at risk per trade; if the smallest lot risks more, raise --capital"
+        )
+        print(f"WARNING: {report['warning']}", file=sys.stderr)
     return report
 
 

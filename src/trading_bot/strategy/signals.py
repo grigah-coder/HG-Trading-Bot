@@ -301,12 +301,14 @@ class MovingAverageCrossStrategy(Strategy):
             last_ts, price,
         )
 
-        if not self._htf_allows(symbol, side, last_bar):
+        # The trend filter refuses entries only: an opposite cross must still
+        # be able to close a held position.
+        exit_only = not self._htf_allows(symbol, side, last_bar)
+        if exit_only:
             logger.info(
-                "MA cross %s %s blocked by %s trend filter",
+                "MA cross %s %s: entry blocked by %s trend filter (exit only)",
                 side, symbol, self.htf_timeframe,
             )
-            return None
 
         # Stop/target distances: ATR-based when enabled and available.
         stop_pct = self.stop_loss_pct
@@ -341,6 +343,7 @@ class MovingAverageCrossStrategy(Strategy):
                 "trigger_bar": last_ts,
                 "stop_source": stop_source,
             },
+            exit_only=exit_only,
         )
         logger.info(
             "MA cross signal %s %s @ %.4f (fast=%.4f slow=%.4f)",
