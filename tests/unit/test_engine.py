@@ -16,13 +16,13 @@ from trading_bot.state import AppState
 
 def _make_settings(**overrides):
     data = dict(
-        mt5_login=12345,
-        mt5_password="password",
-        mt5_server="Demo-Server",
-        mt5_demo_only=True,
+        binance_api_key="test-key",
+        binance_api_secret="test-secret",
+        binance_testnet=True,
+        binance_symbol="XAUUSDT",
         trading_mode="paper",
         live_trading_enabled=False,
-        watchlist=["XAUUSD"],
+        watchlist=["XAUUSDT"],
         indicator_lookback=50,
         indicator_timeframe="5 minutes",
         risk_state_file="",
@@ -212,27 +212,26 @@ def test_engine_validation_paper_only():
     # Bypass pydantic construction validation to simulate a live-mode
     # settings object; engine.validate must reject it.
     settings = Settings.model_construct(
-        mt5_login=12345,
-        mt5_password="password",
-        mt5_server="Demo-Server",
-        mt5_demo_only=False,
+        binance_api_key="key",
+        binance_api_secret="secret",
+        binance_testnet=False,
         trading_mode="live",
         live_trading_enabled=True,
-        watchlist=["XAUUSD"],
+        watchlist=["XAUUSDT"],
         indicator_lookback=50,
         indicator_timeframe="5 minutes",
     )
     state = AppState()
     engine = TradingEngine(settings=settings, state=state)
-    with pytest.raises(ConfigurationError, match="DEMO accounts only"):
+    with pytest.raises(ConfigurationError, match="paper/testnet trading"):
         engine.validate()
 
 
 def test_engine_validation_missing_credentials():
-    settings = _make_settings(mt5_login=0, mt5_password="", mt5_server="")
+    settings = _make_settings(binance_api_key="", binance_api_secret="")
     state = AppState()
     engine = TradingEngine(settings=settings, state=state)
-    with pytest.raises(ConfigurationError, match="MT5_LOGIN"):
+    with pytest.raises(ConfigurationError, match="BINANCE_API_KEY"):
         engine.validate()
 
 
@@ -393,7 +392,7 @@ def test_concurrent_position_cap_limits_a_single_batch():
 
 
 def test_sell_on_held_position_exits_without_risk_assessment():
-    """Long-only exit: market-sell the position (MT5 SL/TP ride on it)."""
+    """Long-only exit: market-sell the position (broker SL/TP ride on it)."""
     settings = _make_settings(allow_short=False)
     risk = _MockRisk(approve=False)
     strategy = _MockStrategy(signals=[{"symbol": "AAPL", "side": "sell"}])

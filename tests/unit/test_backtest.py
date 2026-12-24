@@ -620,10 +620,9 @@ class TestPeriodsPerYear:
     def test_settings_timeframe_is_used(self):
         """The configured indicator timeframe drives the default."""
         settings = Settings(
-            mt5_login=12345,
-            mt5_password="password",
-            mt5_server="Demo-Server",
-            mt5_demo_only=True,
+            binance_api_key="key",
+            binance_api_secret="secret",
+            binance_testnet=True,
             risk_state_file="",
             indicator_timeframe="5 minutes",
         )

@@ -1,6 +1,6 @@
 """Persistent trade ledger used by the end-of-day report.
 
-MT5 deal history carries the broker's own realised result, but the system
+The broker's deal history carries the broker's own realised result, but the system
 also keeps its own small FIFO ledger (long and short):
 
 * a buy that does not cover a short opens a long lot,
@@ -449,7 +449,7 @@ class TradeLedger:
         """Return True when a fill predates the seeded snapshot for ``symbol``.
 
         This prevents double counting when the bot starts mid-session: the
-        current position is seeded with its average entry, while MT5 still
+        current position is seeded with its average entry, while the broker still
         reports the deals that created it earlier in the day.
         """
         if when is None:

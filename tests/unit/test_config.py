@@ -28,49 +28,51 @@ def test_trading_mode_live_is_rejected():
         Settings(trading_mode=TradingMode.LIVE)
 
 
-def test_mt5_demo_only_defaults_true():
+def test_binance_testnet_defaults_true():
     settings = Settings()
-    assert settings.mt5_demo_only is True
+    assert settings.binance_testnet is True
     assert settings.is_demo() is True
 
 
-def test_mt5_live_trading_is_rejected():
-    with pytest.raises(ValueError, match="DEMO accounts only"):
-        Settings(mt5_demo_only=False)
+def test_binance_mainnet_trading_is_rejected():
+    with pytest.raises(ValueError, match="mainnet trading is disabled"):
+        Settings(binance_testnet=False)
 
 
-def test_mt5_defaults():
+def test_binance_defaults():
     settings = Settings()
-    assert settings.mt5_login == 0
-    assert settings.mt5_password == ""
-    assert settings.mt5_server == ""
-    assert settings.mt5_symbol == "XAUUSD"
-    assert settings.mt5_timeframe == "5 minutes"
-    assert settings.mt5_deviation == 10
-    assert settings.mt5_timeout_ms == 60000
+    assert settings.binance_api_key == ""
+    assert settings.binance_api_secret == ""
+    assert settings.binance_symbol == "XAUUSDT"
+    assert settings.binance_futures is True
 
 
-def test_mt5_config_returns_connection_dict():
-    settings = Settings(mt5_login=123456, mt5_password="pw", mt5_server="Demo-Server")
-    assert settings.mt5_config() == {
-        "login": 123456,
-        "password": "pw",
-        "server": "Demo-Server",
+def test_binance_config_returns_connection_dict():
+    settings = Settings(
+        binance_api_key="key",
+        binance_api_secret="secret",
+        binance_symbol="BTCUSDT",
+    )
+    assert settings.binance_config() == {
+        "api_key": "key",
+        "secret": "secret",
+        "testnet": True,
+        "symbol": "BTCUSDT",
+        "futures": True,
     }
 
 
-def test_mt5_env_loading(monkeypatch):
-    monkeypatch.setenv("MT5_LOGIN", "987654")
-    monkeypatch.setenv("MT5_PASSWORD", "pw")
-    monkeypatch.setenv("MT5_SERVER", "MetaQuotes-Demo")
-    monkeypatch.setenv("MT5_SYMBOL", "XAUUSD")
+def test_binance_env_loading(monkeypatch):
+    monkeypatch.setenv("BINANCE_API_KEY", "key123")
+    monkeypatch.setenv("BINANCE_API_SECRET", "secret123")
+    monkeypatch.setenv("BINANCE_SYMBOL", "BTCUSDT")
+    monkeypatch.setenv("BINANCE_FUTURES", "false")
     settings = load_settings()
-    assert settings.mt5_login == 987654
-    assert settings.mt5_password == "pw"
-    assert settings.mt5_server == "MetaQuotes-Demo"
-    assert settings.mt5_symbol == "XAUUSD"
+    assert settings.binance_api_key == "key123"
+    assert settings.binance_api_secret == "secret123"
+    assert settings.binance_symbol == "BTCUSDT"
+    assert settings.binance_futures is False
     assert settings.is_demo() is True
-
 
 
 def test_stop_band_validation():
@@ -96,15 +98,17 @@ def test_pct_values_are_fractions_between_zero_and_one():
 
 def test_env_file_is_not_overwritten_by_existing_env(monkeypatch, tmp_path):
     env_file = tmp_path / ".env"
-    env_file.write_text("MT5_LOGIN=12345\nMT5_SYMBOL=EURUSD\n", encoding="utf-8")
-    monkeypatch.setenv("MT5_LOGIN", "99999")
+    env_file.write_text("BINANCE_SYMBOL=EURUSDT\n", encoding="utf-8")
+    monkeypatch.setenv("BINANCE_SYMBOL", "BTCUSDT")
     # Ensure the file value can load: delete any polluted env from prior tests.
-    monkeypatch.delenv("MT5_SYMBOL", raising=False)
+    monkeypatch.delenv("WATCHLIST", raising=False)
     applied = _load_dotenv(env_file)
-    assert "MT5_LOGIN" not in applied  # existing env wins
-    assert os.environ["MT5_LOGIN"] == "99999"
+    assert "BINANCE_SYMBOL" not in applied  # existing env wins
+    assert os.environ["BINANCE_SYMBOL"] == "BTCUSDT"
     # key not in env gets loaded from file
-    assert os.environ["MT5_SYMBOL"] == "EURUSD"
+    monkeypatch.delenv("BINANCE_SYMBOL", raising=False)
+    _load_dotenv(env_file)
+    assert os.environ["BINANCE_SYMBOL"] == "EURUSDT"
 
 
 def test_load_settings_uses_env(monkeypatch):
@@ -121,12 +125,12 @@ def test_load_settings_uses_env(monkeypatch):
 
 def test_load_settings_defaults_when_no_env(monkeypatch):
     # Clear relevant env
-    for k in ["WATCHLIST", "MT5_SYMBOL",
+    for k in ["WATCHLIST", "BINANCE_SYMBOL",
               "STOP_LOSS_MIN_PCT", "STOP_LOSS_MAX_PCT",
               "STOP_LOSS_PCT", "TAKE_PROFIT_PCT"]:
         monkeypatch.delenv(k, raising=False)
     settings = load_settings()
-    assert settings.watchlist == ["XAUUSD"]
+    assert settings.watchlist == ["XAUUSDT"]
 
 
 def test_filter_time_validation():
@@ -188,6 +192,7 @@ def test_log_file_default_matches_env_example():
     repo = Path(__file__).resolve().parents[2]
     env_example = (repo / ".env.example").read_text(encoding="utf-8")
     assert f"LOG_FILE={Settings().log_file}" in env_example
+
 
 def test_strategy_and_language_defaults():
     settings = Settings()

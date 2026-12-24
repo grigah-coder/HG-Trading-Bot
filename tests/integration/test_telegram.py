@@ -1,4 +1,11 @@
-"""What the user receives on Telegram, from simulated trades to the HTTP call."""
+"""What the user receives on Telegram: message formats and HTTP delivery.
+
+Exercises the :class:`Reporter` message formats (SIGNAL vs TRADE OPENED/
+CLOSED, partial closes, realized P/L breakdowns, rate-limited blocks,
+order failures, heartbeat gating/health, daily summary) against a fake
+broker, plus the Telegram HTTP delivery path (retry, ordering, offline).
+The broker and Telegram are mocked — no network or real account is used.
+"""
 
 from __future__ import annotations
 
@@ -8,290 +15,229 @@ import threading
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
+from typing import Any, Dict, List, Optional
 
 import pytest
 
-from tests.integration.test_mt5_terminal import (  # noqa: F401 - fixtures
-    CROSS_DOWN,
-    CROSS_UP,
-    Bot,
-    settings,
-    terminal,
-)
+from trading_bot.config.settings import Settings
+from trading_bot.instrument import InstrumentSpec
 from trading_bot.monitoring import notifier as telegram
 from trading_bot.monitoring.notifier import TelegramNotifier, check_telegram
+from trading_bot.monitoring.reports import Reporter
 
 TOKEN = "123:SECRET"
 TUESDAY = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
 
-
-class Phone:
-    """The messages that arrive, and the time on the bot's clock."""
-
-    def __init__(self, bot, now=None):
-        self.bot, self.now, self.inbox = bot, now, []
-        bot.parts["monitoring"].notifier = SimpleNamespace(
-            notify=lambda message, level: self.inbox.append(message),
-        )
-        if now:
-            bot.engine.reporter._now = lambda: self.now
-
-    def after(self, *closes, **wait):
-        """Advance the clock, run one pass, return the new messages."""
-        if wait:
-            self.now += timedelta(**wait)
-        self.inbox.clear()
-        self.bot.step(*closes)
-        return list(self.inbox)
+GOLD = InstrumentSpec(
+    symbol="XAUUSDT", value_per_lot=100.0, volume_min=0.01,
+    volume_step=0.01, volume_max=100.0, digits=2, spread=0.0,
+)
 
 
-@pytest.fixture
-def bot(settings, terminal):  # noqa: F811
-    # Message-format tests: long-only (no flip into a short) and no daily-loss
-    # halt noise; position size is risk-based (0.05 lots at these prices).
-    long_only = settings.model_copy(
-        update={"allow_short": False, "daily_loss_limit_enabled": False}
+def _settings(**overrides: Any) -> Settings:
+    overrides.setdefault("binance_api_key", "key")
+    overrides.setdefault("binance_api_secret", "secret")
+    overrides.setdefault("binance_testnet", True)
+    overrides.setdefault("risk_state_file", "")
+    overrides.setdefault("telegram_state_file", "")
+    overrides.setdefault("pending_exits_file", "")
+    overrides.setdefault("daily_summary_time", "")
+    overrides.setdefault("indicator_timeframe", "5 minutes")
+    return Settings(**overrides)
+
+
+class RecordingMonitoring:
+    """Captures alerts instead of sending them to Telegram."""
+
+    def __init__(self) -> None:
+        self.alerts: List[Any] = []
+
+    def alert(
+        self,
+        message: str,
+        level: str = "error",
+        telegram_message: Optional[str] = None,
+    ) -> None:
+        self.alerts.append((message, level, telegram_message))
+
+    def health_check(self) -> Dict[str, Any]:
+        return {"ok": True}
+
+    def record_metric(self, name: str, value: float) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+class FakeBroker:
+    def __init__(self, positions=None, account=None):
+        self.positions = positions or []
+        self.account = account or {
+            "login": 12345678, "server": "binance-testnet",
+            "balance": 100000.0, "equity": 100001.0, "currency": "USDT",
+            "status": "testnet",
+        }
+
+    def get_positions(self):
+        return list(self.positions)
+
+    def get_account(self):
+        return dict(self.account)
+
+    def get_instrument(self, symbol):
+        return GOLD
+
+    def is_connected(self):
+        return True
+
+
+def _deal(**overrides: Any) -> Dict[str, Any]:
+    deal = {
+        "deal_id": "9001", "order_id": "8001", "position_id": 7001,
+        "symbol": "XAUUSDT", "side": "buy", "is_exit": False,
+        "quantity": 0.05, "price": 3650.23, "profit": 0.0,
+        "commission": -0.25, "swap": 0.0, "fee": 0.0, "net": -0.25,
+        "reason": "", "time": datetime.now(timezone.utc),
+    }
+    deal.update(overrides)
+    return deal
+
+
+def _position(ticket: int = 7001, qty: float = 0.05) -> Dict[str, Any]:
+    return {
+        "ticket": ticket, "symbol": "XAUUSDT", "qty": qty, "side": "long",
+        "sl": 3606.20, "tp": 3796.00, "avg_entry_price": 3650.23,
+        "current_price": 3650.23, "unrealized_pl": 0.0,
+    }
+
+
+def _reporter(broker=None, settings=None, monitoring=None, clock=None):
+    monitoring = monitoring or RecordingMonitoring()
+    reporter = Reporter(
+        settings=settings or _settings(),
+        monitoring=monitoring,
+        broker=broker,
+        clock=clock,
     )
-    return Bot(long_only, terminal)
+    return reporter, monitoring
 
 
 # ---------------------------------------------------------------------------
-# Trades
+# Trade messages
 # ---------------------------------------------------------------------------
-def test_buy_message(bot, terminal):  # noqa: F811
-    phone = Phone(bot)
-    terminal.bid = 3650.0
-    signal, message = phone.after(CROSS_UP)
-    # The signal is reported as a SIGNAL first — it is not a trade yet.
-    assert signal.startswith("📊 SIGNAL — XAUUSD")
-    assert "Direction: BUY" in signal
-    assert "not an executed trade" in signal
-    # The broker-confirmed deal then reports the opened trade (0.05 lots:
-    # the $250 daily risk budget over $4,380 risk per lot, floored).
-    lines = message.splitlines()
-    assert lines[0] == "🟢 TRADE OPENED — XAUUSD"
-    assert "Side: BUY (long)" in message
-    assert "Volume: 0.05 lots" in message
-    assert "Entry: 3,650.23" in message
-    assert "Stop-loss: 3,606.20 (about -$220.15)" in message
-    assert "Take-profit: 3,796.00 (about +$728.85)" in message
-    assert "Mode: DEMO" in message
-    assert phone.after(CROSS_UP) == []  # reported once
+def test_trade_opened_message():
+    reporter, mon = _reporter(broker=FakeBroker(positions=[_position()]))
+    reporter.deal(_deal())
+    (message,) = mon.alerts
+    text = message[2] or message[0]
+    assert "🟢 TRADE OPENED — XAUUSDT" in text
+    assert "Side: BUY (long)" in text
+    assert "Mode: TESTNET" in text
 
 
-@pytest.mark.parametrize(("event", "label", "result"), [
-    ("stop", "Stop Loss", "-$220.15"),
-    ("target", "Take Profit", "+$728.85"),
-    ("hand", "Manual", "-$1.15"),
-    ("signal", "Signal exit", "-$1.15"),
-])
-def test_sell_message(bot, terminal, event, label, result):  # noqa: F811
-    phone = Phone(bot)
-    position = bot.buy()
-    if event == "stop":
-        terminal.move_price(3600.0)
-    elif event == "target":
-        terminal.move_price(3800.0)
-    elif event == "hand":
-        terminal.close_by_hand(position)
-    messages = phone.after(*([CROSS_DOWN] if event == "signal" else []))
-    closed = next(m for m in messages if "TRADE CLOSED" in m)
-    assert "TRADE PARTIALLY CLOSED" not in closed
-    assert "⚪ TRADE CLOSED — XAUUSD" in closed
-    assert "Entry: 3,650.23" in closed
-    assert f"Realized P/L: {result}" in closed
-    assert f"Reason: {label}" in closed
-    assert "Mode: DEMO" in closed
+def test_partial_close_then_final_close_accounting():
+    broker = FakeBroker(positions=[_position(qty=0.03)])
+    reporter, mon = _reporter(broker=broker)
+    reporter.deal(_deal(
+        deal_id="9010", side="sell", is_exit=True, quantity=0.02,
+        price=3700.0, profit=99.54, commission=0.0, swap=0.0, net=99.54,
+        reason="closed by hand",
+    ))
+    (partial,) = mon.alerts
+    assert "TRADE PARTIALLY CLOSED" in (partial[2] or partial[0])
+    assert "Realized P/L so far: +$99.54" in (partial[2] or partial[0])
+    assert "Reason: Manual" in (partial[2] or partial[0])
+
+    broker.positions = []
+    mon.alerts.clear()
+    reporter.deal(_deal(
+        deal_id="9011", side="sell", is_exit=True, quantity=0.03,
+        price=3710.0, profit=179.23, commission=0.0, swap=-2.0, net=177.23,
+        reason="closed by hand",
+    ))
+    (final,) = mon.alerts
+    assert "⚪ TRADE CLOSED" in (final[2] or final[0])
+    assert "Realized P/L: +$276.77" in (final[2] or final[0])
 
 
-def test_trades_while_off_are_reported_once(bot, settings, terminal):  # noqa: F811
-    bot.buy()
-    terminal.move_price(3600.0)
-    sent = []
-    quiet = settings.model_copy(
-        update={"allow_short": False, "daily_loss_limit_enabled": False}
+# ---------------------------------------------------------------------------
+# TRADE BLOCKED / ORDER FAILED
+# ---------------------------------------------------------------------------
+def test_trade_blocked_format_and_rate_limit():
+    now = [TUESDAY]
+    reporter, mon = _reporter(
+        settings=_settings(telegram_risk_rejection_cooldown_minutes=30),
+        clock=lambda: now[0],
     )
-    for _ in range(2):
-        restarted = Bot(quiet, terminal)
-        sent += [a["message"] for a in restarted.parts["monitoring"].recent_alerts()]
-    assert len(sent) == 1
-    assert "TRADE CLOSED" in sent[0]
+    reporter.trade_blocked("XAUUSDT", "buy", "Daily loss limit reached")
+    (message,) = mon.alerts
+    text = message[2] or message[0]
+    assert text.startswith("⚠️ TRADE BLOCKED — XAUUSDT")
+    assert "Signal: BUY" in text
+    assert "No order was sent." in text
+
+    reporter.trade_blocked("XAUUSDT", "buy", "Daily loss limit reached")
+    assert len(mon.alerts) == 1  # suppressed by the cooldown
+
+    reporter.trade_blocked("XAUUSDT", "buy", "Spread too wide")
+    assert len(mon.alerts) == 2  # a new reason is not suppressed
+
+    now[0] += timedelta(minutes=31)
+    reporter.trade_blocked("XAUUSDT", "buy", "Daily loss limit reached")
+    assert len(mon.alerts) == 3  # cooldown expired
 
 
-def test_failed_orders(bot, terminal):  # noqa: F811
-    phone = Phone(bot)
-    terminal.bid, terminal.next_retcode = 3650.0, terminal.TRADE_RETCODE_REJECT
-    signal, message = phone.after(CROSS_UP)
-    assert signal.startswith("📊 SIGNAL")
-    # A rejected order is an ORDER FAILED with the MT5 retcode — never a
-    # fake TRADE OPENED.
-    assert "ORDER FAILED — XAUUSD" in message
-    assert "MT5 retcode: 10006" in message
-    assert "No position was opened." in message
-    assert "TRADE OPENED" not in message
-
-    terminal._open({"symbol": "XAUUSD", "type": 0, "volume": 0.02,
-                    "magic": terminal.login}, 3650.0)
-    bot.step()
-    sent = []
-    for _ in range(3):  # retried on every pass, failure reported once
-        terminal.next_retcode = terminal.TRADE_RETCODE_REQUOTE
-        sent += phone.after(CROSS_DOWN)
-    failed = [m for m in sent if "FAILED; the position is still open" in m]
-    assert len(failed) == 1
-    assert "SELL XAUUSD FAILED" in failed[0]
-    (message,) = phone.after()
-    assert "TRADE CLOSED — XAUUSD" in message
+def test_order_failed_reports_broker_comment():
+    reporter, mon = _reporter()
+    reporter.order_failed(
+        "XAUUSDT", "sell", "submit rejected (retcode=10006)", retcode=10006,
+    )
+    (message,) = mon.alerts
+    text = message[2] or message[0]
+    assert "ORDER FAILED — XAUUSDT" in text
+    assert "Side: SELL" in text
+    assert "broker code 10006" in text
+    assert "No position was opened." in text
+    assert "TRADE OPENED" not in text
 
 
-def test_skipped_buy_says_why(settings, terminal):  # noqa: F811
-    small = settings.model_copy(update={"max_position_notional": 2500.0})
-    phone = Phone(Bot(small, terminal))
-    terminal.bid = 3650.0
-    messages = phone.after(CROSS_UP)
-    assert any(m.startswith("📊 SIGNAL") for m in messages)
-    blocked = next(m for m in messages if "TRADE BLOCKED" in m)
-    assert "Signal: BUY" in blocked
-    assert "No order was sent." in blocked
-
-
-def test_loss_limit_pause_and_resume(settings, terminal, monkeypatch):  # noqa: F811
-    bot = Bot(settings.model_copy(update={"allow_short": False}), terminal)
-    phone = Phone(bot, TUESDAY)
-    risk = bot.parts["risk_engine"]
-    risk.record_loss(10_000.0)
-    (message,) = phone.after()
-    assert "paused" in message and "daily loss limit" in message
-    assert phone.after(minutes=30) == []  # not also a "problem"
-    monkeypatch.setattr(risk, "_market_today", lambda: "2099-01-01")
-    assert phone.after() == ["New buys are allowed again"]
+def test_buy_failed_parses_code_from_message():
+    reporter, mon = _reporter()
+    reporter.buy_failed("XAUUSDT", "order rejected (retcode=10014: invalid volume)")
+    (message,) = mon.alerts
+    assert "broker code 10014" in (message[2] or message[0])
 
 
 # ---------------------------------------------------------------------------
-# Problems
+# Started / heartbeat
 # ---------------------------------------------------------------------------
-def test_lost_connection_and_recovery(bot, terminal, monkeypatch):  # noqa: F811
-    phone = Phone(bot, TUESDAY)
-    adapter = bot.parts["broker_adapter"]
-    monkeypatch.setattr(adapter, "ensure_connected", lambda: False)
-    assert phone.after() == []
-    assert phone.after(minutes=4) == []  # a short dropout is not worth a message
-    (message,) = phone.after(minutes=2)
-    assert "Problem since 12:00" in message and "not connected" in message
-    assert phone.after(minutes=30) == []
-    monkeypatch.undo()
-    monkeypatch.setattr("trading_bot.broker.mt5_adapter.mt5", terminal)
-    monkeypatch.setattr("trading_bot.data.mt5_provider.mt5", terminal)
-    (message,) = phone.after(minutes=1)
-    assert message.startswith("Working again") and "12:00 to 12:37" in message
+def test_started_masks_login_and_states_testnet():
+    reporter, mon = _reporter(broker=FakeBroker())
+    reporter.started()
+    (message,) = mon.alerts
+    text = message[2] or message[0]
+    assert "****5678" in text
+    assert "12345678" not in text
+    assert "binance-testnet" in text
+    assert "live trading is disabled" in text
+    assert "Watching: XAUUSDT" in text
 
 
-def test_old_prices_are_reported_only_after_the_daily_break(bot, terminal):  # noqa: F811
-    phone = Phone(bot, TUESDAY)
-    terminal.tick_age = 3600
-    assert phone.after() == []
-    assert phone.after(minutes=65) == []
-    assert "no new prices" in phone.after(minutes=15)[0]
-
-
-def test_weekend_is_quiet(bot, terminal):  # noqa: F811
-    phone = Phone(bot, datetime(2026, 12, 25, 22, 5, tzinfo=timezone.utc))
-    terminal.tick_age = 3600
-    assert [m for _ in range(48) for m in phone.after(hours=1)] == []
-
-
-# ---------------------------------------------------------------------------
-# Daily summary
-# ---------------------------------------------------------------------------
-
-
-def test_daily_summary_adds_up_and_is_sent_once(bot, settings, terminal):  # noqa: F811
-    phone = Phone(bot, datetime.now(timezone.utc))
-    # Due one minute from now, so the simulated trades fall in its 24 hours.
-    due = phone.now + timedelta(minutes=1)
-    bot.engine.settings.daily_summary_time = f"{due:%H:%M}"
-    bot.engine.reporter._summary_done = None
-    bot.buy()
-    terminal.move_price(3800.0)
-    bot.step()
-    terminal.commission_per_lot = 5.0
-    terminal._open({"symbol": "XAUUSD", "type": 0, "volume": 0.02, "sl": 1.0, "tp": 9999.0,
-                    "magic": terminal.login}, 3800.0)
-    terminal.move_price(3700.0)
-    terminal._close(terminal.positions[0], 3700.0, magic=terminal.login)
-    assert not any("summary" in m for m in phone.after())
-
-    summary = next(m for m in phone.after(minutes=2) if m.startswith("Daily"))
-    # 728.85 won (0.05 lots); 200.00 lost plus two commissions of 0.10.
-    assert "Result: +$528.65" in summary
-    assert "Opened: 2 (BUY 2, SELL 0), closed: 2" in summary
-    assert "Gross P/L: +$528.85" in summary
-    assert "commission: -$0.20" in summary
-    assert "Won: 1, lost: 1" in summary
-    assert "Best: +$728.85, worst: -$200.10" in summary
-    assert "Daily loss limit:" in summary
-    assert "Open positions: none" in summary
-    assert "All trades so far: 2 closed, +$528.65" in summary
-
-    assert phone.after(minutes=1) == []
-    again = Phone(Bot(bot.engine.settings, terminal), phone.now)
-    assert again.after(minutes=1) == []
-
-
-def test_missed_summary_is_sent_on_the_next_start(bot, settings, terminal):  # noqa: F811
-    Phone(bot, TUESDAY).after()  # first run: nothing owed
-    restarted = Phone(Bot(settings, terminal), TUESDAY + timedelta(hours=20))
-    (message,) = restarted.after()
-    assert message.startswith("Daily summary, Tue 22 Dec 2026\n24 hours up to 22:00")
-
-
-def test_summary_waits_until_mt5_answers(bot, terminal, monkeypatch):  # noqa: F811
-    phone = Phone(bot, TUESDAY)
-    phone.after()
-    adapter = bot.parts["broker_adapter"]
-    with monkeypatch.context() as patch:
-        patch.setattr(adapter, "is_connected", lambda: False)
-        phone.after(hours=11)
-        assert not any(m.startswith("Daily") for m in phone.inbox)
-    assert any(m.startswith("Daily") for m in phone.after(minutes=5))
-
-
-def test_no_summary_on_a_weekend_without_trades(bot):
-    phone = Phone(bot, datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc))
-    phone.after()
-    assert phone.after(days=1) == []
-    assert len(phone.after(days=1, hours=11)) == 1  # Monday
-
-
-def test_summary_can_be_turned_off(bot, settings):  # noqa: F811
-    bot.engine.settings.daily_summary_time = ""
-    phone = Phone(bot, TUESDAY)
-    assert phone.after() + phone.after(days=1) == []
-
-
-# ---------------------------------------------------------------------------
-# Start, stop, and safety
-# ---------------------------------------------------------------------------
-def test_start_and_stop_messages(bot, terminal):  # noqa: F811
-    phone = Phone(bot)
-    bot.engine.reporter.started()
-    bot.engine.reporter.stopped()
-    assert "Balance: $100,000.00" in phone.inbox[0]
-    assert "No open positions" in phone.inbox[1]
-    bot.buy()
-    phone.inbox.clear()
-    bot.engine.reporter.stopped()
-    assert "Still open in MT5: 1" in phone.inbox[0]
-
-
-def test_a_reporting_bug_never_stops_a_trade(bot, terminal, monkeypatch):  # noqa: F811
-    def broken(*_args, **_kwargs):
-        raise RuntimeError("bug")
-
-    monkeypatch.setattr(bot.engine.reporter, "_send", broken)
-    monkeypatch.setattr(bot.engine.reporter, "_now", broken)
-    bot.buy()
-    assert bot.step(CROSS_DOWN)["exits"] == 1
+def test_heartbeat_lines_truthful_and_gated():
+    snapshot = {
+        "ok": True, "broker_connected": True, "data_fresh": True,
+        "symbol": "XAUUSDT", "timeframe": "5 minutes",
+        "last_bar": "2026-12-22T12:00:00+00:00",
+        "last_evaluation": "2026-12-22T12:01:00+00:00",
+        "last_signal": "HOLD (no crossover)", "open_positions": 0,
+        "last_order_attempt": "none", "iteration": 42, "errors": [],
+    }
+    reporter, mon = _reporter()  # heartbeat Telegram off by default
+    lines = reporter.heartbeat(snapshot)
+    assert lines[0] == "HEARTBEAT — OK"
+    assert any("Last signal: HOLD (no crossover)" == line for line in lines)
+    assert mon.alerts == []  # returned for local logging, not sent
 
 
 # ---------------------------------------------------------------------------

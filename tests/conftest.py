@@ -1,10 +1,5 @@
-"""Make the suite runnable without a Windows MetaTrader5 installation."""
+"""Shared pytest fixtures and configuration.
 
-import sys
-
-try:
-    import MetaTrader5  # noqa: F401
-except ImportError:
-    from tests.fake_mt5 import constants_module
-
-    sys.modules["MetaTrader5"] = constants_module()
+The suite runs on any system: the Binance adapter is driven by a fake ccxt
+client in the tests, so no real account or network is required.
+"""

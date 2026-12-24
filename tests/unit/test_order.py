@@ -22,7 +22,7 @@ from trading_bot.order.manager import OrderManager
 
 
 class FakeBroker:
-    """Stand-in for AlpacaBrokerAdapter with market/limit/bracket submission."""
+    """Stand-in broker adapter with market/limit/bracket submission."""
 
     def __init__(self) -> None:
         self.submissions: List[Dict[str, Any]] = []

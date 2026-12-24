@@ -23,13 +23,13 @@ from trading_bot.state import AppState
 
 def _make_settings(**overrides: Any) -> Settings:
     values: Dict[str, Any] = dict(
-        mt5_login=12345,
-        mt5_password="password",
-        mt5_server="Demo-Server",
-        mt5_demo_only=True,
+        binance_api_key="test-key",
+        binance_api_secret="test-secret",
+        binance_testnet=True,
+        binance_symbol="XAUUSDT",
         trading_mode="paper",
         live_trading_enabled=False,
-        watchlist=["XAUUSD"],
+        watchlist=["XAUUSDT"],
         indicator_lookback=60,
         indicator_timeframe="5 minutes",
         position_size_pct=0.03,
@@ -335,8 +335,8 @@ class TestRunIteration:
     def test_validate_rejects_live_mode(self):
         with pytest.raises(ValueError):
             Settings(
-                mt5_login=12345, mt5_password="password", mt5_server="Demo-Server",
-                mt5_demo_only=True,
+                binance_api_key="key", binance_api_secret="secret",
+                binance_testnet=True,
                 trading_mode="paper",
                 live_trading_enabled=True,  # live -> rejected
             )
@@ -344,14 +344,39 @@ class TestRunIteration:
 
 class TestBuildComponentsSmoke:
     def test_build_components_creates_all(self, tmp_path, monkeypatch):
-        from tests.fake_mt5 import FakeMT5
         from trading_bot.__main__ import _build_components
 
-        terminal = FakeMT5(login=12345)
-        monkeypatch.setattr("trading_bot.broker.mt5_adapter.mt5", terminal)
-        monkeypatch.setattr("trading_bot.data.mt5_provider.mt5", terminal)
+        # Stub the Binance adapter/provider so no network is touched.
+        class _FakeBroker:
+            def get_instrument(self, symbol):
+                from trading_bot.instrument import InstrumentSpec
+                return InstrumentSpec(symbol=symbol)
+
+            def is_connected(self):
+                return True
+
+        def _fake_broker(*args, **kwargs):
+            return _FakeBroker()
+
+        def _fake_provider(*args, **kwargs):
+            provider = _FakeProvider()
+            return provider
+
+        class _FakeProvider:
+            def is_data_fresh(self, symbol):
+                return True
+
+            def get_historical_bars(self, *a, **k):
+                return []
+
+        monkeypatch.setattr(
+            "trading_bot.__main__.BinanceBrokerAdapter", _fake_broker
+        )
+        monkeypatch.setattr(
+            "trading_bot.__main__.BinanceDataProvider", _fake_provider
+        )
         settings = _make_settings(
-            watchlist=["XAUUSD", "AAPL"],
+            watchlist=["XAUUSDT", "AAPL"],
             db_path=str(tmp_path / "trading.sqlite"),
             trade_ledger_file=str(tmp_path / "ledger.json"),
             risk_state_file="",
@@ -360,7 +385,8 @@ class TestBuildComponentsSmoke:
         comps = _build_components(settings, state)
         expected = {
             "data_provider", "broker_adapter", "risk_engine", "strategy",
-            "order_manager", "database", "monitoring",
+            "order_manager", "database", "monitoring", "committee",
+            "supervisor", "state_publisher", "news_sentiment_provider",
         }
         assert set(comps) == expected
         assert comps["risk_engine"].settings is settings

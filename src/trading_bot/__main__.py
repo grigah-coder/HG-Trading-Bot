@@ -2,13 +2,14 @@
 
 Usage::
 
-    python -m trading_bot                  # runs the MetaTrader5 DEMO engine
+    python -m trading_bot                  # runs the Binance testnet engine
     python -m trading_bot --backtest       # one historical simulation
     python -m trading_bot --telegram-test  # checks the Telegram settings
 
-Defaults to DEMO trading only. Live trading is disabled by configuration.
+Defaults to **Binance testnet** trading only. Live/mainnet trading is
+disabled by configuration.
 
-Wires every phase-1 through phase-11 component together:
+Wires every phase component together:
 
     settings -> state ->
       data provider, broker adapter, risk engine, strategy,
@@ -36,11 +37,9 @@ from trading_bot.analysts import (
     VolatilityAnalyst,
 )
 from trading_bot.broker.binance_adapter import BinanceBrokerAdapter
-from trading_bot.broker.mt5_adapter import Mt5BrokerAdapter
 from trading_bot.committee.engine import Committee
 from trading_bot.config.settings import Settings, load_settings
 from trading_bot.data.binance_provider import BinanceDataProvider
-from trading_bot.data.mt5_provider import Mt5DataProvider
 from trading_bot.data.news_sentiment import NewsSentimentProvider
 from trading_bot.db.repository import Repository
 from trading_bot.engine import TradingEngine
@@ -220,34 +219,24 @@ def _build_components(settings, state: AppState):
     Returns a dict of component instances ready for injection into
     :class:`TradingEngine`.
     """
-    # --- Broker (opens the terminal connection everything else uses) ----
-    broker = str(getattr(settings, "broker", "mt5") or "mt5").lower()
-    if broker == "binance":
-        cfg = settings.binance_config()
-        broker_adapter = BinanceBrokerAdapter(
-            api_key=cfg["api_key"],
-            secret=cfg["secret"],
-            testnet=cfg["testnet"],
-            symbol=cfg["symbol"],
-            futures=cfg["futures"],
-        )
-        data_provider = BinanceDataProvider(
-            symbol=cfg["symbol"], futures=cfg["futures"],
-            testnet=cfg["testnet"],
-        )
-        logger.info(
-            "Broker: Binance %s (%s)",
-            "USD-M Futures" if cfg["futures"] else "Spot",
-            "testnet" if cfg["testnet"] else "mainnet",
-        )
-    else:
-        broker_adapter = Mt5BrokerAdapter(settings=settings)
-
-    # --- Market data (learns the broker clock, shared with the broker) ---
-    if broker != "binance":
-        data_provider = Mt5DataProvider(
-            settings=settings, server_clock=broker_adapter.server_clock,
-        )
+    # --- Broker: Binance USD-M Futures (testnet) ------------------------
+    cfg = settings.binance_config()
+    broker_adapter = BinanceBrokerAdapter(
+        api_key=cfg["api_key"],
+        secret=cfg["secret"],
+        testnet=cfg["testnet"],
+        symbol=cfg["symbol"],
+        futures=cfg["futures"],
+    )
+    data_provider = BinanceDataProvider(
+        symbol=cfg["symbol"], futures=cfg["futures"],
+        testnet=cfg["testnet"],
+    )
+    logger.info(
+        "Broker: Binance %s (%s)",
+        "USD-M Futures" if cfg["futures"] else "Spot",
+        "testnet" if cfg["testnet"] else "mainnet",
+    )
 
     # --- Risk engine (sizes trades from the broker's contract specs) -----
     risk_engine = RiskEngine(
@@ -334,11 +323,11 @@ def _build_components(settings, state: AppState):
 
 
 def main(backtest: bool = False) -> int:
-    """Run the paper-trading engine (or a backtest when ``backtest`` is true)."""
+    """Run the testnet engine (or a backtest when ``backtest`` is true)."""
     configure_logging()
     settings = load_settings()
     logger.info(
-        "Starting HG Trading Bot (mode=%s, demo=%s, backtest=%s)",
+        "Starting HG Trading Bot (mode=%s, testnet=%s, backtest=%s)",
         settings.trading_mode,
         settings.is_demo(),
         backtest,
@@ -346,33 +335,18 @@ def main(backtest: bool = False) -> int:
 
     # Validate broker credentials before constructing any broker/data
     # components so we fail fast with a clear message. The broker adapter
-    # additionally refuses to send orders unless it is a demo/testnet account.
-    broker = str(getattr(settings, "broker", "mt5") or "mt5").lower()
-    if broker == "binance":
-        missing = (
-            not str(getattr(settings, "binance_api_key", "") or "").strip()
-            or not str(getattr(settings, "binance_api_secret", "") or "").strip()
+    # additionally refuses to send orders unless it is on the testnet.
+    if (
+        not str(getattr(settings, "binance_api_key", "") or "").strip()
+        or not str(getattr(settings, "binance_api_secret", "") or "").strip()
+    ):
+        logger.critical(
+            "Binance credentials are missing in .env. Copy .env.example to "
+            ".env and fill in BINANCE_API_KEY / BINANCE_API_SECRET from your "
+            "Binance testnet account (BINANCE_TESTNET=true). Mainnet trading "
+            "is disabled by design."
         )
-        if missing:
-            logger.critical(
-                "Binance credentials are missing in .env. Copy .env.example to "
-                ".env and fill in BINANCE_API_KEY / BINANCE_API_SECRET from your "
-                "Binance testnet account (BINANCE_TESTNET=true). Mainnet trading "
-                "is disabled by design."
-            )
-            return 2
-    else:
-        placeholder_login = settings.mt5_login in (0, None)
-        placeholder_password = settings.mt5_password in ("", "your_demo_password_here")
-        placeholder_server = settings.mt5_server in ("", "your_demo_server_here")
-        if placeholder_login or placeholder_password or placeholder_server:
-            logger.critical(
-                "MetaTrader5 DEMO credentials are missing or still set to "
-                "placeholder values in .env. Copy .env.example to .env and fill "
-                "in MT5_LOGIN, MT5_PASSWORD and MT5_SERVER from your "
-                "MetaTrader5 DEMO account. Live trading is disabled (DEMO only)."
-            )
-            return 2
+        return 2
 
     state = AppState()
 
@@ -419,12 +393,12 @@ def main(backtest: bool = False) -> int:
     lifecycle = Lifecycle(state)
     lifecycle.on_stop(monitoring.close)
     lifecycle.on_stop(broker_adapter.close)
-    # Hooks run in reverse order: report first, while MT5 can still answer.
+    # Hooks run in reverse order: report first, while the broker can answer.
     lifecycle.on_stop(engine.reporter.stopped)
     lifecycle.install_signal_handlers()
 
     # Phase C: optional built-in HTTP state API (fallback/polling channel).
-    state_api: Optional[StateAPIServer] = None
+    state_api: StateAPIServer | None = None
     if getattr(settings, "state_api_enabled", False):
         state_api = StateAPIServer(
             engine,
@@ -466,25 +440,18 @@ def _run_backtest(settings: Settings) -> int:
     """Run a one-off backtest over the last ``BACKTEST_BARS`` closed bars."""
     # Simulated trades must not read or change the live bot's risk state.
     settings = settings.model_copy(update={"risk_state_file": ""})
-    broker_name = str(getattr(settings, "broker", "mt5") or "mt5").lower()
-    if broker_name == "binance":
-        cfg = settings.binance_config()
-        broker = BinanceBrokerAdapter(
-            api_key=cfg["api_key"],
-            secret=cfg["secret"],
-            testnet=cfg["testnet"],
-            symbol=cfg["symbol"],
-            futures=cfg["futures"],
-        )
-        data_provider = BinanceDataProvider(
-            symbol=cfg["symbol"], futures=cfg["futures"],
-            testnet=cfg["testnet"],
-        )
-    else:
-        broker = Mt5BrokerAdapter(settings=settings)
-        data_provider = Mt5DataProvider(
-            settings=settings, server_clock=broker.server_clock,
-        )
+    cfg = settings.binance_config()
+    broker = BinanceBrokerAdapter(
+        api_key=cfg["api_key"],
+        secret=cfg["secret"],
+        testnet=cfg["testnet"],
+        symbol=cfg["symbol"],
+        futures=cfg["futures"],
+    )
+    data_provider = BinanceDataProvider(
+        symbol=cfg["symbol"], futures=cfg["futures"],
+        testnet=cfg["testnet"],
+    )
     try:
         broker.verify_connection()
         bars: dict[str, list[dict]] = {}
@@ -501,8 +468,7 @@ def _run_backtest(settings: Settings) -> int:
 
     if not bars:
         logger.critical(
-            "Backtest aborted: MT5 returned no bars. Open a chart of the symbol "
-            "in the terminal so it downloads history, then try again."
+            "Backtest aborted: the broker returned no bars for the watchlist."
         )
         return 1
 
@@ -510,8 +476,8 @@ def _run_backtest(settings: Settings) -> int:
         spec.commission_per_lot or spec.commission_per_fill for spec in specs.values()
     ):
         logger.warning(
-            "Backtest charges no commission: MT5 does not report one. If your "
-            "account pays commission, set BACKTEST_COMMISSION_PER_LOT in .env"
+            "Backtest charges no commission: Binance reports none. If your "
+            "setup pays commission, set BACKTEST_COMMISSION_PER_LOT in .env"
         )
     engine = BacktestEngine(
         config=BacktestConfig(
@@ -535,8 +501,8 @@ def _run_backtest(settings: Settings) -> int:
         )
     logger.info(
         "Backtest costs: full spread and slippage on every fill, plus "
-        "commission, swap (incl. triple-swap day) from the broker spec and "
-        "the simulated daily loss limit"
+        "commission, funding from the broker spec and the simulated daily "
+        "loss limit"
     )
     logger.info(
         "Backtest complete: final_equity=%.2f total_return=%.4f "

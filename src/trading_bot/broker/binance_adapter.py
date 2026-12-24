@@ -1,9 +1,9 @@
 """Binance broker adapter (USD-M Futures testnet by default).
 
-Implements the same surface the MT5 adapter does so the engine can trade
-against Binance instead of MetaTrader5. **Real-money trading is impossible by
-construction**: when ``testnet`` is false the settings validator rejects
-startup, and this adapter refuses to trade on mainnet regardless.
+Implements the broker surface the engine expects so it can trade against
+Binance. **Real-money trading is impossible by construction**: when
+``testnet`` is false the settings validator rejects startup, and this adapter
+refuses to trade on mainnet regardless.
 
 Positions on Binance futures are per-symbol (no integer ticket), so we mint a
 stable integer ticket per symbol and remember the mapping for closes.
@@ -122,7 +122,7 @@ class BinanceBrokerAdapter:
         balance_total = float(info.get("totalWalletBalance", equity or 0.0))
         return {
             "account_id": "binance-testnet" if self.testnet else "binance",
-            "trade_mode": 0 if self.testnet else 2,  # 0=demo, 2=real (parity w/ MT5)
+            "trade_mode": 0 if self.testnet else 2,  # 0=testnet, 2=real
             "balance": balance_total,
             "equity": float(equity or 0.0),
             "currency": "USDT",

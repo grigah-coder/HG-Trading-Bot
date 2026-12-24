@@ -8,13 +8,13 @@ A **Trade Supervisor** actively manages exits on open trades, and a
 **State/API layer** publishes the bot's live state to **Supabase** for a
 responsive web dashboard.
 
-**Paper trading only.** The bot trades **MetaTrader5 DEMO** accounts or the
-**Binance testnet**. Real-money / mainnet trading is disabled by configuration
-and rejected by the settings validator.
+**Paper trading only.** The bot trades the **Binance USD-M Futures testnet**.
+Real-money / mainnet trading is disabled by configuration and rejected by the
+settings validator.
 
 > Default broker: **Binance** (`BROKER=binance`, USD-M Futures **testnet**,
-> symbol `XAUUSDT`). The MetaTrader5 path (`BROKER=mt5`, DEMO-only `XAUUSD`)
-> remains supported on Windows.
+> symbol `XAUUSDT`). The bot is Binance-only — there is no MetaTrader5/Alpaca
+> path.
 
 ---
 
@@ -23,8 +23,8 @@ and rejected by the settings validator.
 * **Risk first** — an independent risk engine approves or rejects every trade.
   Risk controls can never be bypassed by strategy or AI code.
 * **Paper/testnet only** — the broker adapter refuses to send orders unless it
-  is connected to a DEMO (MT5) or testnet (Binance) account. Live trading is
-  never activated by this repository.
+  is connected to the Binance testnet. Live trading is never activated by this
+  repository.
 * **AI directs, risk decides** — Gemini gives direction (`EXECUTE / HOLD /
   CLOSE`); the risk engine still sizes, caps and approves every order.
 * **Clean architecture** — market data, broker, risk, strategy, order
@@ -89,14 +89,7 @@ HG-Trading-Bot/
 ├── pyproject.toml            # Packaging, lint and coverage configuration
 ├── requirements.txt          # Runtime dependencies
 ├── requirements-dev.txt      # Dev / test dependencies
-├── docs/
-│   └── BROKER_SPECS.md       # Contract size, swap, commission (generated)
-├── mql5/
-│   └── ExportUSDEvents.mq5   # High-impact USD calendar exporter (MT5 path)
 ├── scripts/
-│   ├── export_xauusd_bars.py # Export bars from the MT5 terminal (UTC)
-│   ├── generate_splits.py    # Split CSVs into train / val / test
-│   ├── dump_broker_specs.py  # Dump broker specs → docs/BROKER_SPECS.md
 │   └── research.py           # Walk-forward research harness over CSVs
 ├── src/trading_bot/
 │   ├── __main__.py           # Entry point: live loop, --backtest, --telegram-test
@@ -104,24 +97,22 @@ HG-Trading-Bot/
 │   ├── lifecycle.py          # Start-up / graceful shutdown / signal handlers
 │   ├── scheduler.py          # Trading-loop cadence (SLEEPTIME)
 │   ├── state.py              # Shared application state
-│   ├── scheduler.py          # Loop cadence
 │   ├── cache.py              # Thread-safe TTL cache
 │   ├── logging_config.py     # Structured rotating logger
 │   ├── instrument.py         # Contract size, lot steps and rounding
-│   ├── mt5_time.py           # Broker server clock to UTC
 │   ├── trade_ledger.py       # Persistent FIFO trade ledger
 │   ├── exceptions.py         # Custom exception hierarchy
 │   ├── analysts/             # Phase A: MA, momentum, volatility, sentiment analysts
-│   ├── committee/           # Phase A: Committee engine, decision contract, prompts
+│   ├── committee/            # Phase A: Committee engine, decision contract, prompts
 │   ├── llm/                  # Phase A: Gemini client (+ base)
 │   ├── supervisor/           # Phase B: TradeSupervisor + ExitAction
 │   ├── api/                  # Phase C: StatePublisher + StateAPIServer
 │   ├── backtest/             # Backtesting engine and metrics
-│   ├── broker/               # Binance adapter + MetaTrader5 adapter (DEMO only)
-│   ├── config/               # Validated settings (paper-only)
+│   ├── broker/               # Binance broker adapter (testnet only)
+│   ├── config/               # Validated settings (paper/testnet only)
 │   ├── data/                 # Market data, calendar, validation, news sentiment
 │   ├── db/                   # SQLite models, migrations and repository
-│   ├── monitoring/          # Health checks, notifier, reports
+│   ├── monitoring/           # Health checks, notifier, reports
 │   ├── order/                # Order lifecycle and order manager
 │   ├── risk/                 # Independent risk engine and rules
 │   └── strategy/            # Strategy base, indicators, signals
@@ -135,14 +126,12 @@ HG-Trading-Bot/
 ## Requirements
 
 * **Python 3.10+** (64-bit).
-* For **Binance** (recommended, cross-platform): a Binance **USD-M Futures
-  testnet** account — create a key pair at
-  <https://testnet.binancefuture.com>. No terminal needed.
-* For **MetaTrader5** (Windows only): the MT5 terminal installed and logged
-  into a **DEMO** account, with the **Algo Trading** button switched on.
+* A **Binance USD-M Futures testnet** account — create a key pair at
+  <https://testnet.binancefuture.com>. No terminal needed; runs on any OS.
 * Optional: a **Gemini** free API key from
   <https://aistudio.google.com/app/apikey> (for the analyst committee).
 * Optional: a **Telegram** bot + chat id (for alerts, incl. Arabic messages).
+* Optional: a **Supabase** project + service key (for the web dashboard).
 
 ---
 
@@ -177,26 +166,24 @@ HG-Trading-Bot/
 
 All operational values are environment variables (loaded from a `.env` file).
 Every value is validated on startup. **Live / mainnet trading is disabled by
-design** — the validator rejects `LIVE_TRADING_ENABLED=true`, `TRADING_MODE=live`,
-`MT5_DEMO_ONLY=false`, or `BINANCE_TESTNET=false`.
+design** — the validator rejects `LIVE_TRADING_ENABLED=true`,
+`TRADING_MODE=live`, or `BINANCE_TESTNET=false`.
 
-### Broker selection
+### Broker (Binance only)
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `BROKER` | `binance` | `binance` or `mt5` |
+| `BROKER` | `binance` | Always `binance` (MetaTrader5/Alpaca removed) |
 | `BINANCE_API_KEY` / `BINANCE_API_SECRET` | — | Binance **testnet** key pair |
 | `BINANCE_TESTNET` | `true` | Must stay `true` (mainnet refused) |
 | `BINANCE_SYMBOL` | `XAUUSDT` | Gold against USDT |
 | `BINANCE_FUTURES` | `true` | USD-M Futures (spot testnet if `false`) |
-| `MT5_LOGIN` / `MT5_PASSWORD` / `MT5_SERVER` | — | MetaTrader5 DEMO credentials |
-| `MT5_DEMO_ONLY` | `true` | Must stay `true` (live MT5 refused) |
 
 ### Phase A — Analyst committee + Gemini
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `COMMITTEE_ENABLED` | `false` | Turn on the analyst committee + Gemini director |
+| `COMMITTEE_ENABLED` | `true` | Turn on the analyst committee + Gemini director |
 | `GEMINI_API_KEY` | — | Gemini free API key. **Default path.** |
 | `GEMINI_MODEL` | `gemini-2.0-flash` | Director model |
 | `COMMITTEE_MIN_CONFIDENCE` | `0.5` | `EXECUTE` below this confidence → `HOLD` |
@@ -242,7 +229,7 @@ writes with the service key; the dashboard reads/subscribes with the anon key.
 
 ### Strategy, risk, scheduling, alerting
 
-See `.env.example` for the full annotated list (strategy: `STRATEGY=ma_cross|
+See `.env.example` for the full annotated list (strategy: `STRATEGY=ma_cross |
 donchian`, MA/ATR/HTF/Donchian parameters, entry filters, risk limits,
 `SLEEPTIME`, `WATCHLIST`, Telegram settings, `BOT_LANGUAGE=en|ar` for Arabic
 Telegram messages, persistence paths, logging).
@@ -257,7 +244,7 @@ All commands assume the virtual environment is active:
 source venv/bin/activate        # Windows: venv\Scripts\activate
 ```
 
-**Live (paper/testnet) engine:**
+**Live (testnet) engine:**
 
 ```bash
 python -m trading_bot
@@ -282,7 +269,7 @@ shutdown: the scheduler stops, open work is reconciled and monitoring closes.
 
 ### Running the full stack
 
-1. **Start the bot** with `BROKER=binance`, your Binance testnet keys,
+1. **Start the bot** with your Binance testnet keys,
    `COMMITTEE_ENABLED=true`, `GEMINI_API_KEY`, and `SUPABASE_ENABLED=true` +
    `SUPABASE_URL` / `SUPABASE_SERVICE_KEY`.
 2. **Open the dashboard** (Next.js + Vercel + Supabase) to watch it trade
@@ -404,10 +391,10 @@ stays English so one-line log layouts are never garbled by right-to-left text.
 
 | Message | Meaning |
 |---|---|
-| `Bot started` / `Bot stopped` | Process started/stopped (demo mode, masked account, balance/equity, open positions). |
+| `Bot started` / `Bot stopped` | Process started/stopped (testnet mode, masked account, balance/equity, open positions). |
 | `📊 SIGNAL` | The strategy produced a signal. **Not a trade.** |
 | `TRADE BLOCKED` | Risk/filter rejection with the exact reason. |
-| `ORDER FAILED` | The broker rejected the order (retcode shown). |
+| `ORDER FAILED` | The broker rejected the order (broker code shown). |
 | `🟢/🔴 TRADE OPENED` | Broker-confirmed opening deal (BUY long / SELL short). |
 | `⚪ TRADE CLOSED` | Broker-confirmed closing deal with realized P/L, reason and duration. |
 | `HEARTBEAT` | Periodic health line (`OK` only when connected, data fresh, no errors). |
@@ -434,9 +421,9 @@ ruff check src tests
 mypy src
 ```
 
-The tests run on any system — without a Windows terminal they use a simulated
-broker. CI enforces `pytest`, `ruff` and `mypy` on Python 3.10/3.12, Windows +
-Linux.
+The tests run on any system — the Binance adapter is driven by a fake ccxt
+client in the tests, so no real account or network is required. CI enforces
+`pytest`, `ruff` and `mypy` on Python 3.10/3.12, Linux + Windows.
 
 ## Research harness
 
@@ -446,12 +433,12 @@ buy-and-hold gold on the same capital:
 
 ```bash
 # Baseline (MA crossover, long-only, fixed % stops) — the reference variant.
-python scripts/research.py --data data/xauusd_h1_train.csv --baseline \
+python scripts/research.py --data data/xauusdt_h1_train.csv --baseline \
     --walk-forward --events data/USD_high_impact_events.csv --log variants.jsonl
 
 # Upgraded switches: ATR stops, H4 trend filter, long+short
-python scripts/research.py --data data/xauusd_h1_train.csv \
-    --htf-data data/xauusd_h4_train.csv --atr-period 14 --htf "4 hour" \
+python scripts/research.py --data data/xauusdt_h1_train.csv \
+    --htf-data data/xauusdt_h4_train.csv --atr-period 14 --htf "4 hour" \
     --walk-forward --per-year
 ```
 
@@ -463,13 +450,13 @@ refused unless `--allow-test-set` is passed for the single final evaluation.
 ## Verification status & disclaimer
 
 Unit/integration tests, `ruff check` and `mypy` are enforced in CI (Python
-3.10/3.12, Windows/Linux). **Passing tests, receiving signals and seeing fills
+3.10/3.12, Linux/Windows). **Passing tests, receiving signals and seeing fills
 do not establish that the strategy is profitable.** Treat Telegram notifications
 and the dashboard as an operations signal, not evidence of an edge.
 
-The system is paper/testnet only by design. Real-money trading is never
-activated by this repository. Before trusting any deployment, run a testnet
-smoke test: start the bot, confirm the startup notification, and watch one
+The system is testnet-only by design. Real-money trading is never activated by
+this repository. Before trusting any deployment, run a testnet smoke test:
+start the bot, confirm the startup notification, and watch one
 signal → risk-check → open → exit cycle in the logs.
 
 ## License

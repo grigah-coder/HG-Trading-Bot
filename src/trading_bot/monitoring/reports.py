@@ -12,7 +12,8 @@ Message discipline (this matters):
   from those deals — never estimated from the current price.
 * ``TRADE BLOCKED`` (risk/filter rejections) is rate-limited per
   symbol/side/reason so a persistent rejection cannot spam the chat.
-* ``ORDER FAILED`` reports MT5 retcodes; a failed order opens nothing.
+* ``ORDER FAILED`` reports the broker's rejection comment; a failed order
+  opens nothing.
 * ``HEARTBEAT`` is a cadence-based health line, sent to Telegram only when
   ``TELEGRAM_NOTIFY_HEARTBEAT=true``; the engine always logs it locally.
 """
@@ -39,39 +40,7 @@ _SUMMARY_EVENT = "daily_summary"
 _ALL_TIME = datetime(2000, 1, 1, tzinfo=timezone.utc)
 _NEW_YORK = "America/New_York"
 
-# Short descriptions for the MT5 retcodes traders actually hit. Anything not
-# listed here is reported with the broker's own comment instead of a guess.
-_RETCODE_TEXT = {
-    10004: "requote; the price moved",
-    10006: "request rejected by the broker",
-    10014: "invalid volume",
-    10016: "invalid stops",
-    10017: "trading is disabled for this account",
-    10018: "the market is closed",
-    10019: "not enough money",
-    10021: "no quotes",
-    10026: "algo trading is disabled by the broker",
-    10027: "turn on the 'Algo Trading' button in the MT5 terminal",
-    10030: "unsupported order filling mode",
-    10036: "position already closed",
-}
-
-_RETCODE_TEXT_AR = {
-    10004: "تغيّر السعر",
-    10006: "رفض الوسيط الطلب",
-    10014: "حجم غير صالح",
-    10016: "وقف خسارة/هدف غير صالح",
-    10017: "التداول معطّل على هذا الحساب",
-    10018: "السوق مغلق",
-    10019: "رصيد غير كافٍ",
-    10021: "لا توجد أسعار",
-    10026: "التداول الآلي معطّل من الوسيط",
-    10027: "شغّل زر 'Algo Trading' في منصة MT5",
-    10030: "وضع تنفيذ غير مدعوم",
-    10036: "المركز أُغلق مسبقًا",
-}
-
-# Broker deal close reasons (as normalized by the MT5 adapter) -> label.
+# Broker deal close reasons (as normalized by the broker adapter) -> label.
 # Anything unrecognized stays "Unknown": never guess why a position closed.
 _REASON_LABELS = (
     ("stop-loss", "Stop Loss"),
@@ -141,7 +110,7 @@ def _duration_text(delta: timedelta) -> str:
 
 
 def _parse_retcode(text: str) -> Optional[int]:
-    """Extract an MT5 retcode from an order-failure message, if present."""
+    """Extract a broker error code from a failure message, if present."""
     import re
 
     match = re.search(r"retcode=(\d+)", str(text or ""))
@@ -257,8 +226,8 @@ class Reporter:
                 f"بدأ بوت HG للتداول (الإصدار {__version__})",
             ),
             self._t(
-                "Mode: DEMO (paper trading only — live trading is disabled)",
-                "الوضع: تجريبي DEMO (تداول افتراضي فقط — التداول الحقيقي معطّل)",
+                "Mode: TESTNET (paper trading only — live trading is disabled)",
+                "الوضع: TESTNET (تداول افتراضي فقط — التداول الحقيقي معطّل)",
             ),
         ]
         account = None
@@ -272,8 +241,8 @@ class Reporter:
         if masked:
             server = str((account or {}).get("server") or "").strip()
             lines.append(self._t(
-                f"MT5 account: {masked}" + (f" on {server}" if server else ""),
-                f"حساب MT5: {masked}" + (f" على {server}" if server else ""),
+                f"Broker account: {masked}" + (f" on {server}" if server else ""),
+                f"حساب الوسيط: {masked}" + (f" على {server}" if server else ""),
             ))
         timeframe = str(
             getattr(self.settings, "indicator_timeframe", "") or ""
@@ -309,23 +278,23 @@ class Reporter:
                 f"توقف بوت HG للتداول (الإصدار {__version__})",
             ),
             self._t(
-                "Mode: DEMO (paper trading only — live trading is disabled)",
-                "الوضع: تجريبي DEMO (تداول افتراضي فقط — التداول الحقيقي معطّل)",
+                "Mode: TESTNET (paper trading only — live trading is disabled)",
+                "الوضع: TESTNET (تداول افتراضي فقط — التداول الحقيقي معطّل)",
             ),
         ]
         try:
             count = len(self.broker.get_positions())
-        except Exception:  # noqa: BLE001 - MT5 may already be gone
+        except Exception:  # noqa: BLE001 - the broker may already be gone
             lines.append(self._t(
-                "Could not check for open positions; look in MT5.",
-                "تعذّر التحقق من المراكز المفتوحة؛ راجع منصة MT5.",
+                "Could not check for open positions; look in the broker app.",
+                "تعذّر التحقق من المراكز المفتوحة؛ راجع تطبيق الوسيط.",
             ))
         else:
             lines.append(self._t(
-                f"Still open in MT5: {count}. The stop-loss and take-profit stay "
+                f"Still open on the broker: {count}. The stop-loss and take-profit stay "
                 "active, but the bot cannot sell on a signal while it is off."
                 if count else "No open positions.",
-                f"ما زال مفتوحًا في MT5: {count}. أوامر وقف الخسارة وجني الأرباح "
+                f"ما زال مفتوحًا على الوسيط: {count}. أوامر وقف الخسارة وجني الأرباح "
                 "تبقى نشطة، لكن البوت لا يستطيع البيع حسب إشارة وهو مطفأ."
                 if count else "لا توجد مراكز مفتوحة.",
             ))
@@ -346,7 +315,7 @@ class Reporter:
     def deal(self, deal: Dict[str, Any]) -> None:
         """Report a broker-confirmed deal (entry or exit), exactly once.
 
-        The engine calls this only for deals MT5 has confirmed and that
+        The engine calls this only for deals the broker has confirmed and that
         have not been reported before (see the engine's notified-deals
         tracking), so a message here always describes a real fill.
         """
@@ -423,7 +392,7 @@ class Reporter:
                 f"رقم الصفقة: {deal['position_id']}",
             ),
             self._when(deal["time"]),
-            self._t("Mode: DEMO", "الوضع: DEMO"),
+            self._t("Mode: TESTNET", "الوضع: TESTNET"),
         ]
         protected = position is None or bool(
             position.get("sl") and position.get("tp"))
@@ -444,7 +413,7 @@ class Reporter:
         totals["fee"] += _deal_part(deal, "fee")
         totals["quantity"] += _deal_part(deal, "quantity")
 
-        # A partial close leaves the position open in MT5; only when the
+        # A partial close leaves the position open on the broker; only when the
         # position is gone is this the final close. (A failed lookup treats
         # the deal as final, matching the single-deal-per-position norm.)
         remaining = self._find_position(pid)
@@ -536,7 +505,7 @@ class Reporter:
             except TypeError:
                 pass
         lines.append(self._when(deal["time"]))
-        lines.append(self._t("Mode: DEMO", "الوضع: DEMO"))
+        lines.append(self._t("Mode: TESTNET", "الوضع: TESTNET"))
         enabled = self._flag("telegram_notify_trades", True)
         self._report(lines, "info", enabled)
         if not is_partial:
@@ -603,7 +572,7 @@ class Reporter:
                 "awaiting risk checks",
                 "الحالة: إشارة فقط — ليست صفقة منفذة؛ بانتظار فحوصات المخاطر",
             ),
-            self._t("Mode: DEMO", "الوضع: DEMO"),
+            self._t("Mode: TESTNET", "الوضع: TESTNET"),
         ]
         enabled = self._flag("telegram_notify_signals", True)
         self._report(lines, "info", enabled)
@@ -643,7 +612,7 @@ class Reporter:
             self._t(f"Signal: {verb_en}", f"إشارة: {verb_ar}"),
             self._t(f"Reason: {reason}", f"السبب: {reason}"),
             self._t("No order was sent.", "لم يُرسل أي أمر."),
-            self._t("Mode: DEMO", "الوضع: DEMO"),
+            self._t("Mode: TESTNET", "الوضع: TESTNET"),
         ], "warning")
 
     @_never_raise
@@ -656,7 +625,7 @@ class Reporter:
         retcode: Optional[int] = None,
         comment: str = "",
     ) -> None:
-        """Report an order MT5 rejected or that could not be confirmed."""
+        """Report an order the broker rejected or that could not be confirmed."""
         verb_en = "BUY" if str(side or "buy").strip().lower() == "buy" else "SELL"
         verb_ar = "شراء" if verb_en == "BUY" else "بيع"
         lines = [
@@ -666,18 +635,16 @@ class Reporter:
             ),
             self._t(f"Side: {verb_en}", f"الاتجاه: {verb_ar}"),
         ]
+        # The broker reports rejections as a comment / error text; surface
+        # whatever detail is available rather than guessing a code.
+        detail = comment or reason
         if retcode is not None:
-            en_text = _RETCODE_TEXT.get(int(retcode)) or comment or ""
-            ar_text = _RETCODE_TEXT_AR.get(int(retcode)) or en_text
-            lines.append(self._t(
-                f"MT5 retcode: {int(retcode)}" + (f" ({en_text})" if en_text else ""),
-                f"رمز MT5: {int(retcode)}" + (f" ({ar_text})" if ar_text else ""),
-            ))
-        if reason:
-            lines.append(self._t(f"Detail: {reason}", f"التفاصيل: {reason}"))
+            detail = f"broker code {int(retcode)}" + (f" — {detail}" if detail else "")
+        if detail:
+            lines.append(self._t(f"Detail: {detail}", f"التفاصيل: {detail}"))
         lines += [
             self._t("No position was opened.", "لم تُفتح أي صفقة."),
-            self._t("Mode: DEMO", "الوضع: DEMO"),
+            self._t("Mode: TESTNET", "الوضع: TESTNET"),
         ]
         enabled = self._flag("telegram_notify_order_failures", True)
         self._report(lines, "error", enabled)
@@ -706,7 +673,7 @@ class Reporter:
             ),
             reason,
             self._t("The bot keeps retrying.", "البوت يواصل المحاولة."),
-            self._t("Mode: DEMO", "الوضع: DEMO"),
+            self._t("Mode: TESTNET", "الوضع: TESTNET"),
         ]
         enabled = self._flag("telegram_notify_order_failures", True)
         self._report(lines, "error", enabled)
@@ -775,23 +742,23 @@ class Reporter:
         if stale:
             lines += [
                 self._t(
-                    "MT5 is sending no new prices, so the bot is not trading.",
-                    "منصة MT5 لا ترسل أسعارًا جديدة، لذلك البوت لا يتداول.",
+                    "The broker is sending no new prices, so the bot is not trading.",
+                    "الوسيط لا يرسل أسعارًا جديدة، لذلك البوت لا يتداول.",
                 ),
                 self._t(
-                    "Normal on a market holiday; otherwise check MT5 and the internet.",
-                    "هذا طبيعي أثناء عطلة السوق؛ وإلا تحقق من MT5 والإنترنت.",
+                    "Normal on a market holiday; otherwise check the broker and the internet.",
+                    "هذا طبيعي أثناء عطلة السوق؛ وإلا تحقق من الوسيط والإنترنت.",
                 ),
             ]
         elif "broker not connected" in errors:
             lines += [
                 self._t(
-                    "MT5 is not connected, so the bot is not trading.",
-                    "MT5 غير متصل، لذلك البوت لا يتداول.",
+                    "The broker is not connected, so the bot is not trading.",
+                    "الوسيط غير متصل، لذلك البوت لا يتداول.",
                 ),
                 self._t(
-                    "Check that MT5 is open, logged in and online.",
-                    "تحقق من أن MT5 مفتوح ومسجّل الدخول ومتصل بالإنترنت.",
+                    "Check that the broker connection is open and online.",
+                    "تحقق من أن اتصال الوسيط مفتوح ومتصل بالإنترنت.",
                 ),
             ]
         else:
@@ -810,8 +777,8 @@ class Reporter:
                 "نبض البوت — سليم" if ok else "نبض البوت — متدهور",
             ),
             self._t(
-                f"MT5: {'connected' if snapshot.get('mt5_connected') else 'NOT connected'}",
-                "MT5: متصل" if snapshot.get("mt5_connected") else "MT5: غير متصل",
+                f"Broker: {'connected' if snapshot.get('broker_connected') else 'NOT connected'}",
+                "الوسيط: متصل" if snapshot.get("broker_connected") else "الوسيط: غير متصل",
             ),
             self._t(
                 f"Market data: {'fresh' if snapshot.get('data_fresh') else 'STALE'}",
@@ -884,7 +851,7 @@ class Reporter:
     # ------------------------------------------------------------------
     @_never_raise
     def daily_summary(self) -> None:
-        """Send the summary once a day; retried until MT5 can supply it."""
+        """Send the summary once a day; retried until the broker can supply it."""
         if not self.settings.daily_summary_time or self.database is None:
             return
         now = self._now()
@@ -999,7 +966,7 @@ class Reporter:
                     f"كل الصفقات حتى الآن: {exits} مغلقة، "
                     f"{self._signed(sum(_deal_part(d, 'net') for d in all_deals))}",
                 ),
-                self._t("Mode: DEMO", "الوضع: DEMO"),
+                self._t("Mode: TESTNET", "الوضع: TESTNET"),
             ]
             self._send(lines, "info")
         self._mark_summary(key)

@@ -1,10 +1,9 @@
 """Binance market-data provider (public bars + ticker, no auth needed).
 
-Implements the same :class:`trading_bot.engine.DataProvider` surface the MT5
-provider does, so the engine can run against Binance instead of MetaTrader5.
-On Binance gold trades as the ``XAUUSDT`` perpetual future (or spot symbols
-like ``BTCUSDT``); the market is open 24/7, so ``is_market_open`` is always
-true for these instruments.
+Implements the :class:`trading_bot.engine.DataProvider` surface so the engine
+can run against Binance. On Binance gold trades as the ``XAUUSDT`` perpetual
+future (or spot symbols like ``BTCUSDT``); the market is open 24/7, so
+``is_market_open`` is always true for these instruments.
 """
 
 from __future__ import annotations
