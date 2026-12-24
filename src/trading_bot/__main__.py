@@ -29,14 +29,24 @@ from trading_bot.backtest.engine import (
     BacktestEngine,
     periods_per_year_for_timeframe,
 )
+from trading_bot.analysts import (
+    MomentumAnalyst,
+    MovingAverageAnalyst,
+    SentimentAnalyst,
+    VolatilityAnalyst,
+)
+from trading_bot.broker.binance_adapter import BinanceBrokerAdapter
 from trading_bot.broker.mt5_adapter import Mt5BrokerAdapter
+from trading_bot.committee.engine import Committee
 from trading_bot.config.settings import Settings, load_settings
+from trading_bot.data.binance_provider import BinanceDataProvider
 from trading_bot.data.mt5_provider import Mt5DataProvider
 from trading_bot.data.news_sentiment import NewsSentimentProvider
 from trading_bot.db.repository import Repository
 from trading_bot.engine import TradingEngine
 from trading_bot.exceptions import TradingBotError
 from trading_bot.lifecycle import Lifecycle
+from trading_bot.llm import build_gemini_client
 from trading_bot.logging_config import configure_logging, get_logger
 from trading_bot.monitoring.health import HealthMonitor
 from trading_bot.monitoring.notifier import build_notifier, check_telegram
@@ -109,6 +119,61 @@ def _build_strategy(settings: Settings):
     )
 
 
+def _build_committee(settings: Settings, news_provider):
+    """Build the analyst committee (Gemini director, risk-gated).
+
+    Returns ``None`` when the committee is disabled so the engine keeps its
+    original single-strategy flow. The Gemini client is the default path; when
+    no API key is present the committee falls back to deterministic weighted
+    voting internally.
+    """
+    cfg = settings.committee_config()
+    if not cfg.get("enabled", False):
+        logger.info("Analyst committee disabled; using strategy signals only")
+        return None
+
+    allow_short = bool(getattr(settings, "allow_short", True))
+    analysts = [
+        MovingAverageAnalyst(
+            fast_period=settings.ma_fast_period,
+            slow_period=settings.ma_slow_period,
+            allow_short=allow_short,
+        ),
+        MomentumAnalyst(allow_short=allow_short),
+        VolatilityAnalyst(
+            donchian_period=settings.donchian_period,
+            atr_period=settings.atr_period,
+        ),
+        SentimentAnalyst(
+            provider=news_provider, allow_short=allow_short,
+        ),
+    ]
+
+    gemini_cfg = settings.gemini_config()
+    llm = build_gemini_client(
+        api_key=gemini_cfg.get("api_key", ""),
+        model=gemini_cfg.get("model", "gemini-2.0-flash"),
+    )
+    if llm is not None:
+        logger.info(
+            "Analyst committee enabled with Gemini director (%s)",
+            gemini_cfg.get("model"),
+        )
+    else:
+        logger.warning(
+            "Analyst committee enabled but GEMINI_API_KEY is not set; "
+            "using weighted-vote fallback"
+        )
+
+    return Committee(
+        analysts=analysts,
+        llm=llm,
+        min_confidence=cfg.get("min_confidence", 0.5),
+        allow_short=allow_short,
+        require_consensus=cfg.get("require_consensus", False),
+    )
+
+
 def _build_components(settings, state: AppState):
     """Instantiate and wire all trading components.
 
@@ -116,12 +181,33 @@ def _build_components(settings, state: AppState):
     :class:`TradingEngine`.
     """
     # --- Broker (opens the terminal connection everything else uses) ----
-    broker_adapter = Mt5BrokerAdapter(settings=settings)
+    broker = str(getattr(settings, "broker", "mt5") or "mt5").lower()
+    if broker == "binance":
+        cfg = settings.binance_config()
+        broker_adapter = BinanceBrokerAdapter(
+            api_key=cfg["api_key"],
+            secret=cfg["secret"],
+            testnet=cfg["testnet"],
+            symbol=cfg["symbol"],
+            futures=cfg["futures"],
+        )
+        data_provider = BinanceDataProvider(
+            symbol=cfg["symbol"], futures=cfg["futures"],
+            testnet=cfg["testnet"],
+        )
+        logger.info(
+            "Broker: Binance %s (%s)",
+            "USD-M Futures" if cfg["futures"] else "Spot",
+            "testnet" if cfg["testnet"] else "mainnet",
+        )
+    else:
+        broker_adapter = Mt5BrokerAdapter(settings=settings)
 
     # --- Market data (learns the broker clock, shared with the broker) ---
-    data_provider = Mt5DataProvider(
-        settings=settings, server_clock=broker_adapter.server_clock,
-    )
+    if broker != "binance":
+        data_provider = Mt5DataProvider(
+            settings=settings, server_clock=broker_adapter.server_clock,
+        )
 
     # --- Risk engine (sizes trades from the broker's contract specs) -----
     risk_engine = RiskEngine(
@@ -131,6 +217,19 @@ def _build_components(settings, state: AppState):
 
     # --- Strategy -------------------------------------------------------
     strategy = _build_strategy(settings)
+
+    # --- News sentiment (shared by the engine and the sentiment analyst) --
+    news_sentiment_provider = None
+    if getattr(settings, "news_sentiment_enabled", False):
+        news_sentiment_provider = NewsSentimentProvider(
+            settings.news_feed_url,
+            cache_seconds=settings.news_sentiment_cache_seconds,
+            max_items=settings.news_sentiment_max_items,
+            timeout=settings.news_feed_timeout_seconds,
+        )
+
+    # --- Phase A: analyst committee (Gemini director, risk-gated) ---------
+    committee = _build_committee(settings, news_sentiment_provider)
 
     # --- Order manager --------------------------------------------------
     order_manager = OrderManager(broker_adapter=broker_adapter)
@@ -169,6 +268,7 @@ def _build_components(settings, state: AppState):
     state.order_manager = order_manager
     state.database = database
     state.monitoring = monitoring
+    state.committee = committee
 
     return {
         "data_provider": data_provider,
@@ -178,6 +278,8 @@ def _build_components(settings, state: AppState):
         "order_manager": order_manager,
         "database": database,
         "monitoring": monitoring,
+        "committee": committee,
+        "news_sentiment_provider": news_sentiment_provider,
     }
 
 
@@ -192,21 +294,35 @@ def main(backtest: bool = False) -> int:
         backtest,
     )
 
-    # Validate MetaTrader5 DEMO credentials before constructing any broker/data
-    # components so we fail fast with a clear message instead of an MT5 error.
-    # The broker adapter additionally refuses to send orders unless
-    # account_info().trade_mode == ACCOUNT_TRADE_MODE_DEMO.
-    placeholder_login = settings.mt5_login in (0, None)
-    placeholder_password = settings.mt5_password in ("", "your_demo_password_here")
-    placeholder_server = settings.mt5_server in ("", "your_demo_server_here")
-    if placeholder_login or placeholder_password or placeholder_server:
-        logger.critical(
-            "MetaTrader5 DEMO credentials are missing or still set to placeholder "
-            "values in .env. Copy .env.example to .env and fill in MT5_LOGIN, "
-            "MT5_PASSWORD and MT5_SERVER from your MetaTrader5 DEMO account. "
-            "Live trading is disabled (DEMO accounts only)."
+    # Validate broker credentials before constructing any broker/data
+    # components so we fail fast with a clear message. The broker adapter
+    # additionally refuses to send orders unless it is a demo/testnet account.
+    broker = str(getattr(settings, "broker", "mt5") or "mt5").lower()
+    if broker == "binance":
+        missing = (
+            not str(getattr(settings, "binance_api_key", "") or "").strip()
+            or not str(getattr(settings, "binance_api_secret", "") or "").strip()
         )
-        return 2
+        if missing:
+            logger.critical(
+                "Binance credentials are missing in .env. Copy .env.example to "
+                ".env and fill in BINANCE_API_KEY / BINANCE_API_SECRET from your "
+                "Binance testnet account (BINANCE_TESTNET=true). Mainnet trading "
+                "is disabled by design."
+            )
+            return 2
+    else:
+        placeholder_login = settings.mt5_login in (0, None)
+        placeholder_password = settings.mt5_password in ("", "your_demo_password_here")
+        placeholder_server = settings.mt5_server in ("", "your_demo_server_here")
+        if placeholder_login or placeholder_password or placeholder_server:
+            logger.critical(
+                "MetaTrader5 DEMO credentials are missing or still set to "
+                "placeholder values in .env. Copy .env.example to .env and fill "
+                "in MT5_LOGIN, MT5_PASSWORD and MT5_SERVER from your "
+                "MetaTrader5 DEMO account. Live trading is disabled (DEMO only)."
+            )
+            return 2
 
     state = AppState()
 
@@ -220,14 +336,7 @@ def main(backtest: bool = False) -> int:
         return 1
 
     broker_adapter = components["broker_adapter"]
-    news_sentiment_provider = None
-    if getattr(settings, "news_sentiment_enabled", False):
-        news_sentiment_provider = NewsSentimentProvider(
-            settings.news_feed_url,
-            cache_seconds=settings.news_sentiment_cache_seconds,
-            max_items=settings.news_sentiment_max_items,
-            timeout=settings.news_feed_timeout_seconds,
-        )
+    news_sentiment_provider = components.get("news_sentiment_provider")
     engine = TradingEngine(
         settings=settings,
         state=state,
@@ -239,6 +348,7 @@ def main(backtest: bool = False) -> int:
         database=components["database"],
         monitoring=components["monitoring"],
         news_sentiment_provider=news_sentiment_provider,
+        committee=components.get("committee"),
     )
 
     try:
@@ -285,12 +395,27 @@ def _run_backtest(settings: Settings) -> int:
     """Run a one-off backtest over the last ``BACKTEST_BARS`` closed bars."""
     # Simulated trades must not read or change the live bot's risk state.
     settings = settings.model_copy(update={"risk_state_file": ""})
-    broker = Mt5BrokerAdapter(settings=settings)
-    try:
-        broker.verify_connection()
+    broker_name = str(getattr(settings, "broker", "mt5") or "mt5").lower()
+    if broker_name == "binance":
+        cfg = settings.binance_config()
+        broker = BinanceBrokerAdapter(
+            api_key=cfg["api_key"],
+            secret=cfg["secret"],
+            testnet=cfg["testnet"],
+            symbol=cfg["symbol"],
+            futures=cfg["futures"],
+        )
+        data_provider = BinanceDataProvider(
+            symbol=cfg["symbol"], futures=cfg["futures"],
+            testnet=cfg["testnet"],
+        )
+    else:
+        broker = Mt5BrokerAdapter(settings=settings)
         data_provider = Mt5DataProvider(
             settings=settings, server_clock=broker.server_clock,
         )
+    try:
+        broker.verify_connection()
         bars: dict[str, list[dict]] = {}
         specs = {}
         for symbol in settings.watchlist:

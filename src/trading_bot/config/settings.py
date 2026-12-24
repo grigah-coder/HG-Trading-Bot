@@ -90,6 +90,28 @@ class Settings(BaseModel):
     live_trading_enabled: bool = Field(default=False)
 
     # ------------------------------------------------------------------
+    # Broker selection
+    # ------------------------------------------------------------------
+    # ``mt5`` = MetaTrader5 DEMO (XAUUSD). ``binance`` = Binance Futures
+    # testnet (XAUUSDT). Real-money / mainnet trading is refused by
+    # validation for either broker.
+    broker: str = Field(default="mt5")
+    binance_api_key: str = Field(default="")
+    binance_api_secret: str = Field(default="")
+    binance_testnet: bool = Field(default=True)
+    binance_symbol: str = Field(default="XAUUSDT")
+    binance_futures: bool = Field(default=True)
+
+    # ------------------------------------------------------------------
+    # AI director (Gemini free tier) + analyst committee (Phase A)
+    # ------------------------------------------------------------------
+    gemini_api_key: str = Field(default="")
+    gemini_model: str = Field(default="gemini-2.0-flash")
+    committee_enabled: bool = Field(default=False)
+    committee_min_confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+    committee_require_consensus: bool = Field(default=False)
+
+    # ------------------------------------------------------------------
     # Watchlist (MetaTrader5 target: XAUUSD only)
     # ------------------------------------------------------------------
     watchlist: List[str] = Field(
@@ -292,6 +314,14 @@ class Settings(BaseModel):
             return "en"
         raise ValueError("BOT_LANGUAGE must be 'en' or 'ar'")
 
+    @field_validator("broker")
+    @classmethod
+    def _validate_broker(cls, value: str) -> str:
+        normalized = str(value).strip().lower()
+        if normalized not in {"mt5", "binance"}:
+            raise ValueError("BROKER must be 'mt5' or 'binance'")
+        return normalized
+
     @staticmethod
     def _parse_hhmm(name: str, value: str) -> str:
         parts = value.strip().split(":")
@@ -306,8 +336,12 @@ class Settings(BaseModel):
         return f"{hour:02d}:{minute:02d}"
 
     @model_validator(mode="after")
-    def _enforce_mt5_demo_only(self) -> "Settings":
-        """Enforce MetaTrader5 DEMO-only trading; reject live accounts."""
+    def _enforce_safe_mode(self) -> "Settings":
+        """Refuse live / mainnet trading for every broker; demo/testnet only.
+
+        MetaTrader5 must stay on a DEMO account and Binance must stay on the
+        testnet. Real-money trading is never enabled by this repository.
+        """
         if self.live_trading_enabled:
             raise ValueError(
                 "LIVE_TRADING_ENABLED is true; live trading is disabled by design"
@@ -316,10 +350,15 @@ class Settings(BaseModel):
             raise ValueError(
                 "TRADING_MODE=live; live trading is disabled by design"
             )
-        if not self.mt5_demo_only:
+        if self.broker == "mt5" and not self.mt5_demo_only:
             raise ValueError(
                 "MT5_DEMO_ONLY is false; MetaTrader5 live trading is disabled "
                 "(DEMO accounts only)"
+            )
+        if self.broker == "binance" and not self.binance_testnet:
+            raise ValueError(
+                "BINANCE_TESTNET is false; Binance mainnet trading is disabled "
+                "by design (use the testnet)"
             )
         return self
 
@@ -332,8 +371,12 @@ class Settings(BaseModel):
         return self
 
     def is_demo(self) -> bool:
-        """Return True when restricted to MetaTrader5 demo accounts."""
-        return bool(self.mt5_demo_only)
+        """Return True when restricted to a demo/testnet account."""
+        if self.broker == "mt5":
+            return bool(self.mt5_demo_only)
+        if self.broker == "binance":
+            return bool(self.binance_testnet)
+        return True
 
     def is_paper(self) -> bool:
         """Return True when only simulated money can be traded."""
@@ -349,6 +392,31 @@ class Settings(BaseModel):
             "login": self.mt5_login,
             "password": self.mt5_password,
             "server": self.mt5_server,
+        }
+
+    def binance_config(self) -> Dict[str, Any]:
+        """Return the Binance connection configuration dict."""
+        return {
+            "api_key": self.binance_api_key,
+            "secret": self.binance_api_secret,
+            "testnet": self.binance_testnet,
+            "symbol": self.binance_symbol,
+            "futures": self.binance_futures,
+        }
+
+    def gemini_config(self) -> Dict[str, Any]:
+        """Return the Gemini LLM configuration dict."""
+        return {
+            "api_key": self.gemini_api_key,
+            "model": self.gemini_model,
+        }
+
+    def committee_config(self) -> Dict[str, Any]:
+        """Return the analyst-committee configuration dict."""
+        return {
+            "enabled": self.committee_enabled,
+            "min_confidence": self.committee_min_confidence,
+            "require_consensus": self.committee_require_consensus,
         }
 
 
@@ -395,8 +463,31 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         live_trading_enabled=os.getenv("LIVE_TRADING_ENABLED", "false").strip().lower() in {
             "1", "true", "yes", "y", "on",
         },
+        broker=os.getenv("BROKER", "mt5").strip().lower() or "mt5",
+        binance_api_key=os.getenv("BINANCE_API_KEY", ""),
+        binance_api_secret=os.getenv("BINANCE_API_SECRET", ""),
+        binance_testnet=os.getenv("BINANCE_TESTNET", "true").strip().lower() in {
+            "1", "true", "yes", "y", "on",
+        },
+        binance_symbol=os.getenv("BINANCE_SYMBOL", "XAUUSDT").strip().upper(),
+        binance_futures=os.getenv("BINANCE_FUTURES", "true").strip().lower() in {
+            "1", "true", "yes", "y", "on",
+        },
+        gemini_api_key=os.getenv("GEMINI_API_KEY", ""),
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.0-flash"),
+        committee_enabled=os.getenv("COMMITTEE_ENABLED", "false").strip().lower() in {
+            "1", "true", "yes", "y", "on",
+        },
+        committee_min_confidence=float(os.getenv("COMMITTEE_MIN_CONFIDENCE", "0.5")),
+        committee_require_consensus=os.getenv(
+            "COMMITTEE_REQUIRE_CONSENSUS", "false"
+        ).strip().lower() in {"1", "true", "yes", "y", "on"},
         watchlist=_env_list(os.getenv("WATCHLIST"), None)
-        or [os.getenv("MT5_SYMBOL", "XAUUSD").strip().upper()],
+        or [
+            os.getenv("BINANCE_SYMBOL", "XAUUSDT").strip().upper()
+            if os.getenv("BROKER", "mt5").strip().lower() == "binance"
+            else os.getenv("MT5_SYMBOL", "XAUUSD").strip().upper()
+        ],
         sleep_time=os.getenv("SLEEPTIME", "1M"),
         indicator_timeframe=os.getenv("INDICATOR_TIMEFRAME", "5 minutes"),
         indicator_lookback=int(os.getenv("INDICATOR_LOOKBACK", "200")),

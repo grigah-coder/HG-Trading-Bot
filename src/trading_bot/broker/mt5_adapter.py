@@ -26,7 +26,11 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-import MetaTrader5 as mt5  # pyright: ignore[reportMissingImports]  # noqa: N813
+try:  # MetaTrader5 is published for Windows only. Keep the import soft so the
+    # module (and the app, on the Binance broker) loads on other platforms.
+    import MetaTrader5 as mt5  # pyright: ignore[reportMissingImports]  # noqa: N813
+except Exception:  # pragma: no cover - only without the Windows package
+    mt5 = None  # type: ignore[assignment]
 
 from trading_bot.config.settings import Settings
 from trading_bot.exceptions import (
@@ -40,54 +44,67 @@ from trading_bot.mt5_time import ServerClock
 
 logger = get_logger(__name__)
 
+# When MetaTrader5 is unavailable (non-Windows / not installed) the MT5
+# constant tables cannot be built; the adapter is unusable in that case and
+# every method fails at connection, so empty tables are safe placeholders.
+_MT5_AVAILABLE = mt5 is not None
+
 # MT5 order states considered "open / working".
-MT5_OPEN_STATES = frozenset(
-    {
-        mt5.ORDER_STATE_STARTED,
-        mt5.ORDER_STATE_PLACED,
-        mt5.ORDER_STATE_PARTIAL,
-        mt5.ORDER_STATE_REQUEST_ADD,
-        mt5.ORDER_STATE_REQUEST_MODIFY,
-        mt5.ORDER_STATE_REQUEST_CANCEL,
+if _MT5_AVAILABLE:
+    # MT5 order states considered "open / working".
+    MT5_OPEN_STATES = frozenset(
+        {
+            mt5.ORDER_STATE_STARTED,
+            mt5.ORDER_STATE_PLACED,
+            mt5.ORDER_STATE_PARTIAL,
+            mt5.ORDER_STATE_REQUEST_ADD,
+            mt5.ORDER_STATE_REQUEST_MODIFY,
+            mt5.ORDER_STATE_REQUEST_CANCEL,
+        }
+    )
+    # MT5 order states considered terminal.
+    MT5_TERMINAL_STATES = frozenset(
+        {
+            mt5.ORDER_STATE_FILLED,
+            mt5.ORDER_STATE_CANCELED,
+            mt5.ORDER_STATE_REJECTED,
+            mt5.ORDER_STATE_EXPIRED,
+        }
+    )
+
+    # MT5 order type -> canonical side.
+    _ORDER_TYPE_TO_SIDE: dict[int, str] = {
+        mt5.ORDER_TYPE_BUY: "buy",
+        mt5.ORDER_TYPE_SELL: "sell",
+        mt5.ORDER_TYPE_BUY_LIMIT: "buy",
+        mt5.ORDER_TYPE_SELL_LIMIT: "sell",
+        mt5.ORDER_TYPE_BUY_STOP: "buy",
+        mt5.ORDER_TYPE_SELL_STOP: "sell",
+        mt5.ORDER_TYPE_BUY_STOP_LIMIT: "buy",
+        mt5.ORDER_TYPE_SELL_STOP_LIMIT: "sell",
     }
-)
-# MT5 order states considered terminal.
-MT5_TERMINAL_STATES = frozenset(
-    {
-        mt5.ORDER_STATE_FILLED,
-        mt5.ORDER_STATE_CANCELED,
-        mt5.ORDER_STATE_REJECTED,
-        mt5.ORDER_STATE_EXPIRED,
+
+    # MT5 order state -> canonical status.
+    _ORDER_STATE_TO_STATUS: dict[int, str] = {
+        mt5.ORDER_STATE_STARTED: "new",
+        mt5.ORDER_STATE_PLACED: "new",
+        mt5.ORDER_STATE_PARTIAL: "partially_filled",
+        mt5.ORDER_STATE_FILLED: "filled",
+        mt5.ORDER_STATE_CANCELED: "canceled",
+        mt5.ORDER_STATE_REJECTED: "rejected",
+        mt5.ORDER_STATE_EXPIRED: "expired",
     }
-)
 
-# MT5 order type -> canonical side.
-_ORDER_TYPE_TO_SIDE: dict[int, str] = {
-    mt5.ORDER_TYPE_BUY: "buy",
-    mt5.ORDER_TYPE_SELL: "sell",
-    mt5.ORDER_TYPE_BUY_LIMIT: "buy",
-    mt5.ORDER_TYPE_SELL_LIMIT: "sell",
-    mt5.ORDER_TYPE_BUY_STOP: "buy",
-    mt5.ORDER_TYPE_SELL_STOP: "sell",
-    mt5.ORDER_TYPE_BUY_STOP_LIMIT: "buy",
-    mt5.ORDER_TYPE_SELL_STOP_LIMIT: "sell",
-}
-
-# MT5 order state -> canonical status.
-_ORDER_STATE_TO_STATUS: dict[int, str] = {
-    mt5.ORDER_STATE_STARTED: "new",
-    mt5.ORDER_STATE_PLACED: "new",
-    mt5.ORDER_STATE_PARTIAL: "partially_filled",
-    mt5.ORDER_STATE_FILLED: "filled",
-    mt5.ORDER_STATE_CANCELED: "canceled",
-    mt5.ORDER_STATE_REJECTED: "rejected",
-    mt5.ORDER_STATE_EXPIRED: "expired",
-}
-
-# MT5 retcodes that represent an accepted / placed / done outcome.
-_ACCEPTED_RETCODES = frozenset(
-    {mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_DONE_PARTIAL, mt5.TRADE_RETCODE_PLACED}
-)
+    # MT5 retcodes that represent an accepted / placed / done outcome.
+    _ACCEPTED_RETCODES = frozenset(
+        {mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_DONE_PARTIAL, mt5.TRADE_RETCODE_PLACED}
+    )
+else:
+    MT5_OPEN_STATES: frozenset = frozenset()
+    MT5_TERMINAL_STATES: frozenset = frozenset()
+    _ORDER_TYPE_TO_SIDE: dict[int, str] = {}
+    _ORDER_STATE_TO_STATUS: dict[int, str] = {}
+    _ACCEPTED_RETCODES: frozenset = frozenset()
 
 # ``last_error()`` code meaning "no error": the query was simply empty.
 _RES_OK = 1
@@ -146,6 +163,11 @@ class Mt5BrokerAdapter:
     def __init__(
         self, settings: Settings, server_clock: Optional[ServerClock] = None,
     ) -> None:
+        if mt5 is None:  # pragma: no cover - non-Windows / not installed
+            raise RuntimeError(
+                "MetaTrader5 is not available on this platform; use "
+                "BROKER=binance (the Binance adapter is cross-platform)"
+            )
         self.settings = settings
         self.server_clock = server_clock or ServerClock(
             settings.mt5_server_utc_offset,
