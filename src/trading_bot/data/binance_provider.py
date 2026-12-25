@@ -114,10 +114,12 @@ class BinanceDataProvider:
         client = self._get_client()
         route = market_route(symbol)
         exchange_id = route.exchange_symbol if route else str(symbol).strip().upper()
-        markets = getattr(client, "markets", None) or {}
-        if not markets:
-            # Lightweight test doubles often expose no market catalogue.
+        markets = getattr(client, "markets", None)
+        if markets is None:
+            # Lightweight test doubles may omit the CCXT market catalogue.
             return exchange_id
+        if not isinstance(markets, dict) or not markets:
+            raise ValueError("Binance Demo returned an empty or invalid market catalogue")
         for market in markets.values():
             if (
                 isinstance(market, dict)
