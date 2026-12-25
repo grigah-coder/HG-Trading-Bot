@@ -6,8 +6,8 @@ from typing import Any
 import pytest
 
 from trading_bot.broker import binance_adapter
-from trading_bot.data import binance_provider
 from trading_bot.broker.binance_adapter import BinanceBrokerAdapter
+from trading_bot.data import binance_provider
 from trading_bot.data.binance_provider import BinanceDataProvider
 
 
