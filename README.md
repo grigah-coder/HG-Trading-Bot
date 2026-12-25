@@ -15,7 +15,7 @@ market). Startup/loop reconciliation checks their quantity and side; if
 protection is missing or mismatched, the bot attempts an emergency reduce-only
 close and halts new entries. The supervisor's breakeven/trailing stop is also
 synchronized to the exchange. This execution path still requires end-to-end
-validation on Binance Futures testnet before use. It is not a guarantee against
+validation on Binance Futures Demo Trading before use. It is not a guarantee against
 exchange outages, gaps or slippage.
 
 > **Current instrument routing:** this project uses Binance Demo Trading only.
@@ -33,8 +33,8 @@ exchange outages, gaps or slippage.
 
 * **Risk first** — an independent risk engine approves or rejects new entries;
   exit-only paths remain available when entries are blocked.
-* **Paper/testnet only** — the broker adapter refuses to send orders unless it
-  is connected to the Binance testnet. Live trading is never activated by this
+* **Paper/Demo Trading only** — the broker adapter refuses to send orders unless it
+  is connected to the Binance Demo Trading. Live trading is never activated by this
   repository.
 * **AI directs, risk decides** — Gemini gives direction (`EXECUTE / HOLD /
   CLOSE`); the risk engine still sizes, caps and approves every order.
@@ -118,8 +118,8 @@ HG-Trading-Bot/
 │   ├── supervisor/           # Phase B: TradeSupervisor + ExitAction
 │   ├── api/                  # Phase C: StatePublisher + StateAPIServer
 │   ├── backtest/             # Backtesting engine and metrics
-│   ├── broker/               # Binance broker adapter (testnet only)
-│   ├── config/               # Validated settings (paper/testnet only)
+│   ├── broker/               # Binance broker adapter (Demo Trading only)
+│   ├── config/               # Validated settings (paper/Demo Trading only)
 │   ├── data/                 # Market data, calendar, validation, news sentiment
 │   ├── db/                   # SQLite models, migrations and repository
 │   ├── monitoring/           # Health checks, notifier, reports
@@ -136,8 +136,8 @@ HG-Trading-Bot/
 ## Requirements
 
 * **Python 3.14** (64-bit, Windows).
-* A **Binance USD-M Futures testnet** account — create a key pair at
-  <https://testnet.binancefuture.com>. No terminal needed; runs on any OS.
+* A **Binance USD-M Futures Demo Trading** account — create a key pair at
+  <https://Demo Trading.binancefuture.com>. No terminal needed; runs on any OS.
 * Optional: a **Gemini** free API key from
   <https://aistudio.google.com/app/apikey> (for the analyst committee).
 * Optional: a **Telegram** bot + chat id (for alerts, incl. Arabic messages).
@@ -177,17 +177,17 @@ HG-Trading-Bot/
 All operational values are environment variables (loaded from a `.env` file).
 Every value is validated on startup. **Live / mainnet trading is disabled by
 design** — the validator rejects `LIVE_TRADING_ENABLED=true`,
-`TRADING_MODE=live`, or `BINANCE_TESTNET=false`.
+`TRADING_MODE=live`, or `BINANCE_DEMO_TRADING=false`.
 
 ### Broker (Binance only)
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `BROKER` | `binance` | Always `binance` (MetaTrader5/Alpaca removed) |
-| `BINANCE_API_KEY` / `BINANCE_API_SECRET` | — | Binance **testnet** key pair |
-| `BINANCE_TESTNET` | `true` | Must stay `true` (mainnet refused) |
+| `BINANCE_API_KEY` / `BINANCE_API_SECRET` | — | Binance **Demo Trading** key pair |
+| `BINANCE_DEMO_TRADING` | `true` | Must stay `true` (mainnet refused) |
 | `BINANCE_SYMBOL` | `BTCUSDT` | Bitcoin against USDT |
-| `BINANCE_FUTURES` | `true` | USD-M Futures (spot testnet if `false`) |
+| `BINANCE_FUTURES` | `true` | USD-M Futures (spot Demo Trading if `false`) |
 
 ### Phase A — Analyst committee + Gemini
 
@@ -258,7 +258,7 @@ All commands assume the virtual environment is active:
 source venv/bin/activate        # Windows: venv\Scripts\activate
 ```
 
-**Live (testnet) engine:**
+**Live (Demo Trading) engine:**
 
 ```bash
 python -m trading_bot
@@ -283,11 +283,11 @@ shutdown: the scheduler stops, open work is reconciled and monitoring closes.
 
 ### Running the full stack
 
-1. **Start the bot** with your Binance testnet keys,
+1. **Start the bot** with your Binance Demo Trading keys,
    `COMMITTEE_ENABLED=true`, `GEMINI_API_KEY`, and `SUPABASE_ENABLED=true` +
    `SUPABASE_URL` / `SUPABASE_SERVICE_KEY` / `SUPABASE_OWNER_ID`.
 2. **Open the dashboard** (Next.js + Supabase) to view the latest published
-   testnet state, matching position snapshots and available bot candles. State
+   Demo Trading state, matching position snapshots and available bot candles. State
    is polled every 30 seconds. Market cards and the practice simulator use
    labelled example prices; browser practice orders never reach the broker.
    See [web/README.md](web/README.md) for setup and data limitations.
@@ -430,7 +430,7 @@ stays English so one-line log layouts are never garbled by right-to-left text.
 
 | Message | Meaning |
 |---|---|
-| `Bot started` / `Bot stopped` | Process started/stopped (testnet mode, masked account, balance/equity, open positions). |
+| `Bot started` / `Bot stopped` | Process started/stopped (Demo Trading mode, masked account, balance/equity, open positions). |
 | `📊 SIGNAL` | The strategy produced a signal. **Not a trade.** |
 | `TRADE BLOCKED` | Risk/filter rejection with the exact reason. |
 | `ORDER FAILED` | The broker rejected the order (broker code shown). |
@@ -496,8 +496,8 @@ Python 3.14). **Passing tests, receiving signals and seeing fills
 do not establish that the strategy is profitable.** Treat Telegram notifications
 and the dashboard as an operations signal, not evidence of an edge.
 
-The system is testnet-only by design. Real-money trading is never activated by
-this repository. Before trusting any deployment, run a testnet smoke test:
+The system is Demo Trading-only by design. Real-money trading is never activated by
+this repository. Before trusting any deployment, run a Demo Trading smoke test:
 start the bot, confirm the startup notification, and watch one
 signal → risk-check → open → exit cycle in the logs.
 
