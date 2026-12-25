@@ -404,16 +404,6 @@ managed ambiguously.
 
 ## Phase C — State/API layer
 
-Built-in HTTP state API (`STATE_API_ENABLED`): `GET /api/state` includes
-`halt_reason` when the risk circuit breaker is tripped. Manual recovery
-without restarting the process:
-
-* `POST /api/reset-circuit-breaker` — clear a tripped breaker
-* `POST /api/reset-daily-state` — clear day-scoped profit-target / trade-cap /
-  consecutive-loss pauses
-* CLI: `python -m trading_bot --reset-circuit-breaker` and
-  `python -m trading_bot --reset-daily-state`
-
 `StatePublisher` builds a live snapshot each iteration and upserts it to
 Supabase over REST:
 
@@ -496,83 +486,19 @@ information. Configure suitable RLS/authentication before sharing a deployment.
   `scripts/research.py` before Demo use, and note the strict committee
   consensus (`COMMITTEE_REQUIRE_CONSENSUS=true`) will veto most
   counter-trend bounces.
-* **Sizing by risk** — `size = (equity * risk_per_trade) / abs(entry - stop)`,
-  rounded **down** to the broker lot/step, then clamped to min-notional,
-  `MAX_POSITION_NOTIONAL` / `POSITION_SIZE_PCT`, per-trade count caps, and
-  available margin. `risk_per_trade` is `MAX_PORTFOLIO_RISK_PCT` (alias
-  `RISK_PER_TRADE`, default 0.5% of equity), further capped by the remaining
-  daily loss budget after today's realized losses and open planned risk.
-  Missing/invalid inputs or a zero stop distance return size `0` and log
-  `ENTRY_SUPPRESSED reason=MIN_SIZE` (no crash, no silent skip).
-* **Stops and targets** — stop distance is `ATR(atr_period) * atr_stop_mult`
-  when ATR stops are enabled (`MR_ATR_PERIOD` > 0); take-profit is the
-  configured R-multiple (`MR_TAKE_PROFIT_ATR_MULTIPLE`) times that stop
-  distance. Fixed `STOP_LOSS_PCT` / `TAKE_PROFIT_PCT` are the fallback when
-  ATR is off. The **Binance USD-M Futures adapter installs and verifies
-  exchange-hosted (server-side) reduce-only SL/TP** on every entry; if the
-  adapter did not support server-side protection, stops would be tracked
-  only locally by the supervisor (they are not — Demo Futures requires
-  verified exchange SL/TP or the entry is emergency-closed).
+* **Sizing by risk** — quantity whose loss at the stop equals the risk budget,
+  rounded **down** to the broker lot/step. The budget is the *lower* of the
+  per-trade limit (`MAX_PORTFOLIO_RISK_PCT` of equity, default 0.25%) and the
+  remaining daily loss limit after today's realized losses and the planned risk
+  of open positions. A single trade can never plan to lose more than the whole
+  daily budget (`DAILY_LOSS_LIMIT_USD` or `DAILY_LOSS_LIMIT_PCT`, whichever is
+  lower — $250 at $100k with defaults).
 * **Entry filters** (entries only; exits never blocked): high-impact USD news
   blackout, wide-spread cap, daily rollover blackout, Friday-evening no-entry
   cut-off. A missing/stale news calendar blocks all entries (fail closed).
 * **Pending exits survive restarts** (persisted to `PENDING_EXITS_FILE`);
   at startup and after missed bars, held positions are reviewed against the
   strategy's current state.
-
-### Troubleshooting HOLD
-
-The mean-reversion entry requires a Bollinger-band re-entry and an RSI turn.
-These defaults widen the setup and execution budgets for the 1-minute Demo
-strategy while the independent daily risk stop remains active:
-
-| Environment variable | New default | Effect |
-|---|---:|---|
-| `MR_RSI_OVERSOLD` | `40` | Accepts a bounce whose prior RSI is up to 55 (`oversold + 15`). |
-| `MR_RSI_OVERBOUGHT` | `60` | Accepts a sell setup whose prior RSI is down to 45 (`overbought - 15`). |
-| `MR_BB_STDDEV` | `1.5` | Moves the bands inward so more excursions can re-enter. |
-| `MAX_SPREAD_PCT` | `0.001` | Allows spreads up to 0.1% of mid-price. |
-| `MAX_PORTFOLIO_RISK_PCT` | `0.005` | Sets the planned per-trade risk budget to 0.5% of equity. |
-| `DAILY_LOSS_LIMIT_USD` | `500` | Absolute daily loss ceiling; the lower USD/percentage ceiling binds. |
-| `DAILY_LOSS_LIMIT_PCT` | `0.005` | Sets the percentage daily loss ceiling to 0.5% of equity. |
-
-### Mean-reversion signal quality
-
-`MR_BB_PERIOD` and `MR_BB_STDDEV` configure the Bollinger window and band width;
-bands use the sample standard deviation (`ddof=1`). `MR_RSI_PERIOD`,
-`MR_RSI_OVERSOLD`, and `MR_RSI_OVERBOUGHT` configure Wilder RSI and its turn
-levels. RSI seeds average gains and losses with the first period's SMA, then
-updates them with alpha `1 / period`.
-
-The optional entry filters default off. Set `MR_VOLATILITY_FILTER_ENABLED=true`
-to block entries while `ATR(MR_ATR_PERIOD) / price` is below `MR_MIN_ATR_PCT`.
-Set `MR_TREND_FILTER_ENABLED=true` to block longs when the fast EMA is below
-the slow EMA by at least `MR_TREND_SLOPE_THRESHOLD * price`, and shorts for
-the symmetric uptrend. `MR_TREND_EMA_FAST_PERIOD` and
-`MR_TREND_EMA_SLOW_PERIOD` set those windows. Filtered signals remain
-exit-only so they can still close an existing position.
-
-Each mean-reversion signal carries confidence in `[0, 1]`:
-`clamp((band_depth + rsi_extremity + filter_agreement) / 3, 0, 1)`. Band depth
-measures twice the normalized re-entry progress from the outer band toward the middle, RSI
-extremity measures the prior RSI's distance beyond the configured extreme, and filter
-agreement is the average pass value of enabled optional filters (one when
-both are disabled). The committee combines its conviction with this score;
-the risk engine scales the maximum allowable size by the resulting confidence.
-
-These values are defaults for a fresh `.env` copied from `.env.example`.
-Existing `.env` values override them. `REGIME_FILTER_ENABLED`, risk account
-validation, position caps, news/session rules, and broker-data fail-closed
-behavior remain active. A HOLD with no generated signal is different from a
-risk rejection; check the `ENTRY_SUPPRESSED reason=...` log line for the gate
-that stopped a particular entry. Account, position, income-history, or market
-data unavailability intentionally has no synthetic fallback: restore the
-Demo connection/data and let the bot reassess. Position sizing intentionally
-rounds down to the broker lot step; it refuses a trade when even the minimum
-lot exceeds the risk budget. The spread filter blocks only when spread is
-strictly greater than the configured cap. Daily profit and trade-count limits
-roll over on the next market day, and a configured consecutive-loss cooldown
-expires at its stored timestamp.
 
 ---
 
@@ -682,6 +608,28 @@ The system is Demo Trading-only by design. Real-money trading is never activated
 this repository. Before trusting any deployment, run a Demo Trading smoke test:
 start the bot, confirm the startup notification, and watch one
 signal → risk-check → open → exit cycle in the logs.
+
+## Troubleshooting HOLD
+
+**ENTRY_SUPPRESSED reasons**
+
+- `risk halted: <reason>` – circuit breaker halted new entries. Check daily loss limit and reset circuit breaker if needed.
+- `realized loss history unavailable` – risk engine lacks historic P&L; run enough bars or disable reset-on-start.
+- `broker positions unavailable` – missing or invalid Binance API credentials; verify keys and Demo Trading mode.
+- `market/session entry gate closed` – entry filters (session, spread, news) are blocking; adjust `ENTRY_SESSION_START`, `NEWS_SENTIMENT_BLOCK_THRESHOLD`, etc.
+
+**Tuning for activity**
+
+To trade more often, adjust these env vars:
+
+- `COMMITTEE_MIN_CONFIDENCE` – lower (e.g., `0.3`) to allow EXECUTE at lower confidence.
+- `COMMITTEE_GATE_ENTRIES` – set `false` to remove committee HOLD gate.
+- `COMMITTEE_REQUIRE_CONSENSUS` – set `false` to allow entries without majority consensus.
+- `TIMEFRAME` – use a lower timeframe (e.g., `15m`) for more bars.
+- `NEWS_SENTIMENT_BLOCK_THRESHOLD` – lower to allow more signals through news filter.
+- `MAX_TRADES_PER_DAY` – raise or remove the daily trade cap.
+
+**Warning:** More trades in demo usually means faster simulated losses due to compounding fees and spread.
 
 ## License
 
