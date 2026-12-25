@@ -778,7 +778,16 @@ class BinanceBrokerAdapter:
         except Exception as exc:  # noqa: BLE001
             logger.warning("Binance close_position_ticket failed: %s", exc)
             return None
-        return self._normalize_order(result, None)
+        normalized = self._normalize_order(result, None)
+        remaining = self.get_positions()
+        if remaining is None or not self.reconcile_protection(remaining):
+            logger.critical(
+                "Position close %s acknowledged but residual protection cleanup "
+                "could not be verified",
+                symbol,
+            )
+            return None
+        return normalized
 
     # ------------------------------------------------------------------
     # Instrument / deals
