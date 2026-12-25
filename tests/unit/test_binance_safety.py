@@ -8,7 +8,7 @@ import pytest
 from trading_bot.broker.binance_adapter import BinanceBrokerAdapter
 from trading_bot.data.binance_provider import BinanceDataProvider
 from trading_bot.engine import TradingEngine
-from trading_bot.exceptions import RiskDataUnavailableError
+from trading_bot.exceptions import OrderRejectedError, RiskDataUnavailableError
 from trading_bot.risk.rules import check_account_tradable
 from trading_bot.state import AppState
 
@@ -209,7 +209,7 @@ def test_entries_fail_closed_but_reduce_only_exit_remains_available():
     client.positions = [{"symbol": "BTC/USDT:USDT", "side": "short", "contracts": 0.5,
                          "entryPrice": 100, "markPrice": 90, "unrealizedPnl": 5}]
     broker = adapter(client)
-    with pytest.raises(Exception, match="SL and TP"):
+    with pytest.raises(OrderRejectedError, match="SL and TP"):
         broker.submit_order({"symbol": "BTCUSDT", "side": "buy", "quantity": 1, "stop_price": 90})
     manager = OrderManager(broker_adapter=broker)
     assert manager.submit({"order_id": "test-entry", "symbol": "BTCUSDT", "side": "buy", "quantity": 1}) is None
