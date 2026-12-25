@@ -479,6 +479,10 @@ python scripts/research.py --data data/btcusdt_h1_train.csv \
     --walk-forward --per-year
 ```
 
+The research CLI applies the runtime regime filter by default. The `--baseline`
+preset disables it to preserve the original MA 10/30 comparison. Use
+`--disable-regime-filter` only when explicitly comparing unfiltered variants.
+
 Walk-forward uses 2018–2024 data only; `*_test.csv` (held-out 2025–2026) is
 refused unless `--allow-test-set` is passed for the single final evaluation.
 
