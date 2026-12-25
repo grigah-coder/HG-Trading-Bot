@@ -252,14 +252,17 @@ def signal_quality(
     breakdown: Dict[str, float] = {}
 
     # 1. Trend alignment: close beyond the long EMA in the trade direction.
+    # Negative values mean the trade disagrees with the long trend, which is
+    # zero support (not a negative factor) — the breakdown and the weighted
+    # score must use the same clamped factor.
     distance_atr = sign * (close_now - ema_now) / atr_now
-    alignment = _close(distance_atr / 2.0, -1.0, 1.0)
-    breakdown["alignment"] = round(max(alignment, 0.0), 6)
+    alignment = max(_close(distance_atr / 2.0, -1.0, 1.0), 0.0)
+    breakdown["alignment"] = round(alignment, 6)
 
     # 2. Trend slope: EMA moving with the trade, ATR-normalized.
     slope_atr = sign * (ema_now - ema_past) / (atr_now * ema_slope_lookback)
-    slope = _close(slope_atr / 0.10, -1.0, 1.0)
-    breakdown["slope"] = round(max(slope, 0.0), 6)
+    slope = max(_close(slope_atr / 0.10, -1.0, 1.0), 0.0)
+    breakdown["slope"] = round(slope, 6)
 
     # 3. Directional strength: ADX level with +DI/−DI agreement.
     adx_value, plus_di, minus_di = adx_row
@@ -274,7 +277,10 @@ def signal_quality(
         rsi_score = 0.0
     else:
         ramp = _close(rsi_position / 5.0, 0.0, 1.0)
-        excess = max(0.0, rsi_now - _RSI_OVEREXTENDED) * sign
+        # Symmetric overextension: longs are late above 80, shorts are late
+        # below 20 (100 - 80).
+        overextended_at = _RSI_OVEREXTENDED if sign > 0 else 100.0 - _RSI_OVEREXTENDED
+        excess = max(0.0, (rsi_now - overextended_at) * sign)
         decay = _close(1.0 - excess / 20.0, 0.0, 1.0) if excess > 0 else 1.0
         rsi_score = ramp * decay
     breakdown["rsi"] = round(rsi_score, 6)

@@ -235,6 +235,67 @@ def test_donchian_run_once_trades_on_trend():
 
 
 
+def test_symbol_defaults_mirror_binance_instrument_filters():
+    btc = research.symbol_defaults("BTCUSDT")
+    assert btc == {
+        "contract_size": 1.0,
+        "volume_min": 0.001,
+        "volume_step": 0.001,
+        "digits": 1,
+        "commission_pct": 0.0005,
+    }
+    xau = research.symbol_defaults("XAUUSD")
+    assert xau["contract_size"] == 100.0
+    assert xau["volume_min"] == 0.01
+    assert xau["commission_pct"] == 0.0
+    # Unknown symbols use the CLI's default symbol (BTCUSDT) floor, never the
+    # 100x gold contract by accident.
+    assert research.symbol_defaults("ETHUSDT") == btc
+
+
+def test_main_resolves_symbol_spec_and_supervisor_defaults(tmp_path, capsys):
+    import json
+
+    start = datetime(2023, 1, 1, tzinfo=timezone.utc)
+    bars = _bars(900, seed=7)
+    for i, bar in enumerate(bars):
+        bar["timestamp"] = (start + timedelta(hours=i)).isoformat()
+    data = tmp_path / "btcusdt_h1.csv"
+    rows = ["timestamp,open,high,low,close,volume"]
+    for bar in bars:
+        rows.append(
+            f"{bar['timestamp']},{bar['open']},{bar['high']},"
+            f"{bar['low']},{bar['close']},{bar['volume']}"
+        )
+    data.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    out = tmp_path / "out.json"
+
+    assert research.main([
+        "--data", str(data), "--disable-regime-filter", "--out", str(out),
+    ]) == 0
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    params = payload["params"]
+    assert params["contract_size"] == pytest.approx(1.0)
+    assert params["volume_min"] == pytest.approx(0.001)
+    assert params["volume_step"] == pytest.approx(0.001)
+    assert params["commission_pct"] == pytest.approx(0.0005)
+    assert params["supervisor"] is not None
+    report = payload["report"]
+    assert report["supervisor"]["enabled"] is True
+    assert report["supervisor"]["trail_pct"] == pytest.approx(0.005)
+
+
+def test_run_once_reports_whether_supervisor_is_simulated():
+    bars = _bars(1200)
+    off = _run(bars)
+    on = _run(bars, supervisor_config={"early_exit_stop_fraction": 0.5})
+    assert off["supervisor"] == {"enabled": False}
+    assert on["supervisor"] == {
+        "enabled": True, "early_exit_stop_fraction": 0.5,
+    }
+    assert off["trade_count"] > 0
+
+
 def test_research_can_run_with_runtime_regime_filter_enabled():
     report = _run(_bars(1200), regime_filter_enabled=True)
     assert report["regime_filter"]["enabled"] is True

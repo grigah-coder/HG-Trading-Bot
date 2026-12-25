@@ -519,24 +519,43 @@ client in the tests, so no real account or network is required. CI enforces
 
 ## Research harness
 
-One command backtests exported CSVs through the *same* strategy and risk code
-as live trading, with all costs and lot rounding, and compares against
-buy-and-hold gold on the same capital:
+One command backtests exported CSVs through the *same* strategy, risk and
+Trade Supervisor exit logic as Demo Trading, with all costs and lot rounding
+(Binance USD-M taker fee 0.05% per fill, spread, slippage, swap), and compares
+against buy-and-hold on the same capital:
 
 ```powershell
-# Baseline (MA crossover, long-only, fixed % stops) — the reference variant.
-python scripts/research.py --data data/btcusdt_h1_train.csv --baseline \
-    --walk-forward --events data/USD_high_impact_events.csv --log variants.jsonl
+# Baseline (MA crossover, long-only, fixed % stops, no supervisor) on the
+# shipped 2022-2026 hourly BTCUSDT history.
+python scripts/research.py --data data/btcusdt_h1_full.csv --baseline \
+    --per-year --log variants.jsonl
 
-# Upgraded switches: ATR stops, H4 trend filter, long+short
-python scripts/research.py --data data/btcusdt_h1_train.csv \
-    --htf-data data/btcusdt_h4_train.csv --atr-period 14 --htf "4 hour" \
-    --walk-forward --per-year
+# Current Donchian breakout strategy with the live Trade Supervisor simulated.
+python scripts/research.py --data data/btcusdt_h1_full.csv \
+    --strategy donchian --per-year
+
+# Walk-forward grid selection uses pre-2025 folds only (2022-2024 here).
+python scripts/research.py --data data/btcusdt_h1_full.csv \
+    --walk-forward --baseline
 ```
 
-The research CLI applies the runtime regime filter by default. The `--baseline`
-preset disables it to preserve the original MA 10/30 comparison. Use
-`--disable-regime-filter` only when explicitly comparing unfiltered variants.
+Pass `--events <calendar.csv>` to add an optional high-impact USD news blackout
+calendar, or `--htf-data <higher_timeframe.csv> --htf "4 hour" --atr-period 14`
+when a higher-timeframe CSV is available.
+
+The research CLI applies the runtime regime filter and Trade Supervisor by
+default, matching Demo Trading. `--baseline` disables the regime filter and
+supervisor to preserve the original MA 10/30 comparison; `--disable-supervisor`
+runs bracket exits only. Instrument sizing defaults are resolved per symbol
+(`BTCUSDT`: contract 1, volume min/step 0.001, 1 decimal; `XAUUSD`: contract
+100, volume min/step 0.01, 2 decimals) and every default can be overridden
+with `--contract-size`, `--volume-min`, `--volume-step`, `--digits`,
+`--commission-pct` and `--commission-per-lot`.
+
+The supervisor simulation evaluates early-exit/breakeven/trailing at each bar
+close, checks tightened stops intrabar from the next bar (like the live
+exchange-side stop sync), and fills at the bar close/stop with normal costs. It
+is an approximation of the live loop cadence, not a tick-accurate replay.
 
 Reports include daily-consistency metrics (% profitable/losing days, avg/best/
 worst day, max daily loss, trades/day, win/loss streaks), performance
@@ -544,10 +563,13 @@ attribution by market regime and exit reason, and a signal-quality bucket
 table — so thresholds (regime, quality) are chosen on evidence, and every
 report is compared against the buy-and-hold benchmark on the same capital.
 `--min-quality X` enables the quality entry filter for a run; scores are
-recorded on every trade either way.
+recorded on every trade either way. `--events ...` optionally adds a
+high-impact USD news blackout calendar when such a CSV is available.
 
-Walk-forward uses 2018–2024 data only; `*_test.csv` (held-out 2025–2026) is
+Walk-forward uses 2018-2024 data only; `*_test.csv` (held-out 2025-2026) is
 refused unless `--allow-test-set` is passed for the single final evaluation.
+`--data data/btcusdt_h1_full.csv` contains 2025+ bars and should be used for
+out-of-sample checks only after fixing any configuration on pre-2025 bars.
 
 ---
 

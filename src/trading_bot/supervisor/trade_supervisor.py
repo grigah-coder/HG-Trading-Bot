@@ -357,11 +357,14 @@ class TradeSupervisor:
         close_side = "sell" if is_long else "buy"
 
         # 1. Early-exit loser: loss has reached the early-exit fraction of
-        #    the planned risk. Only applies while the trade is a loser.
-        early_exit_threshold = self.early_exit_stop_fraction * risk
-        loss = -r_multiple * risk  # positive when losing
-        if r_multiple < 0 and loss >= early_exit_threshold:
-            return self._action(pos, close_side, current, "early_exit", r_multiple, pnl_pct)
+        #    the planned risk. Only applies while the trade is a loser, and
+        #    0 disables the rule (otherwise a zero threshold would exit on
+        #    the first tick in the red).
+        if self.early_exit_stop_fraction > 0:
+            early_exit_threshold = self.early_exit_stop_fraction * risk
+            loss = -r_multiple * risk  # positive when losing
+            if r_multiple < 0 and loss >= early_exit_threshold:
+                return self._action(pos, close_side, current, "early_exit", r_multiple, pnl_pct)
 
         # 2. Breakeven: once profit reaches breakeven_r R, pull the stop to
         #    entry so the trade exits at worst breakeven.
@@ -433,7 +436,11 @@ class TradeSupervisor:
     # ------------------------------------------------------------------
     def drop(self, symbol: str) -> None:
         """Forget a tracked position (e.g. after its exit is confirmed)."""
-        self._positions.pop(str(symbol).upper(), None)
+        key = str(symbol).upper()
+        self._positions.pop(key, None)
+        # A planned stop for a trade that closed before it was ever registered
+        # is stale and must never attach to a later position.
+        self._pending_stops.pop(key, None)
         self._save_state()
 
     @property

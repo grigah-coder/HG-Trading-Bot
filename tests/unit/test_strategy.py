@@ -451,7 +451,47 @@ class TestSignalQuality:
         long_score = signal_quality(bars, "buy")["score"]
         short_score = signal_quality(bars, "sell")["score"]
         assert long_score >= 0.5
-        assert short_score == 0.0
+        # A counter-trend short gets no directional support; only the
+        # non-directional volatility-sanity factor remains.
+        assert short_score <= 0.15
+        assert long_score - short_score >= 0.5
+
+    def test_score_is_the_weighted_sum_of_the_reported_factors(self):
+        from trading_bot.strategy import quality as quality_mod
+
+        weights = {
+            "alignment": quality_mod._WEIGHT_ALIGNMENT,
+            "slope": quality_mod._WEIGHT_SLOPE,
+            "adx": quality_mod._WEIGHT_ADX,
+            "rsi": quality_mod._WEIGHT_RSI,
+            "volatility": quality_mod._WEIGHT_VOLATILITY,
+        }
+        for bars, side in (
+            (_trend_bars(260), "buy"),
+            (_trend_bars(260), "sell"),
+            (_choppy_bars(260), "buy"),
+        ):
+            result = quality_mod.signal_quality(bars, side)
+            assert result is not None
+            factors = result["factors"]
+            assert all(0.0 <= value <= 1.0 for value in factors.values())
+            weighted = sum(weights[key] * factors[key] for key in weights)
+            assert result["score"] == pytest.approx(
+                max(0.0, min(1.0, weighted)), abs=1e-5,
+            )
+
+    def test_short_overextension_penalizes_oversold_entries(self):
+        from trading_bot.strategy.quality import signal_quality
+
+        # A relentless downtrend leaves RSI deeply oversold; a short there is
+        # a late entry and must receive the same overextension penalty as a
+        # long after an overbought run (symmetric behavior).
+        quality = signal_quality(
+            _trend_bars(260, start=200.0, step=-0.5), "sell",
+        )
+        assert quality is not None
+        assert quality["context"]["rsi"] < 20.0
+        assert quality["factors"]["rsi"] == 0.0
 
     def test_choppy_market_scores_low(self):
         from trading_bot.strategy.quality import signal_quality

@@ -8,13 +8,16 @@ on the same capital. The CSV must match the selected instrument and venue.
 
 Examples
 --------
-    # Baseline MA crossover, walk-forward test years 2021-2024 (data <= 2024)
-    python scripts/research.py --data data/xauusd_h1_train.csv \
-        --walk-forward --baseline --events data/USD_high_impact_events.csv
+    # Shipped hourly BTCUSDT history: singles, attribution and per-year table
+    python scripts/research.py --data data/btcusdt_h1_full.csv \
+        --strategy donchian --per-year --out report.json
 
-    # Single run with the upgraded switches, per-year table
-    python scripts/research.py --data data/xauusd_h1_train.csv \
-        --atr-period 14 --htf 1 hour --per-year --out report.json
+    # Walk-forward grid selection uses pre-2025 folds only (2022-2024 here)
+    python scripts/research.py --data data/btcusdt_h1_full.csv \
+        --walk-forward --baseline
+
+    # Optional extras when the CSVs exist: --events <calendar.csv> and
+    # --htf-data <higher_timeframe.csv> --htf "4 hour" --atr-period 14
 
 Rules
 -----
@@ -60,6 +63,36 @@ from trading_bot.strategy.signals import (  # noqa: E402
 )
 
 UTC = timezone.utc
+
+# Contract defaults for the instruments this project actually trades. They
+# mirror what the live Binance adapter reads from the exchange filters, so a
+# research run sizes and rounds lots exactly like Demo Trading. BTCUSDT is a
+# 1 BTC contract with a 0.001 BTC step; the legacy gold defaults stay for
+# XAUUSD. Unknown symbols fall back to BTCUSDT (the CLI's default symbol).
+# Passing CLI overrides always wins.
+_SYMBOL_DEFAULTS: Dict[str, Dict[str, Any]] = {
+    "BTCUSDT": {
+        "contract_size": 1.0,
+        "volume_min": 0.001,
+        "volume_step": 0.001,
+        "digits": 1,
+        # Binance USD-M Futures standard taker fee (0.05% of notional/fill).
+        "commission_pct": 0.0005,
+    },
+    "XAUUSD": {
+        "contract_size": 100.0,
+        "volume_min": 0.01,
+        "volume_step": 0.01,
+        "digits": 2,
+        "commission_pct": 0.0,
+    },
+}
+_DEFAULT_SPEC: Dict[str, Any] = _SYMBOL_DEFAULTS["BTCUSDT"]
+
+
+def symbol_defaults(symbol: str) -> Dict[str, Any]:
+    """Return the research cost/sizing defaults for ``symbol`` (a copy)."""
+    return dict(_SYMBOL_DEFAULTS.get(str(symbol or "").upper(), _DEFAULT_SPEC))
 
 
 def load_bars_csv(path: str, symbol: str = "BTCUSDT") -> List[Dict[str, Any]]:
@@ -250,6 +283,11 @@ def run_once(
     donchian_stop_atr_multiple: float = 2.0,
     donchian_reward_risk: float = 3.0,
     min_signal_quality: float = 0.0,
+    commission_pct: float = 0.0,
+    volume_min: float = 0.01,
+    volume_step: float = 0.01,
+    digits: int = 2,
+    supervisor_config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run one backtest on ``bars`` and return the report dict."""
     if not bars:
@@ -277,10 +315,10 @@ def run_once(
     spec = InstrumentSpec(
         symbol=symbol,
         value_per_lot=contract_size,
-        volume_min=0.01,
-        volume_step=0.01,
+        volume_min=volume_min,
+        volume_step=volume_step,
         volume_max=100.0,
-        digits=2,
+        digits=digits,
         spread=spread_usd,
         swap_long=swap_long,
         swap_short=swap_short,
@@ -318,6 +356,7 @@ def run_once(
             initial_capital=capital,
             slippage_pct=slippage_pct,
             spread_usd=spread_usd,
+            commission_pct=commission_pct,
             periods_per_year=periods_per_year,
             allow_short=allow_short,
             events=events,
@@ -327,12 +366,17 @@ def run_once(
         instruments=lambda _s: spec,
     )
     risk_engine = RiskEngine(settings=settings, instruments=lambda _s: spec)
+    supervisor = None
+    if supervisor_config is not None:
+        from trading_bot.supervisor.trade_supervisor import TradeSupervisor
+        supervisor = TradeSupervisor(state_file="", **supervisor_config)
     result = engine.run(
         {symbol: bars},
         strategy,
         risk_engine,
         higher_timeframe_bars={symbol: htf_bars} if htf_bars is not None else None,
         warmup_bars={symbol: warmup_bars} if warmup_bars else None,
+        supervisor=supervisor,
     )
     report = _report(
         result, bars, capital,
@@ -351,6 +395,10 @@ def run_once(
         "enabled": settings.signal_quality_filter_enabled,
         "min_score": settings.min_signal_quality,
     }
+    report["supervisor"] = (
+        {"enabled": True, **supervisor_config}
+        if supervisor_config is not None else {"enabled": False}
+    )
     report["trades"] = [t.to_dict() for t in result.trades]
     if not result.trades and result.signals_rejected:
         report["warning"] = (
@@ -419,7 +467,33 @@ def _parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--swap-long", type=float, default=0.0, help="USD/lot/night (signed).")
     parser.add_argument("--swap-short", type=float, default=0.0, help="USD/lot/night (signed).")
     parser.add_argument("--swap-rollover-weekday", type=int, default=2, help="Python weekday, Mon=0.")
-    parser.add_argument("--contract-size", type=float, default=100.0)
+    parser.add_argument("--contract-size", type=float, default=None,
+                        help="Account value of a 1.00 price move per lot "
+                             "(default: symbol spec, 1.0 for BTCUSDT, 100 for XAUUSD).")
+    parser.add_argument("--volume-min", type=float, default=None,
+                        help="Broker minimum lot (default: symbol spec, 0.001 BTCUSDT).")
+    parser.add_argument("--volume-step", type=float, default=None,
+                        help="Broker lot step (default: symbol spec, 0.001 BTCUSDT).")
+    parser.add_argument("--digits", type=int, default=None,
+                        help="Price decimals for rounded stops/targets (default: symbol spec).")
+    parser.add_argument("--commission-pct", type=float, default=None,
+                        help="Commission as a fraction of notional per fill "
+                             "(default: 0.0005 for BTCUSDT taker, 0 for XAUUSD).")
+    parser.add_argument(
+        "--disable-supervisor", action="store_true",
+        help="Simulate bracket exits only, without the live Trade Supervisor "
+             "(early-exit, breakeven, trailing stop).",
+    )
+    parser.add_argument("--supervisor-early-exit", type=float, default=0.5,
+                        help="Early-exit a loser at this fraction of planned risk (0 disables).")
+    parser.add_argument("--supervisor-breakeven-r", type=float, default=1.0,
+                        help="Move the stop to breakeven at this R multiple (0 disables).")
+    parser.add_argument("--supervisor-min-profit-r", type=float, default=0.5,
+                        help="Start trailing only after this R multiple of profit.")
+    parser.add_argument("--supervisor-trail-pct", type=float, default=0.005,
+                        help="Trail distance as a fraction of price when trail-R is 0.")
+    parser.add_argument("--supervisor-trail-r", type=float, default=0.0,
+                        help="Trail distance as an R multiple (0 uses trail-pct).")
     parser.add_argument("--events", default="", help="High-impact USD events CSV (news-calendar export).")
     parser.add_argument("--news-before-minutes", type=int, default=15)
     parser.add_argument("--news-after-minutes", type=int, default=30)
@@ -458,6 +532,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"No bars loaded from {args.data}", file=sys.stderr)
         return 2
     htf_bars = load_bars_csv(args.htf_data, symbol=args.symbol.upper()) if args.htf_data else None
+    spec_defaults = symbol_defaults(args.symbol)
+    for option, key in (
+        ("contract_size", "contract_size"),
+        ("volume_min", "volume_min"),
+        ("volume_step", "volume_step"),
+        ("digits", "digits"),
+        ("commission_pct", "commission_pct"),
+    ):
+        if getattr(args, option) is None:
+            setattr(args, option, spec_defaults[key])
 
     if args.baseline:
         args.fast, args.slow = 10, 30
@@ -466,6 +550,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.long_only = True
         args.strategy = "ma_cross"
         args.disable_regime_filter = True
+        args.disable_supervisor = True
 
     events = None
     if args.events:
@@ -496,6 +581,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         swap_short=args.swap_short,
         swap_rollover_weekday=args.swap_rollover_weekday,
         contract_size=args.contract_size,
+        volume_min=args.volume_min,
+        volume_step=args.volume_step,
+        digits=int(args.digits),
+        commission_pct=args.commission_pct,
         timeframe=args.timeframe,
         events=events,
         max_spread_pct=args.max_spread_pct,
@@ -511,6 +600,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         donchian_stop_atr_multiple=args.donchian_stop_atr_multiple,
         donchian_reward_risk=args.donchian_reward_risk,
         min_signal_quality=args.min_quality,
+        supervisor_config=None if args.disable_supervisor else {
+            "early_exit_stop_fraction": args.supervisor_early_exit,
+            "breakeven_r": args.supervisor_breakeven_r,
+            "min_profit_r": args.supervisor_min_profit_r,
+            "trail_pct": args.supervisor_trail_pct,
+            "trail_r": args.supervisor_trail_r,
+        },
     )
 
     def _run(slice_bars_, fast, slow, label, warmup_bars_=None):
@@ -537,7 +633,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "htf": args.htf, "allow_short": not args.long_only,
         "capital": args.capital, "spread_usd": args.spread_usd,
         "commission_per_lot": args.commission_per_lot,
+        "commission_pct": args.commission_pct,
+        "contract_size": args.contract_size,
+        "volume_min": args.volume_min,
+        "volume_step": args.volume_step,
         "swap_long": args.swap_long, "swap_short": args.swap_short,
+        "supervisor": None if args.disable_supervisor else {
+            "early_exit_stop_fraction": args.supervisor_early_exit,
+            "breakeven_r": args.supervisor_breakeven_r,
+            "min_profit_r": args.supervisor_min_profit_r,
+            "trail_pct": args.supervisor_trail_pct,
+            "trail_r": args.supervisor_trail_r,
+        },
     }}
 
     if args.walk_forward:

@@ -358,6 +358,7 @@ class BacktestEngine:
         *,
         higher_timeframe_bars: Optional[Dict[str, List[Dict[str, Any]]]] = None,
         warmup_bars: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+        supervisor: Optional[Any] = None,
     ) -> BacktestResult:
         """Run the backtest.
 
@@ -369,6 +370,14 @@ class BacktestEngine:
 
         Returns a :class:`BacktestResult` with the equity curve, trades and
         metrics. Never raises — failures are recorded as errors.
+
+        ``supervisor`` optionally enables the live Trade Supervisor's exit
+        management (early-exit of losers, breakeven, trailing stop) in the
+        simulation. It is evaluated on each bar's close after the
+        protective stop/target checks, mirroring an engine pass that sees
+        the closed bar; exits fill at that close with normal costs. When
+        omitted, exits are only the bracket stop/target and signals, like
+        the original baseline.
         """
         config = self.config
         result = BacktestResult(config=config)
@@ -436,6 +445,7 @@ class BacktestEngine:
             else config.allow_short
 
         self._active_risk = risk_engine
+        self._active_supervisor = supervisor
         # Simulated clock for the risk engine's daily-loss rollover.
         sim_now: List[Optional[datetime]] = [None]
         set_clock = getattr(risk_engine, "set_clock", None)
@@ -474,12 +484,23 @@ class BacktestEngine:
 
             # 2. Stop-loss / take-profit on this bar, before any signal
             #    generated from this bar's close can exit the position.
+            #    A stop the supervisor tightened on an earlier close
+            #    (breakeven/trailing) is live on the exchange too, so it is
+            #    checked intrabar ahead of the original bracket levels.
+            supervisor_stops = (
+                self._supervisor_stops(supervisor)
+                if supervisor is not None else {}
+            )
             for symbol in list(positions):
                 pos = positions.get(symbol)
                 current_bar = current.get(symbol)
                 if pos is None or current_bar is None:
                     continue
-                fill = self._protective_exit(pos, current_bar)
+                fill = self._supervisor_stop_exit(
+                    supervisor_stops, pos, current_bar, symbol,
+                )
+                if fill is None:
+                    fill = self._protective_exit(pos, current_bar)
                 if fill is None:
                     continue
                 exit_price, reason = fill
@@ -487,8 +508,17 @@ class BacktestEngine:
                     result, positions, symbol, exit_price, i, current_bar, cash,
                     reason=reason,
                 )
+                self._drop_supervisor(symbol)
                 self._record_daily_loss(
                     risk_engine, result, cash, positions, current,
+                )
+
+            # 2b. Trade Supervisor exit management on this bar's close
+            #     (optional parity with the live engine; exits never blocked).
+            if supervisor is not None and positions:
+                cash = self._supervise(
+                    supervisor, result, positions, risk_engine, current, i,
+                    cash,
                 )
 
             # 3. Mark-to-market equity at this bar's close.
@@ -563,6 +593,7 @@ class BacktestEngine:
                 result, positions, symbol, exit_price, max_len - 1, final_bar, cash,
                 reason="end_of_data",
             )
+            self._drop_supervisor(symbol)
             self._record_daily_loss(
                 risk_engine, result, cash, positions, last_bar,
             )
@@ -701,6 +732,7 @@ class BacktestEngine:
                 result, positions, symbol, exit_price, index, bar, cash,
                 reason=f"{side}_signal",
             )
+            self._drop_supervisor(symbol)
             self._record_daily_loss(getattr(self, '_active_risk', None), result, cash, positions, {symbol: bar}, bar=bar)
             pos = None
             if kind != "exit" and result.trades[-1].realised_pl < 0:
@@ -783,6 +815,12 @@ class BacktestEngine:
                 else None
             ),
         }
+        note_supervisor = getattr(self._active_supervisor, "note_entry", None)
+        if callable(note_supervisor):
+            try:
+                note_supervisor(symbol, decision.get("stop_price"))
+            except Exception as exc:  # noqa: BLE001 - never break the fill
+                logger.warning("Supervisor note_entry failed for %s: %s", symbol, exc)
         if signal_dir == "buy":
             cash -= notional + entry_commission
         else:
@@ -818,6 +856,144 @@ class BacktestEngine:
             return {**action, "decision": decision}
         result.signals_rejected += 1
         return {**action, "kind": "exit"}
+
+    def _drop_supervisor(self, symbol: str) -> None:
+        """Forget a closed position in the active supervisor, if any."""
+        supervisor = getattr(self, "_active_supervisor", None)
+        drop = getattr(supervisor, "drop", None)
+        if not callable(drop):
+            return
+        try:
+            drop(symbol)
+        except Exception as exc:  # noqa: BLE001 - supervisor state is advisory
+            logger.warning("Supervisor drop failed for %s: %s", symbol, exc)
+
+    def _supervisor_stops(self, supervisor: Any) -> Dict[str, float]:
+        """Return the supervisor's active stop levels, safely."""
+        getter = getattr(supervisor, "protective_stop_levels", None)
+        if not callable(getter):
+            return {}
+        try:
+            raw = getter() or {}
+            return {
+                str(symbol).upper(): float(level)
+                for symbol, level in raw.items()
+                if _as_positive_float(level) is not None
+            }
+        except Exception as exc:  # noqa: BLE001 - supervisor state is advisory
+            logger.warning("Supervisor stop levels unavailable: %s", exc)
+            return {}
+
+    def _supervisor_stop_exit(
+        self,
+        stops: Dict[str, float],
+        pos: Dict[str, Any],
+        bar: Dict[str, Any],
+        symbol: str,
+    ) -> Optional[tuple[float, str]]:
+        """Return a fill when the supervisor's tightened stop was hit intrabar.
+
+        Only stops strictly tighter than the position's original bracket stop
+        are handled here; the original bracket is checked by
+        :meth:`_protective_exit`. Fills at the stop price, or at the bar open
+        on a gap through it, with normal spread and slippage.
+        """
+        stop = stops.get(symbol.upper())
+        if stop is None or stop <= 0:
+            return None
+        bracket = pos.get("stop_price")
+        try:
+            bracket_value = float(bracket) if bracket is not None else None
+        except (TypeError, ValueError):
+            bracket_value = None
+        try:
+            high = float(bar.get("high", bar.get("close")) or 0)
+            low = float(bar.get("low", bar.get("close")) or 0)
+            open_price = float(bar.get("open", bar.get("close")) or 0)
+        except (TypeError, ValueError):
+            return None
+        entry = float(pos.get("entry_price") or 0)
+        if pos["side"] == "buy":
+            if bracket_value is not None and stop <= bracket_value + 1e-12:
+                return None
+            if low > stop:
+                return None
+            base = open_price if open_price > 0 and open_price <= stop else stop
+            reason = (
+                "supervisor_trailing_stop" if entry > 0 and stop > entry
+                else "supervisor_stop_loss"
+            )
+            return self._protective_fill(base, "sell"), reason
+        if bracket_value is not None and stop >= bracket_value - 1e-12:
+            return None
+        if high < stop:
+            return None
+        base = open_price if open_price > 0 and open_price >= stop else stop
+        reason = (
+            "supervisor_trailing_stop" if entry > 0 and stop < entry
+            else "supervisor_stop_loss"
+        )
+        return self._protective_fill(base, "buy"), reason
+
+    def _supervise(
+        self,
+        supervisor: Any,
+        result: BacktestResult,
+        positions: Dict[str, Dict[str, Any]],
+        risk_engine: Any,
+        current: Dict[str, Dict[str, Any]],
+        index: int,
+        cash: float,
+    ) -> float:
+        """Apply the live supervisor's exit decisions at this bar's close.
+
+        Positions are marked at the bar close (the newest closed price an
+        engine pass sees). Early-exit and close-triggered exits fill at that
+        close with normal slippage and spread, after the bracket stop/target
+        and any tightened supervisor stop have already had their chance
+        intrabar. Stops set here are checked intrabar from the next bar on,
+        mirroring the exchange-side stop synchronization of the live engine.
+        """
+        snapshot: List[Dict[str, Any]] = []
+        for symbol, pos in positions.items():
+            bar = current.get(symbol)
+            mark = _as_positive_float(bar.get("close")) if bar else None
+            snapshot.append({
+                "symbol": symbol,
+                "side": "long" if pos["side"] == "buy" else "short",
+                "qty": float(pos["quantity"]),
+                "entry_price": float(pos["entry_price"]),
+                "mark_price": mark or float(pos["entry_price"]),
+            })
+        marked_bars = {sym: [bar] for sym, bar in current.items() if bar}
+        try:
+            actions = supervisor.update(snapshot, marked_bars) or []
+        except Exception as exc:  # noqa: BLE001 - simulation must continue
+            logger.warning("Supervisor update failed at bar %d: %s", index, exc)
+            return cash
+        for action in actions:
+            symbol = str(getattr(action, "symbol", "") or "").upper()
+            exit_pos = positions.get(symbol)
+            exit_bar = current.get(symbol)
+            if exit_pos is None or exit_bar is None:
+                continue
+            base = _as_positive_float(getattr(action, "current_price", None)) \
+                or _as_positive_float(exit_bar.get("close"))
+            if base is None:
+                continue
+            exit_price = self._protective_fill(
+                base, "sell" if exit_pos["side"] == "buy" else "buy",
+            )
+            reason = getattr(action, "reason", "exit") or "exit"
+            cash = self._close_position(
+                result, positions, symbol, exit_price, index, exit_bar, cash,
+                reason=f"supervisor_{reason}",
+            )
+            self._drop_supervisor(symbol)
+            self._record_daily_loss(
+                risk_engine, result, cash, positions, current,
+            )
+        return cash
 
     def _entry_filter_blocks(self, bar: Dict[str, Any]) -> bool:
         """Return True when news/spread/rollover/weekend filters block an entry."""

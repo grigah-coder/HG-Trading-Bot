@@ -639,6 +639,113 @@ class TestPeriodsPerYear:
         assert result.periods_per_year == pytest.approx(78 * 252)
 
 
+def test_supervisor_tightened_trailing_stop_exits_intrabar():
+    """A supervisor stop tightened at a close acts intrabar from the next bar."""
+    from trading_bot.supervisor.trade_supervisor import TradeSupervisor
+
+    bars = {
+        "AAPL": [
+            _bar(90.0, 91.0, 89.0, 90.0, 0),
+            _bar(101.0, 102.0, 100.0, 101.0, 1),  # buy signal at this close
+            # Entry fills at 102.0; rally to 110 sets breakeven + trail stop
+            # at 109.45 (110 - 0.5% trail) at the close.
+            _bar(110.0, 110.5, 101.5, 102.0, 2),
+            # Wick below 109.45 but closes above it: the exchange-side stop
+            # (mirrored from the supervisor) must still fire.
+            _bar(109.8, 110.2, 108.0, 110.0, 3),
+            _bar(109.8, 110.2, 108.0, 109.8, 4),
+        ]
+    }
+    supervisor = TradeSupervisor(
+        early_exit_stop_fraction=0.0, breakeven_r=1.0, min_profit_r=0.5,
+        trail_pct=0.005, trail_r=0.0, state_file="",
+    )
+    engine = BacktestEngine(BacktestConfig(
+        initial_capital=10000.0, spread_usd=0.0, slippage_pct=0.0,
+        commission_pct=0.0,
+    ))
+    result = engine.run(
+        bars, FakeStrategy(buy_threshold=100.0), FakeRiskEngine(),
+        supervisor=supervisor,
+    )
+    assert result.trades
+    first = result.trades[0]
+    assert first.exit_reason == "supervisor_trailing_stop"
+    assert first.exit_index == 3
+    assert first.exit_price == pytest.approx(109.45)
+
+
+def test_supervisor_early_exit_closes_losing_trade_at_bar_close():
+    from trading_bot.supervisor.trade_supervisor import TradeSupervisor
+
+    bars = {
+        "AAPL": [
+            _bar(90.0, 91.0, 89.0, 90.0, 0),
+            _bar(101.0, 102.0, 100.0, 101.0, 1),
+            # Entry at 102; close 98 is ~0.66R of the 6.05 risk, past the
+            # configured 0.5R early exit, while the 95.95 hard stop is intact.
+            _bar(98.0, 102.0, 97.5, 102.0, 2),
+            _bar(99.0, 100.0, 98.0, 99.0, 3),
+        ]
+    }
+    supervisor = TradeSupervisor(
+        early_exit_stop_fraction=0.5, breakeven_r=0.0, min_profit_r=99.0,
+        trail_pct=0.0, state_file="",
+    )
+    engine = BacktestEngine(BacktestConfig(
+        initial_capital=10000.0, spread_usd=0.0, slippage_pct=0.0,
+        commission_pct=0.0,
+    ))
+    result = engine.run(
+        bars, FakeStrategy(buy_threshold=100.0), FakeRiskEngine(),
+        supervisor=supervisor,
+    )
+    assert result.trades
+    first = result.trades[0]
+    assert first.exit_reason == "supervisor_early_exit"
+    assert first.exit_index == 2
+    assert first.exit_price == pytest.approx(98.0)
+
+
+def test_supervisor_uses_planned_entry_stop_not_default():
+    from trading_bot.supervisor.trade_supervisor import TradeSupervisor
+
+    class RecordingSupervisor(TradeSupervisor):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.registered_stops = {}
+
+        def _register(self, symbol, position):
+            tracked = super()._register(symbol, position)
+            if tracked is not None:
+                self.registered_stops[symbol] = tracked.initial_stop
+            return tracked
+
+    bars = {
+        "AAPL": [
+            _bar(90.0, 91.0, 89.0, 90.0, 0),
+            _bar(101.0, 102.0, 100.0, 101.0, 1),
+            _bar(101.0, 102.0, 100.0, 101.0, 2),
+        ]
+    }
+    supervisor = RecordingSupervisor(
+        early_exit_stop_fraction=0.0, breakeven_r=0.0, min_profit_r=99.0,
+        trail_pct=0.0, state_file="", default_stop_pct=0.5,
+    )
+    engine = BacktestEngine(BacktestConfig(
+        initial_capital=10000.0, spread_usd=0.0, slippage_pct=0.0,
+        commission_pct=0.0,
+    ))
+    engine.run(
+        bars, FakeStrategy(buy_threshold=100.0), FakeRiskEngine(),
+        supervisor=supervisor,
+    )
+    # The planned 5% stop (101 * 0.95) was used, not the 50% fallback. The
+    # end-of-data force-close then drops the tracked position.
+    assert supervisor.registered_stops["AAPL"] == pytest.approx(95.95)
+    assert supervisor.tracked_count == 0
+
+
 def test_backtest_flip_is_sized_after_the_realized_loss():
     """The new side of a flip sees the loss of the position it replaces."""
 
