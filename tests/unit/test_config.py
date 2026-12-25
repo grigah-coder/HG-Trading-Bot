@@ -257,3 +257,21 @@ def test_load_settings_reads_news_sentiment_env(monkeypatch):
     assert settings.news_sentiment_fail_closed is True
     assert settings.news_sentiment_cache_seconds == 120
     assert settings.news_sentiment_max_items == 10
+
+
+
+def test_supabase_requires_valid_owner_uuid_when_enabled():
+    with pytest.raises(ValueError, match="SUPABASE_OWNER_ID"):
+        Settings(supabase_enabled=True)
+    with pytest.raises(ValueError, match="valid Auth user UUID"):
+        Settings(
+            supabase_enabled=True,
+            supabase_owner_id="not-a-uuid",
+        )
+    settings = Settings(
+        supabase_enabled=True,
+        supabase_owner_id="11111111-1111-4111-8111-111111111111",
+    )
+    assert settings.supabase_config()["owner_id"] == (
+        "11111111-1111-4111-8111-111111111111"
+    )
