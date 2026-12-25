@@ -29,7 +29,7 @@ def make_engine(positions):
 
 
 def publisher(http):
-    return StatePublisher(url="https://example.test", service_key="test", client=http)
+    return StatePublisher(url="https://example.test", service_key="test", owner_id="11111111-1111-4111-8111-111111111111", client=http)
 
 
 def test_unavailable_portfolio_does_not_publish_or_delete():
@@ -48,6 +48,8 @@ def test_state_upsert_and_positions_cleanup_use_complete_snapshot():
     assert "resolution=merge-duplicates" in http.posts[0][1]["headers"]["Prefer"]
     row = http.posts[1][1]["json"][0]
     assert row["pnl_pct"] == pytest.approx(0.1)
+    assert row["owner_id"] == "11111111-1111-4111-8111-111111111111"
+    assert "owner_id=eq.11111111-1111-4111-8111-111111111111" in http.deletes[0][0]
     assert "symbol=not.in.(BTCUSDT)" in http.deletes[0][0]
 
 
@@ -69,6 +71,7 @@ def test_signal_includes_its_symbol():
     http = Http()
     publisher(http).publish_signal(Decision(DecisionAction.HOLD), symbol="BTCUSDT")
     assert http.posts[0][1]["json"][0]["symbol"] == "BTCUSDT"
+    assert http.posts[0][1]["json"][0]["owner_id"] == "11111111-1111-4111-8111-111111111111"
 
 
 def test_publisher_includes_only_bounded_valid_chart_candles():
