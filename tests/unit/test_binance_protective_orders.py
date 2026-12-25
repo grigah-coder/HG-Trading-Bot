@@ -196,7 +196,7 @@ def test_reconciliation_accepts_matching_stop_and_target():
         {
             "algoId": 1, "symbol": "BTCUSDT", "clientAlgoId": "hgtb-test-sl",
             "algoStatus": "NEW", "algoType": "CONDITIONAL",
-            "orderType": "STOP_MARKET", "side": "SELL",
+            "orderType": "STOP", "side": "SELL",
             "quantity": "0.01", "triggerPrice": "95",
             "workingType": "MARK_PRICE", "positionSide": "BOTH",
             "reduceOnly": True, "closePosition": False,
@@ -204,7 +204,7 @@ def test_reconciliation_accepts_matching_stop_and_target():
         {
             "algoId": 2, "symbol": "BTCUSDT", "clientAlgoId": "hgtb-test-tp",
             "algoStatus": "NEW", "algoType": "CONDITIONAL",
-            "orderType": "TAKE_PROFIT_MARKET", "side": "SELL",
+            "orderType": "TAKE_PROFIT", "side": "SELL",
             "quantity": "0.01", "triggerPrice": "110",
             "workingType": "MARK_PRICE", "positionSide": "BOTH",
             "reduceOnly": True, "closePosition": False,
