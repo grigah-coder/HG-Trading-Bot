@@ -1,0 +1,172 @@
+{
+  "params": {
+    "strategy": "mean_reversion",
+    "mr_rsi_period": 7,
+    "mr_rsi_oversold": 30.0,
+    "mr_rsi_overbought": 70.0,
+    "mr_bb_period": 20,
+    "mr_bb_stddev": 2.0,
+    "mr_atr_period": 14,
+    "mr_stop_atr_multiple": 1.5,
+    "mr_take_profit_atr_multiple": 2.0,
+    "stop_pct": 0.012,
+    "take_profit_pct": 0.04,
+    "allow_short": true,
+    "capital": 10000.0,
+    "spread_usd": 0.25,
+    "commission_per_lot": 0.0,
+    "commission_pct": 0.0005,
+    "contract_size": 1.0,
+    "volume_min": 0.001,
+    "volume_step": 0.001,
+    "swap_long": 0.0,
+    "swap_short": 0.0,
+    "supervisor": {
+      "early_exit_stop_fraction": 0.5,
+      "breakeven_r": 1.0,
+      "min_profit_r": 0.5,
+      "trail_pct": 0.005,
+      "trail_r": 0.0
+    }
+  },
+  "per_year": {
+    "2026": {
+      "net_return": -0.026247122204049456,
+      "final_equity": 9737.528777959506,
+      "max_drawdown": 0.02655512644749524,
+      "sharpe": -13.50684982407465,
+      "profit_factor": 0.1967984057536214,
+      "trade_count": 36,
+      "avg_trade_after_costs": -7.290867278902947,
+      "exposure": 0.0131,
+      "per_year": {
+        "2026": -0.026247122204049456
+      },
+      "signals_generated": 683,
+      "signals_rejected": 464,
+      "entries_blocked_by_filter": 138,
+      "entries_blocked_by_daily_rules": 0,
+      "daily": {
+        "daily_days": 12.0,
+        "daily_profitable_days": 0.0,
+        "daily_losing_days": 12.0,
+        "daily_flat_days": 0.0,
+        "daily_profitable_day_pct": 0.0,
+        "daily_losing_day_pct": 1.0,
+        "daily_avg_pnl": -21.872601836708842,
+        "daily_best_pnl": -7.930542683930424,
+        "daily_worst_pnl": -29.067654552066323,
+        "daily_max_loss": 29.067654552066323,
+        "daily_trades_per_day": 3.0,
+        "max_consecutive_wins": 2.0,
+        "max_consecutive_losses": 6.0,
+        "current_streak": -1.0
+      },
+      "by_regime": {
+        "RANGE": {
+          "trade_count": 29.0,
+          "net_pnl": -226.22496287851962,
+          "win_rate": 0.3103448275862069,
+          "expectancy": -7.80086078891447,
+          "profit_factor": 0.2039945980418723,
+          "losing_trade_count": 20.0
+        },
+        "TREND": {
+          "trade_count": 7.0,
+          "net_pnl": -36.2462591619865,
+          "win_rate": 0.42857142857142855,
+          "expectancy": -5.178037023140929,
+          "profit_factor": 0.1487684963948274,
+          "losing_trade_count": 4.0
+        }
+      },
+      "by_exit_reason": {
+        "stop_loss": {
+          "trade_count": 7.0,
+          "net_pnl": -160.18511410050735,
+          "win_rate": 0.0,
+          "expectancy": -22.883587728643906,
+          "profit_factor": 0.0,
+          "losing_trade_count": 7.0
+        },
+        "supervisor_early_exit": {
+          "trade_count": 12.0,
+          "net_pnl": -127.44872858501338,
+          "win_rate": 0.0,
+          "expectancy": -10.620727382084448,
+          "profit_factor": 0.0,
+          "losing_trade_count": 12.0
+        },
+        "supervisor_stop_loss": {
+          "trade_count": 3.0,
+          "net_pnl": -31.342412628045707,
+          "win_rate": 0.0,
+          "expectancy": -10.447470876015236,
+          "profit_factor": 0.0,
+          "losing_trade_count": 3.0
+        },
+        "take_profit": {
+          "trade_count": 14.0,
+          "net_pnl": 56.50503327306031,
+          "win_rate": 0.8571428571428571,
+          "expectancy": 4.036073805218594,
+          "profit_factor": 8.239597961644442,
+          "losing_trade_count": 2.0
+        }
+      },
+      "by_quality_bucket": {
+        "0.00-0.25": {
+          "trade_count": 27.0,
+          "net_pnl": -258.74925101262664,
+          "win_rate": 0.2962962962962963,
+          "expectancy": -9.583305593060246,
+          "profit_factor": 0.12748035742717778,
+          "losing_trade_count": 19.0
+        },
+        "0.25-0.50": {
+          "trade_count": 8.0,
+          "net_pnl": 0.10466027988453819,
+          "win_rate": 0.5,
+          "expectancy": 0.013082534985567273,
+          "profit_factor": 1.0039643219218999,
+          "losing_trade_count": 4.0
+        },
+        "0.50-0.75": {
+          "trade_count": 1.0,
+          "net_pnl": -3.826631307764022,
+          "win_rate": 0.0,
+          "expectancy": -3.826631307764022,
+          "profit_factor": 0.0,
+          "losing_trade_count": 1.0
+        }
+      },
+      "buy_and_hold": {
+        "net_return": 0.05812458140843613,
+        "max_drawdown": 0.12403347799896788,
+        "sharpe": 2.2134812956573025,
+        "per_year": {
+          "2026": 0.05812458140843613
+        }
+      },
+      "regime_filter": {
+        "enabled": true,
+        "lookback": 50,
+        "min_efficiency": 0.28,
+        "high_volatility_ratio": 2.5,
+        "max_atr_pct": 0.05
+      },
+      "signal_quality_filter": {
+        "enabled": false,
+        "min_score": 0.0
+      },
+      "supervisor": {
+        "enabled": true,
+        "early_exit_stop_fraction": 0.5,
+        "breakeven_r": 1.0,
+        "min_profit_r": 0.5,
+        "trail_pct": 0.005,
+        "trail_r": 0.0
+      }
+    }
+  }
+}
