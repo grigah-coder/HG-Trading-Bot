@@ -314,9 +314,11 @@ class BinanceBrokerAdapter:
     def _algo_symbol(order: Dict[str, Any]) -> str:
         return str(order.get("symbol") or "").upper()
 
-    def _open_algo_orders(self) -> List[Dict[str, Any]]:
+    def _open_algo_orders(self, symbol: Optional[str] = None) -> List[Dict[str, Any]]:
+        # Binance charges much higher request weight when symbol is omitted.
+        params = {"symbol": symbol} if symbol else {}
         response = self._private_algo_request(
-            "openAlgoOrders", "GET", {},
+            "openAlgoOrders", "GET", params,
         )
         if not isinstance(response, list) or any(not isinstance(row, dict) for row in response):
             raise ValueError("Binance returned an invalid open algo-order snapshot")
@@ -391,7 +393,7 @@ class BinanceBrokerAdapter:
                 for row in remaining
             ):
                 return False
-            for algo in self._bot_algo_orders(symbol, self._open_algo_orders()):
+            for algo in self._bot_algo_orders(symbol, self._open_algo_orders(symbol)):
                 if not self._cancel_algo_order(symbol, algo):
                     return False
             logger.critical(
@@ -421,7 +423,7 @@ class BinanceBrokerAdapter:
             if str(position.get("symbol") or "").upper() == self.symbol
         ]
         try:
-            orders = self._open_algo_orders()
+            orders = self._open_algo_orders(self.symbol)
         except Exception as exc:  # noqa: BLE001
             logger.critical("Cannot verify Binance protective orders: %s", exc)
             return False
