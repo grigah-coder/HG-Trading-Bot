@@ -406,41 +406,51 @@ class BinanceBrokerAdapter:
     def reconcile_protection(
         self, positions: Optional[List[Dict[str, Any]]],
     ) -> bool:
-        """Verify exchange-side SL/TP coverage and close unprotected positions.
+        """Verify bot-owned exchange SL/TP coverage and fail closed.
 
-        Called during startup and every broker reconciliation. Unknown exchange
-        state never gets interpreted as a protected position.
+        Only the adapter's configured symbol is managed. A position with no
+        bot-tagged algo order has unknown ownership (for example, a manual
+        trade), so the bot halts entries but does not close that position.
+        If at least one bot-owned protection leg exists but the pair is
+        incomplete or mismatched, an emergency reduce-only close is attempted.
         """
         if positions is None or not self.ensure_connected():
             return False
+        managed_positions = [
+            position for position in positions
+            if str(position.get("symbol") or "").upper() == self.symbol
+        ]
         try:
             orders = self._open_algo_orders()
         except Exception as exc:  # noqa: BLE001
             logger.critical("Cannot verify Binance protective orders: %s", exc)
-            for position in positions:
-                self._emergency_close_position(position)
             return False
 
-        open_symbols = {
-            str(position.get("symbol") or "").upper()
-            for position in positions
-        }
-        # Cancel stale bot-owned reduce-only orders after a position has closed.
-        for algo in orders:
-            symbol = self._algo_symbol(algo)
-            if (
-                symbol not in open_symbols
-                and str(algo.get("clientAlgoId") or "").startswith("hgtb-")
-                and not self._cancel_algo_order(symbol, algo)
-            ):
-                return False
+        is_open = bool(managed_positions)
+        # Cancel stale bot-owned orders only for this adapter's configured symbol.
+        if not is_open:
+            for algo in self._bot_algo_orders(self.symbol, orders):
+                if not self._cancel_algo_order(self.symbol, algo):
+                    return False
+            return True
 
         all_protected = True
-        for position in positions:
+        for position in managed_positions:
             symbol = str(position.get("symbol") or "").upper()
+            owned_orders = self._bot_algo_orders(symbol, orders)
+            if not owned_orders:
+                # No bot tag means ownership cannot be proven. Never auto-close
+                # a possible manual position; block new entries for operator review.
+                logger.critical(
+                    "Unrecognized %s position has no bot-tagged protection; "
+                    "leaving it untouched and blocking new entries",
+                    symbol,
+                )
+                all_protected = False
+                continue
             if not self._protection_matches(position, orders):
                 logger.critical(
-                    "Position %s has missing or mismatched exchange SL/TP; "
+                    "Bot-owned position %s has missing or mismatched exchange SL/TP; "
                     "attempting emergency reduce-only close",
                     symbol,
                 )
@@ -460,7 +470,10 @@ class BinanceBrokerAdapter:
             requested = float(stop_price)
         except (TypeError, ValueError, OverflowError):
             return False
-        if not symbol or not math.isfinite(requested) or requested <= 0:
+        if (
+            not symbol or symbol != self.symbol
+            or not math.isfinite(requested) or requested <= 0
+        ):
             return False
         positions = self.get_positions()
         if positions is None:
