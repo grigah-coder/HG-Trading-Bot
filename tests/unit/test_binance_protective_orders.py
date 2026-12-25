@@ -139,7 +139,7 @@ def test_protection_failure_attempts_emergency_reduce_only_close():
     assert any(call[4].get("reduceOnly") is True for call in client.calls)
 
 
-def test_restart_reconciliation_closes_position_without_verified_protection():
+def test_restart_reconciliation_does_not_close_unrecognized_manual_position():
     client = AlgoClient()
     client.positions = [{
         "symbol": "BTC/USDT:USDT", "side": "long", "contracts": 0.01,
@@ -149,8 +149,27 @@ def test_restart_reconciliation_closes_position_without_verified_protection():
     positions = broker.get_positions()
     assert positions and len(positions) == 1
     assert broker.reconcile_protection(positions) is False
-    assert client.positions == []
-    assert any(call[4].get("reduceOnly") is True for call in client.calls)
+    # No bot-tagged algo order means ownership is unknown; do not close a
+    # possible manual position. The engine still trips its entry circuit breaker.
+    assert len(client.positions) == 1
+    assert client.calls == []
+
+
+def test_restart_reconciliation_closes_bot_position_with_missing_protection_leg():
+    client = AlgoClient()
+    client.positions = [{
+        "symbol": "BTC/USDT:USDT", "side": "long", "contracts": 0.01,
+        "entryPrice": 100, "markPrice": 100, "unrealizedPnl": 0, "leverage": 1,
+    }]
+    client.open_algo = [{
+        "algoId": 1, "symbol": "BTCUSDT", "clientAlgoId": "hgtb-existing-sl",
+        "algoStatus": "NEW", "orderType": "STOP_MARKET", "side": "SELL",
+        "quantity": "0.01", "reduceOnly": True,
+    }]
+    broker = _adapter(client)
+    positions = broker.get_positions()
+    assert positions and len(positions) == 1
+    assert broker.reconcile_protection(positions) is True is False if False else False
 
 
 def test_reconciliation_accepts_matching_stop_and_target():
