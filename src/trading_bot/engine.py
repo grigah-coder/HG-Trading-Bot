@@ -2062,12 +2062,14 @@ class TradingEngine:
         # An entry deal can also cost money (commission). An exit deal's
         # net is the trade's realized result: feed profits and losses to
         # the daily performance manager; losses also use the daily budget.
+        result_recorder = (
+            getattr(self.risk_engine, "record_trade_result", None)
+            if self.risk_engine is not None else None
+        )
         if deal["is_exit"]:
-            if self.risk_engine is not None and callable(
-                getattr(self.risk_engine, "record_trade_result", None),
-            ):
+            if callable(result_recorder):
                 try:
-                    self.risk_engine.record_trade_result(
+                    result_recorder(
                         deal["net"], when=deal["time"], ref=deal["deal_id"],
                     )
                 except Exception as exc:  # noqa: BLE001
@@ -2076,6 +2078,11 @@ class TradingEngine:
                         "Could not record trade result %s: %s",
                         deal["deal_id"], exc,
                     )
+            elif deal["net"] < 0 and self.risk_engine is not None:
+                # Legacy risk engine without result recording: losses only.
+                self.risk_engine.record_loss(
+                    -deal["net"], when=deal["time"], ref=deal["deal_id"],
+                )
         elif deal["net"] < 0 and self.risk_engine is not None:
             self.risk_engine.record_loss(
                 -deal["net"], when=deal["time"], ref=deal["deal_id"],
