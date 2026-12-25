@@ -10,6 +10,7 @@ import pytest
 from trading_bot.backtest.engine import (
     BacktestConfig,
     BacktestEngine,
+    parse_bar_time,
     periods_per_year_for_timeframe,
 )
 from trading_bot.backtest.metrics import (
@@ -679,3 +680,21 @@ def test_backtest_allows_sunday_evening_entries_like_the_live_bot():
         ("2026-12-12T15:00:00+00:00", True),   # Saturday
     ):
         assert engine._entry_filter_blocks({"timestamp": stamp, "close": 3600.0}) is blocked
+
+
+@pytest.mark.parametrize(
+    ("epoch", "expected"),
+    [
+        (1_766_620_800, "2025-12-25T00:00:00+00:00"),
+        (1_766_620_800_000, "2025-12-25T00:00:00+00:00"),
+        (1_766_620_800_000_000, "2025-12-25T00:00:00+00:00"),
+        (1_766_620_800_000_000_000, "2025-12-25T00:00:00+00:00"),
+    ],
+)
+def test_parse_bar_time_accepts_epoch_units(epoch, expected):
+    assert parse_bar_time(epoch) == datetime.fromisoformat(expected)
+
+
+@pytest.mark.parametrize("epoch", [float("nan"), float("inf"), 1e30, -1e30])
+def test_parse_bar_time_rejects_invalid_numeric_epochs(epoch):
+    assert parse_bar_time(epoch) is None
