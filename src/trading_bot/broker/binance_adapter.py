@@ -12,6 +12,7 @@ stable integer ticket per symbol and remember the mapping for closes.
 from __future__ import annotations
 
 import math
+import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
@@ -257,37 +258,388 @@ class BinanceBrokerAdapter:
                 return p
         return None
 
+    def _private_algo_request(self, path: str, method: str, params: Dict[str, Any]) -> Any:
+        """Call Binance USD-M Futures' signed conditional-algo endpoint.
+
+        CCXT method names are used when available; the generic request fallback
+        supports CCXT versions that expose the endpoint before adding a wrapper.
+        """
+        client = self._get_client()
+        names = {
+            ("algoOrder", "POST"): "fapiPrivatePostAlgoOrder",
+            ("openAlgoOrders", "GET"): "fapiPrivateGetOpenAlgoOrders",
+            ("algoOrder", "DELETE"): "fapiPrivateDeleteAlgoOrder",
+        }
+        method_name = names.get((path, method.upper()))
+        endpoint = getattr(client, method_name, None) if method_name else None
+        if callable(endpoint):
+            return endpoint(dict(params))
+        request = getattr(client, "request", None)
+        if callable(request):
+            return request(path, "fapiPrivate", method.upper(), dict(params))
+        raise RuntimeError(
+            f"installed CCXT client does not expose Binance {method} {path}"
+        )
+
+    def _ensure_one_way_mode(self) -> None:
+        """Require Binance one-way mode; reduceOnly is not valid in hedge mode."""
+        client = self._get_client()
+        endpoint = getattr(client, "fapiPrivateGetPositionSideDual", None)
+        if callable(endpoint):
+            mode = endpoint({})
+        elif callable(getattr(client, "request", None)):
+            mode = client.request(
+                "positionSide/dual", "fapiPrivate", "GET", {},
+            )
+        else:
+            raise OrderRejectedError(
+                "Cannot verify Binance position mode; entries are blocked"
+            )
+        dual = mode.get("dualSidePosition") if isinstance(mode, dict) else None
+        if dual is not False and str(dual).strip().lower() not in {"false", "0"}:
+            raise OrderRejectedError(
+                "Binance Hedge Mode or unknown position mode is unsupported; "
+                "switch the testnet account to One-way Mode"
+            )
+
+    @staticmethod
+    def _algo_status(order: Dict[str, Any]) -> str:
+        return str(order.get("algoStatus") or order.get("status") or "").upper()
+
+    @staticmethod
+    def _algo_type(order: Dict[str, Any]) -> str:
+        return str(order.get("orderType") or order.get("type") or "").upper()
+
+    @staticmethod
+    def _algo_symbol(order: Dict[str, Any]) -> str:
+        return str(order.get("symbol") or "").upper()
+
+    def _open_algo_orders(self) -> List[Dict[str, Any]]:
+        response = self._private_algo_request(
+            "openAlgoOrders", "GET", {},
+        )
+        if not isinstance(response, list) or any(not isinstance(row, dict) for row in response):
+            raise ValueError("Binance returned an invalid open algo-order snapshot")
+        return response
+
+    def _cancel_algo_order(self, symbol: str, order: Dict[str, Any]) -> bool:
+        algo_id = order.get("algoId") or order.get("id")
+        if algo_id in (None, ""):
+            return False
+        try:
+            self._private_algo_request(
+                "algoOrder", "DELETE",
+                {"symbol": symbol, "algoId": str(algo_id)},
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Could not cancel Binance algo order %s: %s", algo_id, exc)
+            return False
+
+    def _bot_algo_orders(self, symbol: str, orders: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return [
+            row for row in orders
+            if self._algo_symbol(row) == symbol
+            and self._algo_status(row) in {"NEW", "WORKING"}
+            and str(row.get("clientAlgoId") or "").startswith("hgtb-")
+        ]
+
+    def _protection_matches(
+        self, position: Dict[str, Any], orders: List[Dict[str, Any]],
+    ) -> bool:
+        symbol = str(position.get("symbol") or "").upper()
+        side = "SELL" if str(position.get("side")).lower() == "long" else "BUY"
+        qty = float(position.get("qty") or 0)
+        active = self._bot_algo_orders(symbol, orders)
+        stops = [o for o in active if self._algo_type(o) == "STOP_MARKET"]
+        targets = [o for o in active if self._algo_type(o) == "TAKE_PROFIT_MARKET"]
+        if len(stops) != 1 or len(targets) != 1:
+            return False
+        for order in (stops[0], targets[0]):
+            try:
+                order_qty = float(order.get("quantity") or 0)
+            except (TypeError, ValueError):
+                return False
+            reduce_only = order.get("reduceOnly")
+            if (
+                str(order.get("side") or "").upper() != side
+                or not math.isclose(order_qty, qty, rel_tol=1e-8, abs_tol=1e-10)
+                or reduce_only is not True
+                and str(reduce_only).lower() != "true"
+            ):
+                return False
+        return True
+
+    def _emergency_close_position(self, position: Dict[str, Any]) -> bool:
+        """Try to flatten a position when exchange-side protection is uncertain."""
+        symbol = str(position.get("symbol") or "").upper()
+        qty = float(position.get("qty") or 0)
+        if not symbol or not math.isfinite(qty) or qty <= 0 or not self.ensure_connected():
+            return False
+        close_side = "sell" if str(position.get("side")).lower() == "long" else "buy"
+        try:
+            self._get_client().create_order(
+                symbol, "market", close_side, qty,
+                params={"reduceOnly": True, "newOrderRespType": "RESULT"},
+            )
+            remaining = self.get_positions()
+            if remaining is None:
+                return False
+            if any(
+                str(row.get("symbol") or "").upper() == symbol
+                and float(row.get("qty") or 0) > 0
+                for row in remaining
+            ):
+                return False
+            for algo in self._bot_algo_orders(symbol, self._open_algo_orders()):
+                if not self._cancel_algo_order(symbol, algo):
+                    return False
+            logger.critical(
+                "Emergency close confirmed for %s after protection verification failed",
+                symbol,
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.critical("Emergency close failed for %s: %s", symbol, exc)
+            return False
+
+    def reconcile_protection(
+        self, positions: Optional[List[Dict[str, Any]]],
+    ) -> bool:
+        """Verify exchange-side SL/TP coverage and close unprotected positions.
+
+        Called during startup and every broker reconciliation. Unknown exchange
+        state never gets interpreted as a protected position.
+        """
+        if positions is None or not self.ensure_connected():
+            return False
+        try:
+            orders = self._open_algo_orders()
+        except Exception as exc:  # noqa: BLE001
+            logger.critical("Cannot verify Binance protective orders: %s", exc)
+            for position in positions:
+                self._emergency_close_position(position)
+            return False
+
+        open_symbols = {
+            str(position.get("symbol") or "").upper()
+            for position in positions
+        }
+        # Cancel stale bot-owned reduce-only orders after a position has closed.
+        for algo in orders:
+            symbol = self._algo_symbol(algo)
+            if (
+                symbol not in open_symbols
+                and str(algo.get("clientAlgoId") or "").startswith("hgtb-")
+                and not self._cancel_algo_order(symbol, algo)
+            ):
+                return False
+
+        all_protected = True
+        for position in positions:
+            symbol = str(position.get("symbol") or "").upper()
+            if not self._protection_matches(position, orders):
+                logger.critical(
+                    "Position %s has missing or mismatched exchange SL/TP; "
+                    "attempting emergency reduce-only close",
+                    symbol,
+                )
+                all_protected = self._emergency_close_position(position) and all_protected
+        return all_protected
+
     def get_orders(self, status: Optional[str] = None) -> List[Dict[str, Any]]:
-        """No resting orders are used; returns an empty list."""
-        return []
+        """Return open standard orders; algo protection is reconciled separately."""
+        if not self.ensure_connected():
+            raise ConnectionError("Binance orders are unavailable")
+        try:
+            rows = self._get_client().fetch_open_orders()
+            if not isinstance(rows, list):
+                raise ValueError("invalid open-orders response")
+            return [
+                self._normalize_order(row, None)
+                for row in rows if isinstance(row, dict)
+            ]
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Binance fetch_open_orders failed: %s", exc)
+            raise
 
     # ------------------------------------------------------------------
     # Orders
     # ------------------------------------------------------------------
     def submit_order(self, order: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        if not self.ensure_connected():
-            return None
-        symbol = str(order.get("symbol", self.symbol)).upper()
-        side = str(order.get("side", "buy")).lower()
-        try:
-            qty = float(order.get("quantity") or 0)
-        except (TypeError, ValueError):
-            return None
-        if not math.isfinite(qty) or qty <= 0 or side not in {"buy", "sell"}:
-            logger.warning("Binance submit_order: invalid side or quantity")
-            return None
-        # CCXT's Binance USD-M adapter does not advertise atomic attached
-        # stop/target orders. The old stopLoss/takeProfit parameters could be
-        # ignored, so do not open an unprotected position. Exits use the
-        # independent reduce-only close_position_ticket path below.
-        logger.error("Binance entry for %s blocked: protected order routing is not implemented", symbol)
-        return None
+        """Submit a market entry only after verifying exchange-side SL and TP."""
+        return self.submit_market_order(
+            symbol=str(order.get("symbol", self.symbol)),
+            side=str(order.get("side", "buy")),
+            qty=order.get("quantity"),
+            client_order_id=order.get("client_order_id") or order.get("signal_id"),
+            stop_price=order.get("stop_price"),
+            limit_price=order.get("limit_price"),
+        )
 
     def submit_market_order(self, **kwargs: Any) -> Optional[Dict[str, Any]]:
-        """Reject managed entries until exchange protection is implemented."""
-        raise OrderRejectedError(
-            "Binance entries disabled: exchange-protected order routing is not implemented"
+        """Market entry protected by exchange-hosted reduce-only SL and TP.
+
+        The market entry is sent with RESULT semantics. The actual exchange
+        position is then read back, both conditional algo orders are installed
+        and the pair is verified against the position. Any failure triggers an
+        immediate reduce-only emergency close; if that fails, the exception
+        explicitly reports the unresolved exposure.
+        """
+        if not self.ensure_connected():
+            raise OrderRejectedError("Binance testnet is unavailable")
+        symbol = str(kwargs.get("symbol") or self.symbol).upper()
+        side = str(kwargs.get("side") or "").strip().lower()
+        try:
+            qty = float(kwargs.get("qty") or kwargs.get("quantity") or 0)
+            stop = float(kwargs.get("stop_price") or 0)
+            target = float(kwargs.get("limit_price") or 0)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise OrderRejectedError("Invalid quantity or protective prices") from exc
+        if (
+            not symbol or side not in {"buy", "sell"}
+            or not all(math.isfinite(v) and v > 0 for v in (qty, stop, target))
+        ):
+            raise OrderRejectedError("Entry requires a valid symbol, side, quantity, SL and TP")
+        self._ensure_one_way_mode()
+        before = self.get_positions()
+        if before is None:
+            raise OrderRejectedError("Cannot verify existing Binance positions")
+        if any(str(p.get("symbol") or "").upper() == symbol for p in before):
+            raise OrderRejectedError("Position already exists for symbol; refusing to add exposure")
+
+        client = self._get_client()
+        client_id = str(kwargs.get("client_order_id") or f"hgtb-{uuid.uuid4().hex[:20]}")
+        client_id = client_id[:36]
+        try:
+            entry = client.create_order(
+                symbol, "market", side, qty, None,
+                {
+                    "newClientOrderId": client_id,
+                    "newOrderRespType": "RESULT",
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise OrderRejectedError(f"Binance market entry rejected: {exc}") from exc
+        if not isinstance(entry, dict):
+            raise OrderRejectedError("Binance returned an invalid market-entry response")
+
+        positions = self.get_positions()
+        position = next(
+            (
+                p for p in (positions or [])
+                if str(p.get("symbol") or "").upper() == symbol
+            ),
+            None,
         )
+        if positions is None or position is None:
+            filled = 0.0
+            try:
+                filled = float(
+                    entry.get("filled")
+                    or (entry.get("info") or {}).get("executedQty")
+                    or 0
+                )
+            except (TypeError, ValueError):
+                pass
+            if filled > 0:
+                emergency = {
+                    "symbol": symbol, "side": "long" if side == "buy" else "short",
+                    "qty": filled,
+                }
+                if not self._emergency_close_position(emergency):
+                    raise OrderRejectedError(
+                        "CRITICAL: entry fill may exist but broker position cannot "
+                        "be verified and emergency close was not confirmed"
+                    )
+            raise OrderRejectedError("Market entry was not confirmed as an open position")
+
+        expected_side = "long" if side == "buy" else "short"
+        if str(position.get("side") or "").lower() != expected_side:
+            if not self._emergency_close_position(position):
+                raise OrderRejectedError("CRITICAL: unexpected position side and close failed")
+            raise OrderRejectedError("Unexpected position side; emergency close confirmed")
+
+        entry_price = float(position.get("entry_price") or 0)
+        actual_qty = float(position.get("qty") or 0)
+        prices_valid = (
+            entry_price > 0 and actual_qty > 0
+            and (
+                stop < entry_price < target if side == "buy"
+                else target < entry_price < stop
+            )
+        )
+        if not prices_valid:
+            if not self._emergency_close_position(position):
+                raise OrderRejectedError("CRITICAL: invalid bracket and emergency close failed")
+            raise OrderRejectedError("SL/TP are not on the correct side of the actual fill")
+
+        token = uuid.uuid4().hex[:12]
+        close_side = "SELL" if side == "buy" else "BUY"
+        try:
+            amount = client.amount_to_precision(symbol, actual_qty)
+            stop_price = client.price_to_precision(symbol, stop)
+            target_price = client.price_to_precision(symbol, target)
+            base_params = {
+                "algoType": "CONDITIONAL",
+                "symbol": symbol,
+                "side": close_side,
+                "quantity": amount,
+                "workingType": "MARK_PRICE",
+                "positionSide": "BOTH",
+                "reduceOnly": "true",
+                "priceProtect": "false",
+            }
+            stop_order = self._private_algo_request(
+                "algoOrder", "POST",
+                {
+                    **base_params,
+                    "type": "STOP_MARKET",
+                    "triggerPrice": stop_price,
+                    "clientAlgoId": f"hgtb-{token}-sl",
+                },
+            )
+            if not isinstance(stop_order, dict) or not stop_order.get("algoId"):
+                raise ValueError("Binance did not acknowledge the stop-loss algo order")
+            target_order = self._private_algo_request(
+                "algoOrder", "POST",
+                {
+                    **base_params,
+                    "type": "TAKE_PROFIT_MARKET",
+                    "triggerPrice": target_price,
+                    "clientAlgoId": f"hgtb-{token}-tp",
+                },
+            )
+            if not isinstance(target_order, dict) or not target_order.get("algoId"):
+                raise ValueError("Binance did not acknowledge the take-profit algo order")
+            active = self._open_algo_orders()
+            if not self._protection_matches(position, active):
+                raise ValueError("exchange did not confirm both reduce-only protective orders")
+        except Exception as exc:  # noqa: BLE001
+            logger.critical("Protective order setup failed for %s: %s", symbol, exc)
+            if not self._emergency_close_position(position):
+                raise OrderRejectedError(
+                    f"CRITICAL: {symbol} position may remain open after protective "
+                    f"order failure ({exc}); inspect Binance testnet immediately"
+                ) from exc
+            raise OrderRejectedError(
+                f"Protective order setup failed; emergency close confirmed: {exc}"
+            ) from exc
+
+        normalized = self._normalize_order(entry, kwargs.get("signal_id"))
+        normalized.update({
+            "status": "closed",
+            "filled_qty": actual_qty,
+            "filled_avg_price": entry_price,
+            "stop_algo_id": str(stop_order["algoId"]),
+            "take_profit_algo_id": str(target_order["algoId"]),
+            "protection_verified": True,
+        })
+        logger.info(
+            "Protected Binance testnet position %s %s qty=%s SL=%s TP=%s",
+            symbol, side, amount, stop_price, target_price,
+        )
+        return normalized
 
     def cancel_order(self, order_id: Any) -> bool:
         if not self.ensure_connected():
