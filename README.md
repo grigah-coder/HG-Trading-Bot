@@ -9,13 +9,14 @@ A **Trade Supervisor** actively manages exits on open trades, and a
 responsive web dashboard.
 
 **Testnet only.** Mainnet trading is rejected by configuration and by the
-adapter. **New Binance entries are currently disabled:** the adapter does not
-implement verified exchange-side protective orders, so it fails closed rather
-than submit an unprotected entry. Existing one-way positions can still be
-closed through the reduce-only exit path when broker state is available. The
-software supervisor is not an exchange stop and cannot protect a position while
-the bot is offline. Inspect any open testnet positions and protective orders
-at the exchange. Exchange execution has not been tested with real credentials.
+adapter. Binance entries now require a verified one-way account mode and two
+exchange-hosted conditional orders (reduce-only stop-market and take-profit
+market). Startup/loop reconciliation checks their quantity and side; if
+protection is missing or mismatched, the bot attempts an emergency reduce-only
+close and halts new entries. The supervisor's breakeven/trailing stop is also
+synchronized to the exchange. This execution path still requires end-to-end
+validation on Binance Futures testnet before use. It is not a guarantee against
+exchange outages, gaps or slippage.
 
 > **Current instrument routing:** the Binance USD-M Futures testnet adapter is
 > configured for `BTCUSDT`. The requested `EURUSD` and `XAUUSD` instruments
@@ -73,7 +74,7 @@ the same `TradingEngine`.
    6  Position review    re-evaluate positions after missed/stale bars
    7  Risk approval      (gatekeeper) size, cap, approve/reject each signal
    8  Entry filters      news blackout, wide spread, session rules (entries only)
-   9  Order management   approved entries remain blocked until protected routing exists
+   9  Order management   approved entries are sent only with verified exchange-side SL/TP protection
   10  Reconcile          sync positions/orders/fills from the broker
   11  Trade Supervisor   (Phase B) trail winners / early-exit losers / let runners run
   12  Persist + monitor  database, metrics, heartbeat
@@ -133,7 +134,7 @@ HG-Trading-Bot/
 
 ## Requirements
 
-* **Python 3.10+** (64-bit).
+* **Python 3.14** (64-bit, Windows).
 * A **Binance USD-M Futures testnet** account — create a key pair at
   <https://testnet.binancefuture.com>. No terminal needed; runs on any OS.
 * Optional: a **Gemini** free API key from
@@ -184,7 +185,7 @@ design** — the validator rejects `LIVE_TRADING_ENABLED=true`,
 | `BROKER` | `binance` | Always `binance` (MetaTrader5/Alpaca removed) |
 | `BINANCE_API_KEY` / `BINANCE_API_SECRET` | — | Binance **testnet** key pair |
 | `BINANCE_TESTNET` | `true` | Must stay `true` (mainnet refused) |
-| `BINANCE_SYMBOL` | `XAUUSDT` | Gold against USDT |
+| `BINANCE_SYMBOL` | `BTCUSDT` | Bitcoin against USDT |
 | `BINANCE_FUTURES` | `true` | USD-M Futures (spot testnet if `false`) |
 
 ### Phase A — Analyst committee + Gemini
@@ -223,6 +224,7 @@ Exit priority: (1) early-exit loser → (2) breakeven at ≥ `breakeven_r` R →
 | `SUPABASE_ENABLED` | `false` | Publish live state to Supabase |
 | `SUPABASE_URL` | — | Project URL, e.g. `https://<ref>.supabase.co` |
 | `SUPABASE_SERVICE_KEY` | — | Service key (writes; bypasses RLS) |
+| `SUPABASE_OWNER_ID` | — | UUID of the single Supabase Auth user allowed to read the bot's rows |
 | `SUPABASE_PUBLISH_STATE` | `true` | Upsert `bot_state` + `positions` |
 | `SUPABASE_PUBLISH_SIGNALS` | `true` | Insert committee decisions to `signals` |
 | `SUPABASE_PUBLISH_TRADES` | `true` | Publish deduplicated broker income events to `trades` (requires the migration below) |
@@ -282,7 +284,7 @@ shutdown: the scheduler stops, open work is reconciled and monitoring closes.
 
 1. **Start the bot** with your Binance testnet keys,
    `COMMITTEE_ENABLED=true`, `GEMINI_API_KEY`, and `SUPABASE_ENABLED=true` +
-   `SUPABASE_URL` / `SUPABASE_SERVICE_KEY`.
+   `SUPABASE_URL` / `SUPABASE_SERVICE_KEY` / `SUPABASE_OWNER_ID`.
 2. **Open the dashboard** (Next.js + Supabase) to view the latest published
    testnet state, matching position snapshots and available bot candles. State
    is polled every 30 seconds. Market cards and the practice simulator use
@@ -334,11 +336,13 @@ leaving them to fixed stops:
 * **Stop hit** — attempt a market close when the software stop is reached
   (`trailing_stop` or `stop_loss`).
 
-These are in-process checks, not confirmed exchange-side stop orders. They may
-fail or execute late, and do not run while the bot is offline. Each `ExitAction`
-uses the reduce-only close path; a failed close is retried on a later pass when
-broker data is available. Hedge-mode portfolios with multiple legs for the
-same symbol are reported as unavailable rather than being closed ambiguously.
+Breakeven and trailing changes are synchronized to a replacement exchange
+STOP_MARKET order before the old stop is cancelled. The exchange SL/TP orders
+remain active while the process is offline. If stop replacement or protection
+reconciliation cannot be verified, the risk circuit breaker blocks new entries.
+A close action uses the reduce-only market path; failed closes are retried when
+broker data is available. Hedge-mode portfolios are rejected rather than
+managed ambiguously.
 
 ## Phase C — State/API layer
 
@@ -386,6 +390,11 @@ information. Configure suitable RLS/authentication before sharing a deployment.
   **and** short (`ALLOW_SHORT`, default `true`), one trade at a time,
   flip = close then open. With `ALLOW_SHORT=false` a sell cross only closes a
   long and is ignored when flat.
+* **Regime gate** (enabled by default): new entries require a directional
+  market regime; range, abnormal candles/gaps, high volatility and insufficient
+  history block entries. Opposite-side exits are never blocked. This is a
+  deterministic filter, not a profitability guarantee; thresholds require
+  instrument/timeframe-specific out-of-sample validation.
 * **Donchian breakout** (`STRATEGY=donchian`): enter on a close beyond the
   prior `DONCHIAN_PERIOD`-bar high/low **and** with the EMA trend; stops are
   `DONCHIAN_STOP_ATR_MULTIPLE` × ATR with target
@@ -451,7 +460,7 @@ mypy src
 
 The tests run on any system — the Binance adapter is driven by a fake ccxt
 client in the tests, so no real account or network is required. CI enforces
-`pytest`, `ruff` and `mypy` on Python 3.10/3.12, Linux + Windows.
+`pytest`, `ruff` and `mypy` on Windows with Python 3.14.
 
 ## Research harness
 
@@ -461,14 +470,18 @@ buy-and-hold gold on the same capital:
 
 ```bash
 # Baseline (MA crossover, long-only, fixed % stops) — the reference variant.
-python scripts/research.py --data data/xauusdt_h1_train.csv --baseline \
+python scripts/research.py --data data/btcusdt_h1_train.csv --baseline \
     --walk-forward --events data/USD_high_impact_events.csv --log variants.jsonl
 
 # Upgraded switches: ATR stops, H4 trend filter, long+short
-python scripts/research.py --data data/xauusdt_h1_train.csv \
-    --htf-data data/xauusdt_h4_train.csv --atr-period 14 --htf "4 hour" \
+python scripts/research.py --data data/btcusdt_h1_train.csv \
+    --htf-data data/btcusdt_h4_train.csv --atr-period 14 --htf "4 hour" \
     --walk-forward --per-year
 ```
+
+The research CLI applies the runtime regime filter by default. The `--baseline`
+preset disables it to preserve the original MA 10/30 comparison. Use
+`--disable-regime-filter` only when explicitly comparing unfiltered variants.
 
 Walk-forward uses 2018–2024 data only; `*_test.csv` (held-out 2025–2026) is
 refused unless `--allow-test-set` is passed for the single final evaluation.
@@ -477,8 +490,8 @@ refused unless `--allow-test-set` is passed for the single final evaluation.
 
 ## Verification status & disclaimer
 
-Unit/integration tests, `ruff check` and `mypy` are enforced in CI (Python
-3.10/3.12, Linux/Windows). **Passing tests, receiving signals and seeing fills
+Unit/integration tests, `ruff check` and `mypy` are enforced in CI (Windows,
+Python 3.14). **Passing tests, receiving signals and seeing fills
 do not establish that the strategy is profitable.** Treat Telegram notifications
 and the dashboard as an operations signal, not evidence of an edge.
 

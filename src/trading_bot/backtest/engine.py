@@ -417,12 +417,12 @@ class BacktestEngine:
                 still_pending: List[Dict[str, Any]] = []
                 for action in pending:
                     symbol = action["symbol"]
-                    bar = current.get(symbol)
-                    if bar is None:
+                    current_bar = current.get(symbol)
+                    if current_bar is None:
                         still_pending.append(action)
                         continue
                     cash = self._execute_action(
-                        action, result, positions, bar, i, cash,
+                        action, result, positions, current_bar, i, cash,
                         allow_short=allow_short,
                         max_concurrent=max_concurrent,
                     )
@@ -432,15 +432,15 @@ class BacktestEngine:
             #    generated from this bar's close can exit the position.
             for symbol in list(positions):
                 pos = positions.get(symbol)
-                bar = current.get(symbol)
-                if pos is None or bar is None:
+                current_bar = current.get(symbol)
+                if pos is None or current_bar is None:
                     continue
-                fill = self._protective_exit(pos, bar)
+                fill = self._protective_exit(pos, current_bar)
                 if fill is None:
                     continue
                 exit_price, reason = fill
                 cash = self._close_position(
-                    result, positions, symbol, exit_price, i, bar, cash,
+                    result, positions, symbol, exit_price, i, current_bar, cash,
                     reason=reason,
                 )
                 self._record_daily_loss(
@@ -508,15 +508,15 @@ class BacktestEngine:
                 last_bar[symbol] = sb[-1]
         for symbol in list(positions):
             pos = positions[symbol]
-            bar = last_bar.get(symbol)
-            if bar is None:
+            final_bar = last_bar.get(symbol)
+            if final_bar is None:
                 continue
-            base = float(bar.get("close", pos["entry_price"]))
+            base = float(final_bar.get("close", pos["entry_price"]))
             exit_price = self._protective_fill(
                 base, "sell" if pos["side"] == "buy" else "buy",
             )
             cash = self._close_position(
-                result, positions, symbol, exit_price, max_len - 1, bar, cash,
+                result, positions, symbol, exit_price, max_len - 1, final_bar, cash,
                 reason="end_of_data",
             )
             self._record_daily_loss(

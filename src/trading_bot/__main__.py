@@ -199,16 +199,17 @@ def _build_state_publisher(settings: Settings):
     if not cfg.get("enabled", False):
         logger.info("Supabase state publishing disabled")
         return None
-    if not cfg.get("url") or not cfg.get("service_key"):
+    if not cfg.get("url") or not cfg.get("service_key") or not cfg.get("owner_id"):
         logger.warning(
-            "SUPABASE_ENABLED=true but SUPABASE_URL / SUPABASE_SERVICE_KEY "
-            "are not set; state publishing will be a no-op"
+            "SUPABASE_ENABLED=true requires SUPABASE_URL, SUPABASE_SERVICE_KEY "
+            "and SUPABASE_OWNER_ID; state publishing will be a no-op"
         )
         return None
     logger.info("Supabase state publishing enabled -> %s", cfg["url"])
     return StatePublisher(
         url=cfg["url"],
         service_key=cfg["service_key"],
+        owner_id=cfg["owner_id"],
         publish_state=cfg.get("publish_state", True),
         publish_signals=cfg.get("publish_signals", True),
         publish_trades=cfg.get("publish_trades", True),

@@ -25,6 +25,7 @@ from trading_bot.exceptions import StrategyError
 from trading_bot.logging_config import get_logger
 from trading_bot.strategy.base import Signal, Strategy
 from trading_bot.strategy.indicators import atr, crossover, crossunder, ema, sma
+from trading_bot.strategy.regime import Regime, classify_regime
 
 logger = get_logger(__name__)
 
@@ -129,6 +130,19 @@ class MovingAverageCrossStrategy(Strategy):
         self.htf_timeframe = htf_timeframe
         self.htf_trend_period = htf_trend_period
         self._htf_provider = htf_bars_provider
+        self.regime_filter_enabled = bool(
+            getattr(settings, "regime_filter_enabled", False)
+        )
+        self.regime_lookback = int(getattr(settings, "regime_lookback", 50))
+        self.regime_min_efficiency = float(
+            getattr(settings, "regime_min_efficiency", 0.28)
+        )
+        self.regime_high_volatility_ratio = float(
+            getattr(settings, "regime_high_volatility_ratio", 2.5)
+        )
+        self.regime_max_atr_pct = float(
+            getattr(settings, "regime_max_atr_pct", 0.05)
+        )
         self._htf_bars: Dict[str, List[Dict[str, Any]]] = {
             str(k).upper(): list(v) for k, v in (htf_bars or {}).items()
         }
@@ -234,6 +248,16 @@ class MovingAverageCrossStrategy(Strategy):
             return "sell"
         return None
 
+    def _classify_entry_regime(self, bars: List[Dict[str, Any]]) -> Regime:
+        """Classify market conditions for a new entry; exits remain available."""
+        return classify_regime(
+            bars,
+            lookback=self.regime_lookback,
+            min_efficiency=self.regime_min_efficiency,
+            high_volatility_ratio=self.regime_high_volatility_ratio,
+            max_atr_pct=self.regime_max_atr_pct,
+        )
+
     # ------------------------------------------------------------------
     # Per-symbol evaluation
     # ------------------------------------------------------------------
@@ -303,8 +327,16 @@ class MovingAverageCrossStrategy(Strategy):
 
         # The trend filter refuses entries only: an opposite cross must still
         # be able to close a held position.
-        exit_only = not self._htf_allows(symbol, side, last_bar)
-        if exit_only:
+        htf_allows = self._htf_allows(symbol, side, last_bar)
+        exit_only = not htf_allows
+        regime = self._classify_entry_regime(symbol_bars) if self.regime_filter_enabled else None
+        if regime is not None and not regime.allows(side):
+            exit_only = True
+            logger.info(
+                "MA cross %s %s: entry blocked by market regime %s (%s)",
+                side, symbol, regime.state, regime.reason,
+            )
+        if not htf_allows:
             logger.info(
                 "MA cross %s %s: entry blocked by %s trend filter (exit only)",
                 side, symbol, self.htf_timeframe,
@@ -342,6 +374,7 @@ class MovingAverageCrossStrategy(Strategy):
                 "slow": slow[-1],
                 "trigger_bar": last_ts,
                 "stop_source": stop_source,
+                **({"regime": regime.to_dict()} if regime is not None else {}),
             },
             exit_only=exit_only,
         )
@@ -425,6 +458,19 @@ class DonchianBreakoutStrategy(Strategy):
         self.atr_period = atr_period
         self.atr_stop_multiple = atr_stop_multiple
         self.reward_risk = reward_risk
+        self.regime_filter_enabled = bool(
+            getattr(settings, "regime_filter_enabled", False)
+        )
+        self.regime_lookback = int(getattr(settings, "regime_lookback", 50))
+        self.regime_min_efficiency = float(
+            getattr(settings, "regime_min_efficiency", 0.28)
+        )
+        self.regime_high_volatility_ratio = float(
+            getattr(settings, "regime_high_volatility_ratio", 2.5)
+        )
+        self.regime_max_atr_pct = float(
+            getattr(settings, "regime_max_atr_pct", 0.05)
+        )
 
     # ------------------------------------------------------------------
     # Strategy protocol
@@ -546,6 +592,23 @@ class DonchianBreakoutStrategy(Strategy):
             )
             return None
 
+        regime = None
+        exit_only = False
+        if self.regime_filter_enabled:
+            regime = classify_regime(
+                symbol_bars,
+                lookback=self.regime_lookback,
+                min_efficiency=self.regime_min_efficiency,
+                high_volatility_ratio=self.regime_high_volatility_ratio,
+                max_atr_pct=self.regime_max_atr_pct,
+            )
+            exit_only = not regime.allows(side)
+            if exit_only:
+                logger.info(
+                    "Donchian %s %s: entry blocked by market regime %s (%s)",
+                    side, symbol, regime.state, regime.reason,
+                )
+
         # Stop/target distances: ATR-based when enabled and available.
         stop_pct = self.stop_loss_pct
         take_pct = self.take_profit_pct
@@ -579,7 +642,9 @@ class DonchianBreakoutStrategy(Strategy):
                 "ema": ema_last,
                 "trigger_bar": last_ts,
                 "stop_source": stop_source,
+                **({"regime": regime.to_dict()} if regime is not None else {}),
             },
+            exit_only=exit_only,
         )
         logger.info(
             "Donchian breakout %s %s @ %.4f (channel=%.4f..%.4f ema%d=%.4f)",

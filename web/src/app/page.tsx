@@ -2,6 +2,7 @@
 
 import { RefreshCw, ShieldCheck } from 'lucide-react';
 import BottomNav from '@/components/BottomNav';
+import AuthGate from '@/components/AuthGate';
 import Sidebar, { Brand } from '@/components/Sidebar';
 import HomeView from '@/components/HomeView';
 import TradesView from '@/components/TradesView';
@@ -11,7 +12,7 @@ import PanelsView from '@/components/PanelsView';
 import { AppStateProvider, useAppState } from '@/lib/store';
 
 export default function HomePage() {
-  return <AppStateProvider><Shell /></AppStateProvider>;
+  return <AppStateProvider><AuthGate><Shell /></AuthGate></AppStateProvider>;
 }
 
 const PAGE_NAMES = { home: 'الرئيسية', trades: 'الصفقات', chart: 'الشارت', bot: 'الروبوت', panels: 'اللجان' };

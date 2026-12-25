@@ -103,6 +103,7 @@ class RiskEngine(Protocol):
         positions: List[Dict[str, Any]],
     ) -> Dict[str, Any]: ...
     def is_halted(self) -> bool: ...
+    def trip_circuit_breaker(self, reason: str) -> None: ...
     def record_loss(
         self, usd: float, *, when: Any = None, ref: Any = None,
         equity: Any = None,
@@ -668,6 +669,17 @@ class TradingEngine:
                         or "The broker did not accept the order; no confirmation received.",
                         retcode=retcode,
                     )
+                    if (
+                        "protective order" in failure_text.lower()
+                        or "sl/tp" in failure_text.lower()
+                        or "sl and tp" in failure_text.lower()
+                        or "one-way mode" in failure_text.lower()
+                        or "critical:" in failure_text.lower()
+                    ):
+                        reason = f"Binance protective-order failure: {failure_text}"
+                        if self.risk_engine is not None:
+                            self.risk_engine.trip_circuit_breaker(reason)
+                        self._alert(reason, level="critical")
                     continue
                 retcode = submitted.get("retcode")
                 self._last_order_attempt = (
@@ -1686,12 +1698,44 @@ class TradingEngine:
         positions = self._fetch_positions(summary)
         if not positions:
             return
+        # Portfolio risk sees every account position, but the supervisor may
+        # manage only positions explicitly owned by this adapter. A manual or
+        # out-of-watchlist position must never be auto-closed by bot logic.
+        positions = [
+            position for position in positions
+            if position.get("managed", True) is not False
+        ]
+        if not positions:
+            return
         try:
             actions: List[ExitAction] = self.supervisor.update(positions, bars)
         except Exception as exc:  # noqa: BLE001
             summary["errors"].append(f"supervisor error: {exc}")
             logger.warning("Trade supervisor failed: %s", exc)
             return
+
+        # Keep the supervisor's breakeven/trailing stop on the exchange too.
+        # The local supervisor is not a substitute for a server-side stop.
+        sync_stop = getattr(self.broker_adapter, "update_stop_loss", None)
+        get_stops = getattr(self.supervisor, "protective_stop_levels", None)
+        if callable(sync_stop) and callable(get_stops):
+            for symbol, stop_price in get_stops().items():
+                try:
+                    if not sync_stop(symbol, stop_price):
+                        reason = f"exchange stop update failed for {symbol}"
+                        summary["errors"].append(reason)
+                        if self.risk_engine is not None:
+                            self.risk_engine.trip_circuit_breaker(reason)
+                        self._alert(reason, level="critical")
+                        break
+                except Exception as exc:  # noqa: BLE001
+                    reason = f"exchange stop update failed for {symbol}: {exc}"
+                    summary["errors"].append(reason)
+                    if self.risk_engine is not None:
+                        self.risk_engine.trip_circuit_breaker(reason)
+                    self._alert(reason, level="critical")
+                    break
+
         for action in actions:
             pos_side = str(action.state.get("side", "long")).lower()
             signal = {
@@ -1797,6 +1841,19 @@ class TradingEngine:
             if positions is None:
                 raise RiskDataUnavailableError("broker returned no position snapshot")
             self._last_open_positions = len(positions)
+
+            # Exchanges with native conditional orders must prove that every
+            # open position still has matching SL and TP coverage. A failed
+            # check blocks new entries through the independent circuit breaker.
+            protection_check = getattr(
+                self.broker_adapter, "reconcile_protection", None,
+            )
+            if callable(protection_check) and not protection_check(positions):
+                reason = "exchange protective-order reconciliation failed"
+                if self.risk_engine is not None:
+                    self.risk_engine.trip_circuit_breaker(reason)
+                raise RiskDataUnavailableError(reason)
+
             orders = self.broker_adapter.get_orders() or []
 
             # Detect new fills/terminal states before the manager reconciles

@@ -7,7 +7,7 @@ name = "hg-trading-bot"
 version = "2.0.0"
 description = "HG Trading Bot: risk-controlled algorithmic trading with an AI-directed analyst committee on Binance USD-M Futures testnet (BTCUSDT)"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.14"
 authors = [
     { name = "grigah-coder" },
 ]
@@ -17,11 +17,8 @@ classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Financial and Insurance Industry",
     "Operating System :: Microsoft :: Windows",
-    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Office/Business :: Financial",
     "Topic :: Office/Business :: Financial :: Investment",
 ]
@@ -62,7 +59,7 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py314"
 src = ["src"]
 
 [tool.ruff.lint]
@@ -76,7 +73,7 @@ fixable = ["F", "I", "D"]
 "tests/**" = ["D"]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.14"
 ignore_missing_imports = true
 warn_redundant_casts = true
 warn_unused_ignores = false

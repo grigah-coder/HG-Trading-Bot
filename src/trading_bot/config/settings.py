@@ -15,6 +15,7 @@ import os
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from uuid import UUID
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -104,6 +105,8 @@ class Settings(BaseModel):
     supabase_enabled: bool = Field(default=False)
     supabase_url: str = Field(default="")
     supabase_service_key: str = Field(default="")
+    # Supabase Auth UUID allowed to read this bot's published rows via RLS.
+    supabase_owner_id: str = Field(default="")
     supabase_publish_state: bool = Field(default=True)
     supabase_publish_signals: bool = Field(default=True)
     supabase_publish_trades: bool = Field(default=True)
@@ -161,6 +164,14 @@ class Settings(BaseModel):
     donchian_atr_period: int = Field(default=14, ge=0)
     donchian_stop_atr_multiple: float = Field(default=2.0, gt=0)
     donchian_reward_risk: float = Field(default=3.0, gt=0)
+
+    # New entries require a directional, non-abnormal market regime.
+    # Exit signals are never suppressed by this filter.
+    regime_filter_enabled: bool = Field(default=True)
+    regime_lookback: int = Field(default=50, ge=20, le=500)
+    regime_min_efficiency: float = Field(default=0.28, ge=0, le=1)
+    regime_high_volatility_ratio: float = Field(default=2.5, gt=1)
+    regime_max_atr_pct: float = Field(default=0.05, gt=0, lt=1)
 
     # ------------------------------------------------------------------
     # Entry filters (new entries only; exits are never filtered)
@@ -326,6 +337,17 @@ class Settings(BaseModel):
             raise ValueError("STRATEGY must be 'ma_cross' or 'donchian'")
         return normalized
 
+    @field_validator("supabase_owner_id")
+    @classmethod
+    def _validate_supabase_owner_id(cls, value: str) -> str:
+        normalized = str(value or "").strip()
+        if not normalized:
+            return ""
+        try:
+            return str(UUID(normalized))
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise ValueError("SUPABASE_OWNER_ID must be a valid Auth user UUID") from exc
+
     @field_validator("bot_language")
     @classmethod
     def _validate_bot_language(cls, value: str) -> str:
@@ -343,6 +365,10 @@ class Settings(BaseModel):
         Binance must stay on the testnet. Real-money trading is never
         enabled by this repository.
         """
+        if self.supabase_enabled and not self.supabase_owner_id:
+            raise ValueError(
+                "SUPABASE_OWNER_ID is required when SUPABASE_ENABLED=true"
+            )
         if self.live_trading_enabled:
             raise ValueError(
                 "LIVE_TRADING_ENABLED is true; live trading is disabled by design"
@@ -409,6 +435,7 @@ class Settings(BaseModel):
             "enabled": self.supabase_enabled,
             "url": self.supabase_url,
             "service_key": self.supabase_service_key,
+            "owner_id": self.supabase_owner_id,
             "publish_state": self.supabase_publish_state,
             "publish_signals": self.supabase_publish_signals,
             "publish_trades": self.supabase_publish_trades,
@@ -478,6 +505,7 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         },
         supabase_url=os.getenv("SUPABASE_URL", "").strip(),
         supabase_service_key=os.getenv("SUPABASE_SERVICE_KEY", "").strip(),
+        supabase_owner_id=os.getenv("SUPABASE_OWNER_ID", "").strip(),
         supabase_publish_state=os.getenv("SUPABASE_PUBLISH_STATE", "true").strip().lower() in {
             "1", "true", "yes", "y", "on",
         },
@@ -517,6 +545,11 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
             os.getenv("DONCHIAN_STOP_ATR_MULTIPLE", "2.0")
         ),
         donchian_reward_risk=float(os.getenv("DONCHIAN_REWARD_RISK", "3.0")),
+        regime_filter_enabled=_env_bool("REGIME_FILTER_ENABLED", True),
+        regime_lookback=int(os.getenv("REGIME_LOOKBACK", "50")),
+        regime_min_efficiency=float(os.getenv("REGIME_MIN_EFFICIENCY", "0.28")),
+        regime_high_volatility_ratio=float(os.getenv("REGIME_HIGH_VOLATILITY_RATIO", "2.5")),
+        regime_max_atr_pct=float(os.getenv("REGIME_MAX_ATR_PCT", "0.05")),
         time_filter_enabled=os.getenv("TIME_FILTER_ENABLED", "true").strip().lower() in {
             "1", "true", "yes", "y", "on",
         },

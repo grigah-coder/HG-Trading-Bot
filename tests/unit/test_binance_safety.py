@@ -8,7 +8,7 @@ import pytest
 from trading_bot.broker.binance_adapter import BinanceBrokerAdapter
 from trading_bot.data.binance_provider import BinanceDataProvider
 from trading_bot.engine import TradingEngine
-from trading_bot.exceptions import RiskDataUnavailableError
+from trading_bot.exceptions import OrderRejectedError, RiskDataUnavailableError
 from trading_bot.risk.rules import check_account_tradable
 from trading_bot.state import AppState
 
@@ -36,7 +36,7 @@ class Client:
 
 
 def adapter(client):
-    return BinanceBrokerAdapter(api_key="test", secret="test", testnet=True, symbol="XAUUSDT", client=client)
+    return BinanceBrokerAdapter(api_key="test", secret="test", testnet=True, symbol="BTCUSDT", client=client)
 
 
 def test_broker_unavailable_is_not_an_empty_portfolio():
@@ -86,8 +86,10 @@ def test_tick_size_precision_and_unknown_contract_fail_closed():
 
 def test_invalid_order_quantity_never_reaches_exchange():
     broker = adapter(Client())
-    assert broker.submit_order({"side": "buy", "quantity": float("nan")}) is None
-    assert broker.submit_order({"side": "invalid", "quantity": 1}) is None
+    with pytest.raises(OrderRejectedError):
+        broker.submit_order({"side": "buy", "quantity": float("nan")})
+    with pytest.raises(OrderRejectedError):
+        broker.submit_order({"side": "invalid", "quantity": 1})
 
 
 def test_engine_preserves_unknown_portfolio_and_does_not_prune():
@@ -199,17 +201,21 @@ def test_missing_quantity_and_hedge_mode_are_not_reported_as_flat():
 def test_entries_fail_closed_but_reduce_only_exit_remains_available():
     from trading_bot.order.manager import OrderManager
     class CloseClient(Client):
-        def create_order(self, symbol, kind, side, qty, params=None):
+        def create_order(self, symbol, kind, side, qty, price=None, params=None):
             self.order_call = (symbol, kind, side, qty, params)
+            self.positions = []
             return {"id": "close-1", "symbol": symbol, "side": side, "amount": qty, "status": "closed"}
+        def fapiPrivateGetOpenAlgoOrders(self, params):  # noqa: N802
+            return []
     client = CloseClient()
     client.positions = [{"symbol": "BTC/USDT:USDT", "side": "short", "contracts": 0.5,
                          "entryPrice": 100, "markPrice": 90, "unrealizedPnl": 5}]
     broker = adapter(client)
-    assert broker.submit_order({"symbol": "BTCUSDT", "side": "buy", "quantity": 1, "stop_price": 90}) is None
+    with pytest.raises(OrderRejectedError, match="SL and TP"):
+        broker.submit_order({"symbol": "BTCUSDT", "side": "buy", "quantity": 1, "stop_price": 90})
     manager = OrderManager(broker_adapter=broker)
     assert manager.submit({"order_id": "test-entry", "symbol": "BTCUSDT", "side": "buy", "quantity": 1}) is None
-    assert "protected order routing" in manager.submission_failure("test-entry")
+    assert "SL and TP" in manager.submission_failure("test-entry")
     position = broker.get_positions()[0]
     assert broker.close_position_ticket(position["ticket"])["order_id"] == "close-1"
-    assert client.order_call == ("BTCUSDT", "market", "buy", 0.5, {"reduceOnly": True})
+    assert client.order_call == ("BTCUSDT", "market", "buy", 0.5, {"reduceOnly": True, "newOrderRespType": "RESULT"})

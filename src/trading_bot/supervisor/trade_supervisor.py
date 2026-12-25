@@ -20,11 +20,11 @@ stop orders and cannot guarantee an exit.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import json
 import math
 import os
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -213,6 +213,15 @@ class TradeSupervisor:
                 self._save_state()
             except (TypeError, ValueError):
                 pass
+
+    def protective_stop_levels(self) -> Dict[str, float]:
+        """Return current supervisor stops for exchange-side synchronization."""
+        return {
+            symbol: float(position.current_stop)
+            for symbol, position in self._positions.items()
+            if math.isfinite(float(position.current_stop))
+            and float(position.current_stop) > 0
+        }
 
     # ------------------------------------------------------------------
     # Main pass

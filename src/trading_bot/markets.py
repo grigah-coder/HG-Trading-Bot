@@ -27,8 +27,8 @@ MARKET_ROUTES = {
         asset_class="crypto_perpetual",
         venue="Binance USD-M Futures testnet",
         execution_ready=True,
-        note="Supported by the current Binance demo adapter; entries remain "
-        "blocked until exchange-side protective order routing is implemented.",
+        note="Supported by the Binance USD-M Futures testnet adapter with exchange-side "
+        "reduce-only SL/TP conditional orders and runtime verification.",
     ),
     "EURUSD": MarketRoute(
         symbol="EURUSD",

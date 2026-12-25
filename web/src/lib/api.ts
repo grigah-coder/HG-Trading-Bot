@@ -38,7 +38,9 @@ function mapSupabaseTrade(row: Record<string, unknown>): Trade | null {
     exitPrice: null,
     realizedPnl: realized !== null && Number.isFinite(realized) ? realized : 0,
     openedAt: createdAt,
-    closedAt: realized !== null && Number.isFinite(realized) ? createdAt : null,
+    // A Binance income event is not a paired entry/exit trade.
+    closedAt: null,
+    reason: String(row.reason ?? ''),
     verified: true,
   };
 }
@@ -67,11 +69,35 @@ function inWindow(dateIso: string, window: TimeWindow): boolean {
 }
 
 export function computeKpis(trades: Trade[]): TradeKpis {
-  const closed = trades.filter((trade) => trade.closedAt !== null);
+  const verifiedRows = trades.filter((trade) => trade.verified);
+  const closedDemoTrades = trades.filter((trade) =>
+    !trade.verified
+    && trade.closedAt !== null
+    && trade.exitPrice !== null
+    && trade.side !== null
+    && trade.lots > 0
+  );
+  const pnlEventTypes = new Set([
+    'REALIZED_PNL',
+    'COMMISSION',
+    'FUNDING_FEE',
+    'SPECIAL_FUNDING_FEE',
+    'INSURANCE_CLEAR',
+    'DELIVERED_SETTELMENT',
+    'COMMISSION_REBATE',
+  ]);
+  const netPnl = verifiedRows.length
+    ? verifiedRows
+      .filter((trade) => pnlEventTypes.has(String(trade.reason ?? '').toUpperCase()))
+      .reduce((sum, trade) => sum + trade.realizedPnl, 0)
+    : closedDemoTrades.reduce((sum, trade) => sum + trade.realizedPnl, 0);
   return {
-    netPnl: closed.reduce((sum, trade) => sum + trade.realizedPnl, 0),
-    winRate: closed.length && closed.every((trade) => !trade.verified) ? (closed.filter((trade) => trade.realizedPnl > 0).length / closed.length) * 100 : null,
-    tradeCount: closed.length,
+    netPnl,
+    winRate: verifiedRows.length || !closedDemoTrades.length
+      ? null
+      : (closedDemoTrades.filter((trade) => trade.realizedPnl > 0).length / closedDemoTrades.length) * 100,
+    // For live data this is the number of income records, not completed trades.
+    tradeCount: trades.length,
   };
 }
 
