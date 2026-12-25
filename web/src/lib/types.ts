@@ -70,7 +70,7 @@ export interface Trade {
   verified: boolean;
 }
 
-/** Derived KPI aggregates over a (asset, window) slice of trades. */
+/** Derived KPI aggregates over displayed records. Income events are not necessarily completed trades. */
 export interface TradeKpis {
   netPnl: number;
   /** Demo-only percentage; live income rows cannot establish a trade win rate. */
