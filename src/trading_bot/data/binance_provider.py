@@ -171,7 +171,7 @@ class BinanceDataProvider:
                 interval_ms = int(interval_seconds * 1000)
                 cursor = int((now.timestamp() * 1000) - (count + 1) * interval_ms)
                 raw = []
-                page_limit = 1500
+                page_limit = 1000  # Binance USD-M Futures klines cap each request at 1,000 bars
                 max_pages = min(1000, (count + page_limit - 1) // page_limit + 3)
                 for _ in range(max_pages):
                     page = client.fetch_ohlcv(
@@ -189,6 +189,10 @@ class BinanceDataProvider:
                         break
                     cursor = next_cursor
                     if len(page) < page_limit:
+                        # A short page can mean the requested range reached the
+                        # exchange's latest available candle. Do not assume a
+                        # full requested history was retrieved; caller reports
+                        # any shortfall against the requested count.
                         break
         except Exception as exc:  # noqa: BLE001 - data failures degrade to None
             logger.warning("Binance fetch_ohlcv failed: %s", exc)
