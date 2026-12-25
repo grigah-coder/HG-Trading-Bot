@@ -130,7 +130,7 @@ class BinanceDataProvider:
             return exchange_id
         raise ValueError(
             f"{exchange_id} is not listed on the configured Binance "
-            f"{'Demo' if self.testnet else 'live'} market endpoint"
+            f"Demo market endpoint"
         )
 
     # ------------------------------------------------------------------
