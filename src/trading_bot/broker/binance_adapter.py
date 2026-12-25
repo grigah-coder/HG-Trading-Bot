@@ -357,20 +357,35 @@ class BinanceBrokerAdapter:
         targets = [o for o in active if self._algo_type(o) == "TAKE_PROFIT_MARKET"]
         if len(stops) != 1 or len(targets) != 1:
             return False
+        entry = float(position.get("entry_price") or 0)
+        if entry <= 0:
+            return False
         for order in (stops[0], targets[0]):
             try:
                 order_qty = float(order.get("quantity") or 0)
-            except (TypeError, ValueError):
+                trigger = float(order.get("triggerPrice") or 0)
+            except (TypeError, ValueError, OverflowError):
                 return False
             reduce_only = order.get("reduceOnly")
             if (
                 str(order.get("side") or "").upper() != side
                 or not math.isclose(order_qty, qty, rel_tol=1e-8, abs_tol=1e-10)
-                or reduce_only is not True
-                and str(reduce_only).lower() != "true"
+                or not math.isfinite(trigger) or trigger <= 0
+                or str(order.get("algoType") or "").upper() != "CONDITIONAL"
+                or str(order.get("workingType") or "").upper() != "MARK_PRICE"
+                or str(order.get("positionSide") or "").upper() != "BOTH"
+                or str(order.get("closePosition")).lower() == "true"
+                or (
+                    reduce_only is not True
+                    and str(reduce_only).lower() != "true"
+                )
             ):
                 return False
-        return True
+        stop_trigger = float(stops[0]["triggerPrice"])
+        target_trigger = float(targets[0]["triggerPrice"])
+        if str(position.get("side")).lower() == "long":
+            return stop_trigger < entry < target_trigger
+        return target_trigger < entry < stop_trigger
 
     def _emergency_close_position(self, position: Dict[str, Any]) -> bool:
         """Try to flatten a position when exchange-side protection is uncertain."""
