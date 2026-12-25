@@ -27,7 +27,9 @@ class PaginatedOHLCVClient:
             row for row in self.rows
             if since is None or int(row[0]) >= since
         ]
-        return eligible[:limit]
+        # CCXT's no-since form returns the newest candles; since pagination
+        # returns candles forward from the requested timestamp.
+        return eligible[-limit:] if since is None else eligible[:limit]
 
 
 def test_historical_bars_paginates_beyond_binance_page_limit() -> None:
