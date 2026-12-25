@@ -440,7 +440,7 @@ class BacktestEngine:
                     continue
                 exit_price, reason = fill
                 cash = self._close_position(
-                    result, positions, symbol, exit_price, i, bar, cash,
+                    result, positions, symbol, exit_price, i, current_bar, cash,
                     reason=reason,
                 )
                 self._record_daily_loss(
@@ -516,7 +516,7 @@ class BacktestEngine:
                 base, "sell" if pos["side"] == "buy" else "buy",
             )
             cash = self._close_position(
-                result, positions, symbol, exit_price, max_len - 1, bar, cash,
+                result, positions, symbol, exit_price, max_len - 1, final_bar, cash,
                 reason="end_of_data",
             )
             self._record_daily_loss(
