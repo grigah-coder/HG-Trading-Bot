@@ -24,6 +24,11 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
+def default_env_file() -> Path:
+    """Return the repo-root ``.env`` path used by :func:`load_settings`."""
+    return _REPO_ROOT / ".env"
+
+
 class TradingMode(str, Enum):
     """Operating mode (paper only; live is rejected by validation)."""
 

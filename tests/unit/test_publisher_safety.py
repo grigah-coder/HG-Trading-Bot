@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from trading_bot.api.publisher import StatePublisher
+from trading_bot.api.publisher import HotReloadStatePublisher, StatePublisher
 from trading_bot.api.server import _StateRequestHandler
 from trading_bot.committee.decision import Decision, DecisionAction
 from trading_bot.state import AppState
@@ -105,6 +105,89 @@ def test_publisher_includes_only_bounded_valid_chart_candles():
     assert market["timeframe"] == "5 minutes"
     assert len(market["symbols"]["BTCUSDT"]) == 99
     assert all(candle["high"] >= candle["close"] for candle in market["symbols"]["BTCUSDT"])
+
+
+def test_new_secret_key_uses_apikey_header_without_bearer():
+    # sb_secret_ keys are not JWTs; a Bearer header makes PostgREST reject
+    # every write while trading continues (the "old data" symptom).
+    headers = StatePublisher(
+        url="https://example.test", service_key="sb_secret_abc",
+        owner_id="11111111-1111-4111-8111-111111111111",
+    )._headers()
+    assert headers["apikey"] == "sb_secret_abc"
+    assert "Authorization" not in headers
+
+
+def test_legacy_jwt_key_keeps_bearer_authorization():
+    headers = StatePublisher(
+        url="https://example.test", service_key="aaa.bbb.ccc",
+        owner_id="11111111-1111-4111-8111-111111111111",
+    )._headers()
+    assert headers["Authorization"] == "Bearer aaa.bbb.ccc"
+
+
+def test_url_with_rest_v1_suffix_is_normalized():
+    http = Http()
+    pub = StatePublisher(
+        url="https://example.test/rest/v1/", service_key="sb_secret_abc",
+        owner_id="11111111-1111-4111-8111-111111111111", client=http,
+    )
+    assert pub.publish(make_engine([])) is True
+    assert http.posts[0][0].startswith("https://example.test/rest/v1/bot_state?")
+
+
+def test_broker_dropout_publishes_last_good_marked_stale():
+    http = Http()
+    pub = publisher(http)
+    engine = make_engine([])
+    assert pub.publish(engine) is True
+    engine.broker_adapter.get_positions = lambda: None
+    assert pub.publish(engine) is True
+    stale_row = http.posts[-1][1]["json"][0]
+    assert stale_row["data_stale"] is True
+
+
+def test_hot_reload_picks_up_env_fix_without_restart(tmp_path):
+    http = Http()
+    env_file = tmp_path / ".env"
+    env_file.write_text("SUPABASE_ENABLED=false\n")
+    pub = HotReloadStatePublisher(env_file, client=http, check_interval_seconds=0)
+    assert not pub.configured
+    assert pub.publish(make_engine([])) is False
+    assert not http.posts
+    env_file.write_text(
+        "SUPABASE_ENABLED=true\n"
+        "SUPABASE_URL=https://example.test/rest/v1\n"
+        "SUPABASE_SERVICE_KEY=sb_secret_xyz\n"
+        "SUPABASE_OWNER_ID=11111111-1111-4111-8111-111111111111\n"
+    )
+    assert pub.publish(make_engine([])) is True
+    assert pub.configured
+    url, request = http.posts[0]
+    assert url.startswith("https://example.test/rest/v1/bot_state?")
+    assert request["headers"]["apikey"] == "sb_secret_xyz"
+    assert "Authorization" not in request["headers"]
+    # Disabling in .env stops publishing again, still without a restart.
+    env_file.write_text("SUPABASE_ENABLED=false\n# trailing comment changes size\n")
+    posts_before = len(http.posts)
+    assert pub.publish(make_engine([])) is False
+    assert not pub.configured
+    assert len(http.posts) == posts_before
+
+
+def test_hot_reload_invalid_owner_stays_disabled_without_raising(tmp_path):
+    http = Http()
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "SUPABASE_ENABLED=true\n"
+        "SUPABASE_URL=https://example.test\n"
+        "SUPABASE_SERVICE_KEY=sb_secret_xyz\n"
+        "SUPABASE_OWNER_ID=not-a-uuid\n"
+    )
+    pub = HotReloadStatePublisher(env_file, client=http, check_interval_seconds=0)
+    assert pub.publish(make_engine([])) is False
+    assert not pub.configured
+    assert not http.posts
 
 
 def test_income_publication_uses_stable_id_and_event_time():

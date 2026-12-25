@@ -161,10 +161,13 @@ export interface BotState {
 }
 
 const TIMEFRAMES: Record<string, ChartInterval> = {
+  // The bot runs on 1m by default (.env.example INDICATOR_TIMEFRAME=1m);
+  // without this its published candles were dropped as "old data".
+  '1m': '1m', '1min': '1m', '1 minute': '1m',
   '5m': '5m', '5 minutes': '5m', '15m': '15m', '15 minutes': '15m',
   '1h': '1h', '1 hour': '1h', '4h': '4h', '4 hours': '4h', '1d': '1d', '1 day': '1d',
 };
-const INTERVAL_MS: Record<ChartInterval, number> = { '5m': 300_000, '15m': 900_000, '1h': 3_600_000, '4h': 14_400_000, '1d': 86_400_000 };
+const INTERVAL_MS: Record<ChartInterval, number> = { '1m': 60_000, '5m': 300_000, '15m': 900_000, '1h': 3_600_000, '4h': 14_400_000, '1d': 86_400_000 };
 function object(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
