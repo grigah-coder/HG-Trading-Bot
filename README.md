@@ -133,7 +133,7 @@ HG-Trading-Bot/
 
 ## Requirements
 
-* **Python 3.10+** (64-bit).
+* **Python 3.14** (64-bit, Windows).
 * A **Binance USD-M Futures testnet** account — create a key pair at
   <https://testnet.binancefuture.com>. No terminal needed; runs on any OS.
 * Optional: a **Gemini** free API key from
@@ -184,7 +184,7 @@ design** — the validator rejects `LIVE_TRADING_ENABLED=true`,
 | `BROKER` | `binance` | Always `binance` (MetaTrader5/Alpaca removed) |
 | `BINANCE_API_KEY` / `BINANCE_API_SECRET` | — | Binance **testnet** key pair |
 | `BINANCE_TESTNET` | `true` | Must stay `true` (mainnet refused) |
-| `BINANCE_SYMBOL` | `XAUUSDT` | Gold against USDT |
+| `BINANCE_SYMBOL` | `BTCUSDT` | Bitcoin against USDT |
 | `BINANCE_FUTURES` | `true` | USD-M Futures (spot testnet if `false`) |
 
 ### Phase A — Analyst committee + Gemini
@@ -451,7 +451,7 @@ mypy src
 
 The tests run on any system — the Binance adapter is driven by a fake ccxt
 client in the tests, so no real account or network is required. CI enforces
-`pytest`, `ruff` and `mypy` on Python 3.10/3.12, Linux + Windows.
+`pytest`, `ruff` and `mypy` on Windows with Python 3.14.
 
 ## Research harness
 
