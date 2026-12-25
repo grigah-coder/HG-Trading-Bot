@@ -39,6 +39,12 @@ def test_binance_mainnet_trading_is_rejected():
         Settings(binance_testnet=False)
 
 
+def test_supervisor_state_file_default_and_env(monkeypatch):
+    assert Settings().supervisor_state_file == "logs/supervisor_state.json"
+    monkeypatch.setenv("SUPERVISOR_STATE_FILE", "state/supervisor.json")
+    assert load_settings().supervisor_state_file == "state/supervisor.json"
+
+
 def test_binance_defaults():
     settings = Settings()
     assert settings.binance_api_key == ""
