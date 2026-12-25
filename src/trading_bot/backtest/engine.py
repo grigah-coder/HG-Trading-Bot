@@ -35,7 +35,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
-from trading_bot.backtest.metrics import summary_metrics
+from trading_bot.backtest.metrics import (
+    daily_performance_metrics,
+    streak_metrics,
+    summary_metrics,
+)
 from trading_bot.config.settings import Settings
 from trading_bot.data.events import is_entry_session_open
 from trading_bot.instrument import UNIT_INSTRUMENT, InstrumentSpec
@@ -216,6 +220,14 @@ class BacktestTrade:
     entry_commission: float = 0.0
     exit_commission: float = 0.0
     swap_pl: float = 0.0
+    # ISO timestamps of the entry and exit bars, for daily aggregation.
+    entry_time: str = ""
+    exit_time: str = ""
+    # Market regime at entry (state + direction), for per-regime attribution.
+    regime_state: str = ""
+    regime_direction: str = ""
+    # Signal-quality score at entry (None when not scored), for attribution.
+    quality_score: Optional[float] = None
 
     @property
     def pnl(self) -> float:
@@ -243,6 +255,11 @@ class BacktestTrade:
             "entry_commission": self.entry_commission,
             "exit_commission": self.exit_commission,
             "swap_pl": self.swap_pl,
+            "entry_time": self.entry_time,
+            "exit_time": self.exit_time,
+            "regime_state": self.regime_state,
+            "regime_direction": self.regime_direction,
+            "quality_score": self.quality_score,
         }
 
 
@@ -259,6 +276,9 @@ class BacktestResult:
     signals_ignored: int = 0  # sells while flat (long-only) / already positioned
     orders_submitted: int = 0
     orders_filled: int = 0
+    # Entries the daily performance rules refused (profit target reached,
+    # trade cap, consecutive-loss cooldown) — a subset of signals_rejected.
+    entries_blocked_by_daily_rules: int = 0
     periods_per_year: float = _TRADING_DAYS_PER_YEAR
     metrics: Dict[str, float] = field(default_factory=dict)
     total_bars: int = 0
@@ -550,11 +570,16 @@ class BacktestEngine:
 
         result.equity_curve = equity_curve
         result.trades = [t for t in result.trades]
+        trade_dicts = [t.to_dict() for t in result.trades]
         result.metrics = summary_metrics(
             [e["equity"] for e in equity_curve],
-            [t.to_dict() for t in result.trades],
+            trade_dicts,
             periods_per_year,
         )
+        # Daily consistency and streaks: the headline KPIs for a system
+        # judged on daily net P&L rather than trade count.
+        result.metrics.update(daily_performance_metrics(trade_dicts))
+        result.metrics.update(streak_metrics(trade_dicts))
         return result
 
     # ------------------------------------------------------------------
@@ -627,6 +652,11 @@ class BacktestEngine:
                     "decision": decision, "signal": signal,
                 }]
             result.signals_rejected += 1
+            if any(
+                rule.get("name") == "daily_performance" and not rule.get("passed")
+                for rule in decision.get("rules") or ()
+            ):
+                result.entries_blocked_by_daily_rules += 1
             if pos is not None:
                 # Rejected flip: the exit still happens (no approval needed
                 # to close), mirroring the live engine.
@@ -691,6 +721,8 @@ class BacktestEngine:
 
         decision = action.get("decision") or {}
         signal = action.get("signal") or {}
+        metadata = signal.get("metadata") or {}
+        regime = metadata.get("regime") or {}
         qty = float(decision.get("qty") or signal.get("quantity") or 0)
         if qty <= 0:
             return cash
@@ -711,6 +743,14 @@ class BacktestEngine:
                 return cash
         result.orders_submitted += 1
         result.orders_filled += 1
+        # Daily performance: count the filled entry toward today's trade
+        # cap (simulated time keeps the day rollover in sync).
+        note_entry = getattr(self._active_risk, "note_entry", None)
+        if callable(note_entry):
+            try:
+                note_entry(when=parse_bar_time(bar.get("timestamp")))
+            except Exception:  # noqa: BLE001
+                pass
         positions[symbol] = {
             "symbol": symbol,
             "side": signal_dir,
@@ -729,6 +769,13 @@ class BacktestEngine:
             "swap_rollover_weekday": self._rollover_weekday(spec),
             "commission_per_lot": spec.commission_per_lot,
             "commission_per_fill": float(getattr(spec, "commission_per_fill", 0.0) or 0.0),
+            "regime_state": str(regime.get("state") or ""),
+            "regime_direction": str(regime.get("direction") or ""),
+            "quality_score": (
+                float(metadata["quality_score"])
+                if isinstance(metadata.get("quality_score"), (int, float))
+                else None
+            ),
         }
         if signal_dir == "buy":
             cash -= notional + entry_commission
@@ -815,13 +862,17 @@ class BacktestEngine:
         current: Dict[str, Dict[str, Any]],
         bar: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Feed the just-closed trade's loss (if any) to the risk engine."""
-        recorder = getattr(risk_engine, "record_loss", None)
-        if not callable(recorder) or not result.trades:
+        """Feed the just-closed trade's result to the risk engine.
+
+        Profits **and** losses are recorded on simulated time when the
+        engine supports ``record_trade_result`` (daily performance state:
+        profit target, trade streaks); losses also use the daily loss
+        budget there, exactly as ``record_loss`` did. Engines that only
+        implement ``record_loss`` keep receiving losses only.
+        """
+        if not result.trades:
             return
         trade = result.trades[-1]
-        if trade.realised_pl >= 0:
-            return
         equity = cash + self._position_value(positions, current)
         when = parse_bar_time((bar or {}).get("timestamp")) if bar else None
         if when is None and trade.exit_bar:
@@ -830,11 +881,29 @@ class BacktestEngine:
             f"bt:{trade.symbol}:{trade.entry_index}:{trade.exit_index}:"
             f"{len(result.trades)}"
         )
+        result_recorder = getattr(risk_engine, "record_trade_result", None)
+        if callable(result_recorder):
+            try:
+                try:
+                    result_recorder(
+                        trade.realised_pl, when=when, ref=ref, equity=equity,
+                    )
+                except TypeError:
+                    # Older signature without ``equity``.
+                    result_recorder(trade.realised_pl, when=when, ref=ref)
+            except Exception:  # noqa: BLE001
+                # The engine refused the result; never retry it through the
+                # loss path (that would count it twice).
+                pass
+            return
+        loss_recorder = getattr(risk_engine, "record_loss", None)
+        if not callable(loss_recorder) or trade.realised_pl >= 0:
+            return
         try:
-            recorder(-trade.realised_pl, when=when, ref=ref, equity=equity)
+            loss_recorder(-trade.realised_pl, when=when, ref=ref, equity=equity)
         except TypeError:
             try:
-                recorder(-trade.realised_pl, when=when, ref=ref)
+                loss_recorder(-trade.realised_pl, when=when, ref=ref)
             except Exception:  # noqa: BLE001
                 pass
         except Exception:  # noqa: BLE001
@@ -1022,6 +1091,15 @@ class BacktestEngine:
                 entry_commission=entry_commission,
                 exit_commission=exit_commission,
                 swap_pl=swap_pl,
+                entry_time=str(pos.get("entry_time") or ""),
+                exit_time=str(bar.get("timestamp") or "") if bar else "",
+                regime_state=str(pos.get("regime_state") or ""),
+                regime_direction=str(pos.get("regime_direction") or ""),
+                quality_score=(
+                    float(pos["quality_score"])
+                    if pos.get("quality_score") is not None
+                    else None
+                ),
             )
         )
         result.orders_filled += 1

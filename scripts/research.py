@@ -43,7 +43,12 @@ from trading_bot.backtest.engine import (  # noqa: E402
     parse_bar_time,
     periods_per_year_for_timeframe,
 )
-from trading_bot.backtest.metrics import summary_metrics  # noqa: E402
+from trading_bot.backtest.metrics import (  # noqa: E402
+    by_exit_reason_metrics,
+    by_quality_bucket_metrics,
+    by_regime_metrics,
+    summary_metrics,
+)
 from trading_bot.config.settings import Settings  # noqa: E402
 from trading_bot.data.events import UsdEventCalendar  # noqa: E402
 from trading_bot.instrument import InstrumentSpec  # noqa: E402
@@ -181,6 +186,21 @@ def _report(
         "signals_generated": result.signals_generated,
         "signals_rejected": result.signals_rejected,
         "entries_blocked_by_filter": result.entries_blocked_by_filter,
+        "entries_blocked_by_daily_rules": result.entries_blocked_by_daily_rules,
+        "daily": {
+            key: result.metrics.get(key, 0.0)
+            for key in (
+                "daily_days", "daily_profitable_days", "daily_losing_days",
+                "daily_flat_days", "daily_profitable_day_pct",
+                "daily_losing_day_pct", "daily_avg_pnl", "daily_best_pnl",
+                "daily_worst_pnl", "daily_max_loss", "daily_trades_per_day",
+                "max_consecutive_wins", "max_consecutive_losses",
+                "current_streak",
+            )
+        },
+        "by_regime": by_regime_metrics(trades),
+        "by_exit_reason": by_exit_reason_metrics(trades),
+        "by_quality_bucket": by_quality_bucket_metrics(trades),
         "buy_and_hold": {
             "net_return": bh_metrics.get("total_return", 0.0),
             "max_drawdown": bh_metrics.get("max_drawdown", 0.0),
@@ -228,6 +248,7 @@ def run_once(
     donchian_atr_period: int = 14,
     donchian_stop_atr_multiple: float = 2.0,
     donchian_reward_risk: float = 3.0,
+    min_signal_quality: float = 0.0,
 ) -> Dict[str, Any]:
     """Run one backtest on ``bars`` and return the report dict."""
     if not bars:
@@ -246,6 +267,8 @@ def run_once(
         regime_min_efficiency=regime_min_efficiency,
         regime_high_volatility_ratio=regime_high_volatility_ratio,
         regime_max_atr_pct=regime_max_atr_pct,
+        signal_quality_filter_enabled=min_signal_quality > 0,
+        min_signal_quality=min_signal_quality,
     )
     # Buy-and-hold enters once, at the first price.
     first_close = float(bars[0]["close"])
@@ -323,6 +346,10 @@ def run_once(
         "high_volatility_ratio": settings.regime_high_volatility_ratio,
         "max_atr_pct": settings.regime_max_atr_pct,
     }
+    report["signal_quality_filter"] = {
+        "enabled": settings.signal_quality_filter_enabled,
+        "min_score": settings.min_signal_quality,
+    }
     report["trades"] = [t.to_dict() for t in result.trades]
     if not result.trades and result.signals_rejected:
         report["warning"] = (
@@ -358,6 +385,13 @@ def _parse_args(argv=None) -> argparse.Namespace:
     )
     parser.add_argument("--regime-lookback", type=int, default=50)
     parser.add_argument("--regime-min-efficiency", type=float, default=0.28)
+    parser.add_argument(
+        "--min-quality", type=float, default=0.0,
+        help=(
+            "Minimum signal-quality score for new entries (0 disables the "
+            "filter; scores are always recorded in trades/by_quality_bucket)"
+        ),
+    )
     parser.add_argument("--regime-high-volatility-ratio", type=float, default=2.5)
     parser.add_argument("--regime-max-atr-pct", type=float, default=0.05)
     parser.add_argument("--baseline", action="store_true",
@@ -475,6 +509,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         donchian_atr_period=args.donchian_atr_period,
         donchian_stop_atr_multiple=args.donchian_stop_atr_multiple,
         donchian_reward_risk=args.donchian_reward_risk,
+        min_signal_quality=args.min_quality,
     )
 
     def _run(slice_bars_, fast, slow, label, warmup_bars_=None):

@@ -173,6 +173,17 @@ class Settings(BaseModel):
     regime_high_volatility_ratio: float = Field(default=2.5, gt=1)
     regime_max_atr_pct: float = Field(default=0.05, gt=0, lt=1)
 
+    # Signal quality (strategy/quality.py): a deterministic [0, 1] score of
+    # the independent evidence behind a crossover (EMA alignment + slope,
+    # ADX/DI agreement, RSI momentum band, ATR sanity). The score is always
+    # recorded on signal metadata for research; the *entry filter* is off by
+    # default — enable it only after out-of-sample validation (research
+    # harness --min-quality). MIN_SIGNAL_QUALITY of 0 disables the filter
+    # even when enabled, and entries lacking enough history to score are
+    # treated as low-quality (blocked) while the filter is active.
+    signal_quality_filter_enabled: bool = Field(default=False)
+    min_signal_quality: float = Field(default=0.0, ge=0, le=1)
+
     # ------------------------------------------------------------------
     # Entry filters (new entries only; exits are never filtered)
     # ------------------------------------------------------------------
@@ -235,6 +246,25 @@ class Settings(BaseModel):
     daily_loss_limit_enabled: bool = Field(default=True)
     daily_loss_limit_usd: float = Field(default=250.0, ge=0)
     daily_loss_limit_pct: float = Field(default=0.0025, ge=0, le=1)
+
+    # ------------------------------------------------------------------
+    # Daily performance management (entry-only restrictions; exits are
+    # never blocked). Reaching the profit target stops new entries for the
+    # rest of the market day while existing positions keep being managed.
+    # Both target forms can be set; the lower one binds. A value of 0
+    # disables that form; the whole target is off unless
+    # daily_profit_target_enabled is true. max_trades_per_day /
+    # max_consecutive_losses of 0 disable those rules. The cooldown is a
+    # time-based pause after the consecutive-loss limit is hit; 0 minutes
+    # pauses entries until the next market day. Position size is never
+    # increased after losses (no martingale / recovery sizing).
+    # ------------------------------------------------------------------
+    daily_profit_target_enabled: bool = Field(default=False)
+    daily_profit_target_usd: float = Field(default=0.0, ge=0)
+    daily_profit_target_pct: float = Field(default=0.0, ge=0, le=1)
+    max_trades_per_day: int = Field(default=0, ge=0)
+    max_consecutive_losses: int = Field(default=0, ge=0)
+    consecutive_loss_cooldown_minutes: int = Field(default=60, ge=0)
 
     # ------------------------------------------------------------------
     # Phase B: Trade Supervisor (active exit management)
@@ -550,6 +580,10 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         regime_min_efficiency=float(os.getenv("REGIME_MIN_EFFICIENCY", "0.28")),
         regime_high_volatility_ratio=float(os.getenv("REGIME_HIGH_VOLATILITY_RATIO", "2.5")),
         regime_max_atr_pct=float(os.getenv("REGIME_MAX_ATR_PCT", "0.05")),
+        signal_quality_filter_enabled=_env_bool(
+            "SIGNAL_QUALITY_FILTER_ENABLED", False
+        ),
+        min_signal_quality=float(os.getenv("MIN_SIGNAL_QUALITY", "0")),
         time_filter_enabled=os.getenv("TIME_FILTER_ENABLED", "true").strip().lower() in {
             "1", "true", "yes", "y", "on",
         },
@@ -592,6 +626,14 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         },
         daily_loss_limit_usd=float(os.getenv("DAILY_LOSS_LIMIT_USD", "250")),
         daily_loss_limit_pct=float(os.getenv("DAILY_LOSS_LIMIT_PCT", "0.0025")),
+        daily_profit_target_enabled=_env_bool("DAILY_PROFIT_TARGET_ENABLED", False),
+        daily_profit_target_usd=float(os.getenv("DAILY_PROFIT_TARGET_USD", "0")),
+        daily_profit_target_pct=float(os.getenv("DAILY_PROFIT_TARGET_PCT", "0")),
+        max_trades_per_day=int(os.getenv("MAX_TRADES_PER_DAY", "0")),
+        max_consecutive_losses=int(os.getenv("MAX_CONSECUTIVE_LOSSES", "0")),
+        consecutive_loss_cooldown_minutes=int(
+            os.getenv("CONSECUTIVE_LOSS_COOLDOWN_MINUTES", "60")
+        ),
         supervisor_enabled=os.getenv("SUPERVISOR_ENABLED", "true").strip().lower() in {
             "1", "true", "yes", "y", "on",
         },

@@ -108,6 +108,13 @@ class RiskEngine(Protocol):
         self, usd: float, *, when: Any = None, ref: Any = None,
         equity: Any = None,
     ) -> None: ...
+    def record_trade_result(
+        self, pnl: float, *, when: Any = None, ref: Any = None,
+        equity: Any = None,
+    ) -> None: ...
+    def note_entry(
+        self, *, when: Any = None, ref: Any = None,
+    ) -> None: ...
 
 
 @runtime_checkable
@@ -697,6 +704,21 @@ class TradingEngine:
                 )
                 summary["orders"] += 1
                 self.state.increment("orders_submitted")
+                # Daily performance: an accepted entry submission counts
+                # toward today's trade cap. Over-counting (an accepted order
+                # that never fills) blocks entries early, which is the safe
+                # direction; exits are never affected.
+                note_entry = getattr(self.risk_engine, "note_entry", None)
+                if callable(note_entry):
+                    try:
+                        note_entry(
+                            ref=str(
+                                submitted.get("order_id")
+                                or order.get("order_id") or "",
+                            ),
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("note_entry failed: %s", exc)
                 if self.database is not None:
                     try:
                         self.database.save_order(submitted)
@@ -1960,7 +1982,29 @@ class TradingEngine:
         if deal.get("record_type") == "income":
             # Binance income records carry no fill price, side or true
             # position id; do not invent a trade or a TRADE OPENED alert.
-            if deal["net"] < 0 and self.risk_engine is not None:
+            # REALIZED_PNL is a closed trade's realized result (either
+            # sign): it updates the daily performance state (today's net
+            # P&L and the consecutive-loss streak); negative results also
+            # keep flowing through record_loss for the daily loss limit.
+            if (
+                str(deal.get("income_type") or "").upper() == "REALIZED_PNL"
+                and self.risk_engine is not None
+                and callable(getattr(self.risk_engine, "record_trade_result", None))
+            ):
+                try:
+                    self.risk_engine.record_trade_result(
+                        deal["net"], when=deal["time"], ref=deal["deal_id"],
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    summary["errors"].append(f"trade result recording failed: {exc}")
+                    logger.warning(
+                        "Could not record trade result %s: %s",
+                        deal["deal_id"], exc,
+                    )
+            elif deal["net"] < 0 and self.risk_engine is not None:
+                # Fees, funding and other debits conservatively count
+                # against the daily loss budget, but are not trade results:
+                # they never set the streak or the profit target.
                 self.risk_engine.record_loss(
                     -deal["net"], when=deal["time"], ref=deal["deal_id"],
                 )
@@ -2015,8 +2059,31 @@ class TradingEngine:
                 deal_time.isoformat() if isinstance(deal_time, datetime) else ""
             )
             self._persist_notified_deals()
-        # An entry deal can also cost money (commission).
-        if deal["net"] < 0 and self.risk_engine is not None:
+        # An entry deal can also cost money (commission). An exit deal's
+        # net is the trade's realized result: feed profits and losses to
+        # the daily performance manager; losses also use the daily budget.
+        result_recorder = (
+            getattr(self.risk_engine, "record_trade_result", None)
+            if self.risk_engine is not None else None
+        )
+        if deal["is_exit"]:
+            if callable(result_recorder):
+                try:
+                    result_recorder(
+                        deal["net"], when=deal["time"], ref=deal["deal_id"],
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    summary["errors"].append(f"trade result recording failed: {exc}")
+                    logger.warning(
+                        "Could not record trade result %s: %s",
+                        deal["deal_id"], exc,
+                    )
+            elif deal["net"] < 0 and self.risk_engine is not None:
+                # Legacy risk engine without result recording: losses only.
+                self.risk_engine.record_loss(
+                    -deal["net"], when=deal["time"], ref=deal["deal_id"],
+                )
+        elif deal["net"] < 0 and self.risk_engine is not None:
             self.risk_engine.record_loss(
                 -deal["net"], when=deal["time"], ref=deal["deal_id"],
             )

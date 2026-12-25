@@ -542,6 +542,22 @@ def _run_backtest(settings: Settings) -> int:
         int(result.metrics.get("breakeven_count", 0.0)),
         result.metrics.get("average_holding_bars", 0.0),
     )
+    logger.info(
+        "Daily consistency: profitable_days=%d losing_days=%d "
+        "profitable_day_pct=%.1f%% avg_daily_pnl=%.2f best_day=%.2f "
+        "worst_day=%.2f max_daily_loss=%.2f trades_per_day=%.2f "
+        "max_consec_wins=%d max_consec_losses=%d",
+        int(result.metrics.get("daily_profitable_days", 0.0)),
+        int(result.metrics.get("daily_losing_days", 0.0)),
+        result.metrics.get("daily_profitable_day_pct", 0.0) * 100.0,
+        result.metrics.get("daily_avg_pnl", 0.0),
+        result.metrics.get("daily_best_pnl", 0.0),
+        result.metrics.get("daily_worst_pnl", 0.0),
+        result.metrics.get("daily_max_loss", 0.0),
+        result.metrics.get("daily_trades_per_day", 0.0),
+        int(result.metrics.get("max_consecutive_wins", 0.0)),
+        int(result.metrics.get("max_consecutive_losses", 0.0)),
+    )
     if len(result.trades) < 30:
         logger.warning(
             "Backtest sample is too small for reliable strategy evaluation "

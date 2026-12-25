@@ -7,6 +7,7 @@ from typing import Any, Dict, List
 
 import pytest
 
+from trading_bot.config.settings import Settings
 from trading_bot.exceptions import StrategyError
 from trading_bot.strategy.base import Signal, Strategy
 from trading_bot.strategy.indicators import atr, crossover, crossunder, ema, sma
@@ -387,3 +388,135 @@ class TestDonchianBreakoutStrategy:
         assert strat.atr_period == 7
         assert strat.atr_stop_multiple == pytest.approx(2.5)
         assert strat.reward_risk == pytest.approx(2.0)
+
+
+# ---------------------------------------------------------------------------
+# Signal-quality scoring and the optional minimum-quality entry filter
+# ---------------------------------------------------------------------------
+
+def _quality_bar(close, open_price, i):
+    from datetime import datetime, timedelta
+    ts = (datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(minutes=i)).isoformat()
+    return {
+        "timestamp": ts,
+        "open": open_price,
+        "high": close + 0.4,
+        "low": open_price - 0.3,
+        "close": close,
+        "volume": 100.0,
+        "symbol": "AAPL",
+        "timeframe": "5 minutes",
+    }
+
+
+def _trend_bars(n: int, start: float = 100.0, step: float = 0.5) -> list:
+    """A steady uptrend with small pullbacks (realistic-looking bars)."""
+    out = []
+    price = start
+    for i in range(n):
+        open_price = price
+        price += step + (0.2 if i % 5 == 4 else 0.0)
+        out.append(_quality_bar(price, open_price, i))
+    return out
+
+
+def _choppy_bars(n: int, start: float = 100.0, amplitude: float = 0.6) -> list:
+    out = []
+    price = start
+    for i in range(n):
+        open_price = price
+        price = start + (amplitude if i % 2 == 0 else -amplitude)
+        out.append(_quality_bar(price, open_price, i))
+    return out
+
+
+class TestSignalQuality:
+    def test_score_bounded_and_factor_breakdown(self):
+        from trading_bot.strategy.quality import signal_quality
+
+        quality = signal_quality(_trend_bars(260), "buy")
+        assert quality is not None
+        assert 0.0 <= quality["score"] <= 1.0
+        assert set(quality["factors"]) == {
+            "alignment", "slope", "adx", "rsi", "volatility",
+        }
+        assert set(quality["context"]) == {
+            "adx", "plus_di", "minus_di", "rsi", "atr_pct",
+        }
+
+    def test_strong_uptrend_scores_high_for_buy_low_for_sell(self):
+        from trading_bot.strategy.quality import signal_quality
+
+        bars = _trend_bars(260)
+        long_score = signal_quality(bars, "buy")["score"]
+        short_score = signal_quality(bars, "sell")["score"]
+        assert long_score >= 0.5
+        assert short_score == 0.0
+
+    def test_choppy_market_scores_low(self):
+        from trading_bot.strategy.quality import signal_quality
+
+        quality = signal_quality(_choppy_bars(260), "buy")
+        assert quality is not None
+        assert quality["score"] <= 0.2
+
+    def test_insufficient_history_returns_none(self):
+        from trading_bot.strategy.quality import signal_quality
+
+        assert signal_quality(_trend_bars(50), "buy") is None
+
+    def test_invalid_side_returns_none(self):
+        from trading_bot.strategy.quality import signal_quality
+
+        assert signal_quality(_trend_bars(260), "sideways") is None
+
+
+class TestQualityFilterIntegration:
+    def test_ma_cross_records_quality_score_without_filtering(self):
+        bars = _trend_bars(260)
+        strategy = MovingAverageCrossStrategy(fast_period=10, slow_period=30)
+        signals = strategy.generate_signals({"BTCUSDT": bars})
+        if signals:
+            assert signals[0]["metadata"]["quality_score"] is not None
+
+    @staticmethod
+    def _crossing_bars() -> list:
+        """Rally, deep dip, recovery, ending exactly on the 10/30 buy cross."""
+        bars = (
+            _trend_bars(160, start=100.0, step=0.5)
+            + _trend_bars(30, start=180.0, step=-1.0)
+            + _trend_bars(90, start=150.0, step=0.5)
+        )
+        # The buy cross fires at bar 205; the strategy evaluates the last bar.
+        return bars[:206]
+
+    def test_ma_cross_filter_blocks_low_quality_entries_but_exits(self):
+        bars = self._crossing_bars()
+        settings = Settings(
+            signal_quality_filter_enabled=True,
+            min_signal_quality=1.0,  # impossible to reach -> always blocked
+        )
+        strategy = MovingAverageCrossStrategy(settings=settings,
+                                              fast_period=10, slow_period=30)
+        signals = strategy.generate_signals({"BTCUSDT": bars})
+        assert signals, "the recovery cross must produce a signal"
+        assert signals[-1]["side"] == "buy"
+        assert signals[-1]["exit_only"] is True
+        assert signals[-1]["metadata"]["quality_score"] is not None
+        assert signals[-1]["metadata"]["quality_score"] < 1.0
+
+    def test_ma_cross_filter_off_by_default(self):
+        bars = self._crossing_bars()
+        strategy = MovingAverageCrossStrategy(fast_period=10, slow_period=30)
+        signals = strategy.generate_signals({"BTCUSDT": bars})
+        assert signals
+        assert signals[-1]["exit_only"] is False
+
+    def test_donchian_records_quality_score(self):
+        from trading_bot.strategy.signals import DonchianBreakoutStrategy
+
+        bars = _trend_bars(260)
+        strategy = DonchianBreakoutStrategy(ema_period=50, channel_period=20)
+        signals = strategy.generate_signals({"BTCUSDT": bars})
+        assert signals, "a steady trend breaks the 20-bar channel"
+        assert "quality_score" in signals[0]["metadata"]

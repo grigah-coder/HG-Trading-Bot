@@ -25,6 +25,7 @@ from trading_bot.exceptions import StrategyError
 from trading_bot.logging_config import get_logger
 from trading_bot.strategy.base import Signal, Strategy
 from trading_bot.strategy.indicators import atr, crossover, crossunder, ema, sma
+from trading_bot.strategy.quality import signal_quality
 from trading_bot.strategy.regime import Regime, classify_regime
 
 logger = get_logger(__name__)
@@ -146,6 +147,14 @@ class MovingAverageCrossStrategy(Strategy):
         self._htf_bars: Dict[str, List[Dict[str, Any]]] = {
             str(k).upper(): list(v) for k, v in (htf_bars or {}).items()
         }
+        # Signal quality: the score is always recorded in metadata; the
+        # entry filter is opt-in (settings), off by default.
+        self.signal_quality_filter_enabled = bool(
+            getattr(settings, "signal_quality_filter_enabled", False)
+        )
+        self.min_signal_quality = float(
+            getattr(settings, "min_signal_quality", 0.0) or 0.0
+        )
 
     # ------------------------------------------------------------------
     # Higher-timeframe data (live engine pushes closed bars each pass)
@@ -342,6 +351,26 @@ class MovingAverageCrossStrategy(Strategy):
                 side, symbol, self.htf_timeframe,
             )
 
+        # Signal quality: evidence behind this cross, recorded on every
+        # signal; the optional filter refuses weak entries (exits preserved).
+        quality = signal_quality(symbol_bars, side)
+        quality_score = (
+            float(quality["score"]) if quality is not None else None
+        )
+        if (
+            self.signal_quality_filter_enabled
+            and self.min_signal_quality > 0
+            and (quality_score is None or quality_score < self.min_signal_quality)
+        ):
+            exit_only = True
+            logger.info(
+                "MA cross %s %s: entry blocked by signal quality (score=%s < "
+                "%.3f; exit only)",
+                side, symbol,
+                "unscored" if quality_score is None else f"{quality_score:.3f}",
+                self.min_signal_quality,
+            )
+
         # Stop/target distances: ATR-based when enabled and available.
         stop_pct = self.stop_loss_pct
         take_pct = self.take_profit_pct
@@ -374,6 +403,8 @@ class MovingAverageCrossStrategy(Strategy):
                 "slow": slow[-1],
                 "trigger_bar": last_ts,
                 "stop_source": stop_source,
+                "quality_score": quality_score,
+                **({"quality": quality} if quality is not None else {}),
                 **({"regime": regime.to_dict()} if regime is not None else {}),
             },
             exit_only=exit_only,
@@ -470,6 +501,12 @@ class DonchianBreakoutStrategy(Strategy):
         )
         self.regime_max_atr_pct = float(
             getattr(settings, "regime_max_atr_pct", 0.05)
+        )
+        self.signal_quality_filter_enabled = bool(
+            getattr(settings, "signal_quality_filter_enabled", False)
+        )
+        self.min_signal_quality = float(
+            getattr(settings, "min_signal_quality", 0.0) or 0.0
         )
 
     # ------------------------------------------------------------------
@@ -609,6 +646,26 @@ class DonchianBreakoutStrategy(Strategy):
                     side, symbol, regime.state, regime.reason,
                 )
 
+        # Signal quality: recorded on every breakout signal; the optional
+        # filter refuses weak breakouts (exits preserved).
+        quality = signal_quality(symbol_bars, side)
+        quality_score = (
+            float(quality["score"]) if quality is not None else None
+        )
+        if (
+            self.signal_quality_filter_enabled
+            and self.min_signal_quality > 0
+            and (quality_score is None or quality_score < self.min_signal_quality)
+        ):
+            exit_only = True
+            logger.info(
+                "Donchian %s %s: entry blocked by signal quality (score=%s < "
+                "%.3f; exit only)",
+                side, symbol,
+                "unscored" if quality_score is None else f"{quality_score:.3f}",
+                self.min_signal_quality,
+            )
+
         # Stop/target distances: ATR-based when enabled and available.
         stop_pct = self.stop_loss_pct
         take_pct = self.take_profit_pct
@@ -642,6 +699,8 @@ class DonchianBreakoutStrategy(Strategy):
                 "ema": ema_last,
                 "trigger_bar": last_ts,
                 "stop_source": stop_source,
+                "quality_score": quality_score,
+                **({"quality": quality} if quality is not None else {}),
                 **({"regime": regime.to_dict()} if regime is not None else {}),
             },
             exit_only=exit_only,
