@@ -49,8 +49,11 @@ def test_binance_defaults():
     settings = Settings()
     assert settings.binance_api_key == ""
     assert settings.binance_api_secret == ""
-    assert settings.binance_symbol == "XAUUSDT"
+    assert settings.binance_symbol == "BTCUSDT"
     assert settings.binance_futures is True
+    assert settings.watchlist == ["BTCUSDT"]
+    assert settings.state_api_host == "127.0.0.1"
+    assert settings.strategy == "ma_cross"
 
 
 def test_binance_config_returns_connection_dict():
@@ -136,7 +139,7 @@ def test_load_settings_defaults_when_no_env(monkeypatch):
               "STOP_LOSS_PCT", "TAKE_PROFIT_PCT"]:
         monkeypatch.delenv(k, raising=False)
     settings = load_settings()
-    assert settings.watchlist == ["XAUUSDT"]
+    assert settings.watchlist == ["BTCUSDT"]
 
 
 def test_filter_time_validation():

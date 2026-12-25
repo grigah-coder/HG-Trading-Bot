@@ -216,6 +216,7 @@ def run_once(
     timeframe: str,
     events: Any,
     max_spread_pct: float,
+    warmup_bars: Optional[List[Dict[str, Any]]] = None,
     strategy_name: str = "ma_cross",
     donchian_period: int = 20,
     donchian_ema_period: int = 200,
@@ -297,6 +298,7 @@ def run_once(
         strategy,
         risk_engine,
         higher_timeframe_bars={symbol: htf_bars} if htf_bars is not None else None,
+        warmup_bars={symbol: warmup_bars} if warmup_bars else None,
     )
     report = _report(
         result, bars, capital,
@@ -444,9 +446,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         donchian_reward_risk=args.donchian_reward_risk,
     )
 
-    def _run(slice_bars_, fast, slow, label):
+    def _run(slice_bars_, fast, slow, label, warmup_bars_=None):
         report = run_once(
             slice_bars_, fast=fast, slow=slow,
+            warmup_bars=warmup_bars_,
             htf_bars=slice_bars(htf_bars) if htf_bars else None,
             **common,
         )
@@ -504,7 +507,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     best = (score, fast, slow)
             assert best is not None
             _, fast, slow = best
-            test_report = _run(test, fast, slow, f"test {year} {fast}x{slow}")
+            # Supply pre-test closed bars as indicator context only. The
+            # backtest engine excludes them from fills and performance data.
+            warmup_count = max(
+                500, args.slow * 4, args.donchian_ema_period * 4,
+                args.atr_period * 4, args.donchian_atr_period * 4,
+            )
+            warmup = slice_bars(wf_bars, end=test_start)[-warmup_count:]
+            test_report = _run(
+                test, fast, slow, f"test {year} {fast}x{slow}",
+                warmup_bars_=warmup,
+            )
             test_report.pop("trades", None)
             folds.append({
                 "test_year": year, "selected": f"{fast}x{slow}",

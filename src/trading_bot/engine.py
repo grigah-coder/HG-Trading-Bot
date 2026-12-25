@@ -35,6 +35,7 @@ from trading_bot.exceptions import (
     RiskDataUnavailableError,
 )
 from trading_bot.logging_config import get_logger
+from trading_bot.markets import requires_external_broker
 from trading_bot.monitoring.reports import Reporter
 from trading_bot.order.lifecycle import OPEN_STATES
 from trading_bot.scheduler import Scheduler
@@ -272,6 +273,14 @@ class TradingEngine:
             raise ConfigurationError(
                 "system is not configured for paper/testnet trading; "
                 "refusing to start"
+            )
+        unsupported = requires_external_broker(self.settings.watchlist)
+        if unsupported:
+            symbols = ", ".join(unsupported)
+            raise ConfigurationError(
+                f"{symbols} require a separate MT5/CFD broker adapter; "
+                "the current runtime is Binance-only and will not route "
+                "these instruments through Binance"
             )
         # Binance credentials are required to connect to the account.
         api_key = str(getattr(self.settings, "binance_api_key", "") or "").strip()

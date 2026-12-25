@@ -17,9 +17,13 @@ software supervisor is not an exchange stop and cannot protect a position while
 the bot is offline. Inspect any open testnet positions and protective orders
 at the exchange. Exchange execution has not been tested with real credentials.
 
-> Default broker: **Binance** (`BROKER=binance`, USD-M Futures **testnet**,
-> symbol `XAUUSDT`). The bot is Binance-only — there is no MetaTrader5/Alpaca
-> path.
+> **Current instrument routing:** the Binance USD-M Futures testnet adapter is
+> configured for `BTCUSDT`. The requested `EURUSD` and `XAUUSD` instruments
+> are explicitly classified as requiring a separate MT5/CFD broker adapter.
+> They are rejected by the Binance-only runtime rather than sent to Binance or
+> silently substituted with `XAUUSDT`. Broker selection, contract metadata,
+> demo credentials and execution rules must be verified before enabling that
+> adapter.
 
 ---
 
@@ -223,7 +227,7 @@ Exit priority: (1) early-exit loser → (2) breakeven at ≥ `breakeven_r` R →
 | `SUPABASE_PUBLISH_SIGNALS` | `true` | Insert committee decisions to `signals` |
 | `SUPABASE_PUBLISH_TRADES` | `true` | Publish deduplicated broker income events to `trades` (requires the migration below) |
 | `STATE_API_ENABLED` | `false` | Built-in HTTP state API (fallback/polling) |
-| `STATE_API_HOST` / `STATE_API_PORT` | `0.0.0.0` / `8787` | HTTP state API bind |
+| `STATE_API_HOST` / `STATE_API_PORT` | `127.0.0.1` / `8787` | Local-only HTTP state API bind; expose remotely only behind authenticated proxy |
 
 **Supabase schema**: `bot_state` (singleton, id=1), `positions` (PK symbol),
 `signals`, and `trades`. The bot writes with the service key and the dashboard
