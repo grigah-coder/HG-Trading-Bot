@@ -104,6 +104,8 @@ class Settings(BaseModel):
     supabase_enabled: bool = Field(default=False)
     supabase_url: str = Field(default="")
     supabase_service_key: str = Field(default="")
+    # Supabase Auth UUID allowed to read this bot's published rows via RLS.
+    supabase_owner_id: str = Field(default="")
     supabase_publish_state: bool = Field(default=True)
     supabase_publish_signals: bool = Field(default=True)
     supabase_publish_trades: bool = Field(default=True)
@@ -417,6 +419,7 @@ class Settings(BaseModel):
             "enabled": self.supabase_enabled,
             "url": self.supabase_url,
             "service_key": self.supabase_service_key,
+            "owner_id": self.supabase_owner_id,
             "publish_state": self.supabase_publish_state,
             "publish_signals": self.supabase_publish_signals,
             "publish_trades": self.supabase_publish_trades,
@@ -486,6 +489,7 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         },
         supabase_url=os.getenv("SUPABASE_URL", "").strip(),
         supabase_service_key=os.getenv("SUPABASE_SERVICE_KEY", "").strip(),
+        supabase_owner_id=os.getenv("SUPABASE_OWNER_ID", "").strip(),
         supabase_publish_state=os.getenv("SUPABASE_PUBLISH_STATE", "true").strip().lower() in {
             "1", "true", "yes", "y", "on",
         },
