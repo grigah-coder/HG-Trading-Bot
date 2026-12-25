@@ -67,7 +67,7 @@ class BinanceBrokerAdapter:
         api_key: str = "",
         secret: str = "",
         testnet: bool = True,
-        symbol: str = "XAUUSDT",
+        symbol: str = "BTCUSDT",
         futures: bool = True,
         client: Any = None,
     ) -> None:
