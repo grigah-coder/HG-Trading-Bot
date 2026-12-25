@@ -221,7 +221,7 @@ def test_started_masks_login_and_states_testnet():
     assert "12345678" not in text
     assert "binance-testnet" in text
     assert "live trading is disabled" in text
-    assert "Watching: XAUUSDT" in text
+    assert "Watching: BTCUSDT" in text
 
 
 def test_heartbeat_lines_truthful_and_gated():
