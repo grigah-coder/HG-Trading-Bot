@@ -216,4 +216,4 @@ def test_entries_fail_closed_but_reduce_only_exit_remains_available():
     assert "SL and TP" in manager.submission_failure("test-entry")
     position = broker.get_positions()[0]
     assert broker.close_position_ticket(position["ticket"])["order_id"] == "close-1"
-    assert client.order_call == ("BTCUSDT", "market", "buy", 0.5, {"reduceOnly": True})
+    assert client.order_call == ("BTCUSDT", "market", "buy", 0.5, {"reduceOnly": True, "newOrderRespType": "RESULT"})
