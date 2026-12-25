@@ -161,11 +161,11 @@ class BinanceDataProvider:
             self._ensure_markets()
             exchange_symbol = self._resolve_symbol(symbol)
             client = self._get_client()
-            if count <= 1500:
+            if count <= 999:
                 # Preserve the lightweight latest-candles request for normal
                 # live-engine calls. Larger backtests are paginated below.
                 raw = client.fetch_ohlcv(
-                    exchange_symbol, tf, limit=min(count + 1, 1500)
+                    exchange_symbol, tf, limit=min(count + 1, 1000)
                 )
             else:
                 interval_ms = int(interval_seconds * 1000)
