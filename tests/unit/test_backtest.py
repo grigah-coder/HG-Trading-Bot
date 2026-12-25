@@ -14,13 +14,18 @@ from trading_bot.backtest.engine import (
     periods_per_year_for_timeframe,
 )
 from trading_bot.backtest.metrics import (
+    by_exit_reason_metrics,
+    by_regime_metrics,
     cagr,
+    daily_performance_metrics,
+    daily_pnl,
     expectancy,
     max_drawdown,
     profit_factor,
     returns_from_equity,
     sharpe_ratio,
     sortino_ratio,
+    streak_metrics,
     summary_metrics,
     total_return,
     win_rate,
@@ -826,3 +831,127 @@ def test_daily_rules_disabled_republishes_baseline_behavior():
 
     assert result.entries_blocked_by_daily_rules == 0
     assert result.metrics["trade_count"] >= 2
+
+
+# ---------------------------------------------------------------------------
+# Daily performance metrics, streaks, and attribution
+# ---------------------------------------------------------------------------
+
+def _trade_dict(pnl: float, exit_time: str, **overrides) -> Dict[str, Any]:
+    trade: Dict[str, Any] = {
+        "realized_pl": pnl,
+        "exit_time": exit_time,
+        "exit_reason": "stop_loss",
+        "regime_state": "TREND",
+    }
+    trade.update(overrides)
+    return trade
+
+
+class TestDailyPerformanceMetrics:
+    def test_daily_pnl_groups_by_exit_day(self):
+        trades = [
+            _trade_dict(10.0, "2026-12-21T15:00:00+00:00"),
+            _trade_dict(-4.0, "2026-12-21T18:00:00+00:00"),
+            _trade_dict(6.0, "2026-12-22T10:00:00+00:00"),
+        ]
+        by_day = daily_pnl(trades)
+        assert by_day == {
+            "2026-12-21": pytest.approx(6.0),
+            "2026-12-22": pytest.approx(6.0),
+        }
+
+    def test_daily_metrics_counts_profitable_and_losing_days(self):
+        trades = [
+            # 2026-12-21 nets to -4: a losing day (10 - 8 - 6).
+            _trade_dict(10.0, "2026-12-21T15:00:00+00:00"),
+            _trade_dict(-8.0, "2026-12-21T18:00:00+0000"),
+            _trade_dict(-6.0, "2026-12-21T18:00:00+00:00"),
+            _trade_dict(6.0, "2026-12-22T10:00:00+00:00"),
+            _trade_dict(6.0, "2026-12-23T10:00:00+00:00"),
+            _trade_dict(0.0, "2026-12-24T10:00:00+00:00"),
+        ]
+        m = daily_performance_metrics(trades)
+        assert m["daily_days"] == 4
+        assert m["daily_profitable_days"] == 2
+        assert m["daily_losing_days"] == 1
+        assert m["daily_flat_days"] == 1
+        assert m["daily_profitable_day_pct"] == pytest.approx(0.5)
+        assert m["daily_losing_day_pct"] == pytest.approx(0.25)
+        assert m["daily_avg_pnl"] == pytest.approx(2.0)
+        assert m["daily_best_pnl"] == pytest.approx(6.0)
+        assert m["daily_worst_pnl"] == pytest.approx(-4.0)
+        assert m["daily_max_loss"] == pytest.approx(4.0)
+        assert m["daily_trades_per_day"] == pytest.approx(1.5)
+
+    def test_daily_metrics_without_timestamps_is_zeroed(self):
+        m = daily_performance_metrics([{"realized_pl": 5.0}])
+        assert m["daily_days"] == 0
+        assert m["daily_profitable_day_pct"] == 0.0
+
+    def test_streak_metrics(self):
+        trades = [
+            _trade_dict(5.0, "2026-12-21T15:00:00+00:00"),
+            _trade_dict(5.0, "2026-12-21T16:00:00+00:00"),
+            _trade_dict(-3.0, "2026-12-21T17:00:00+00:00"),
+            _trade_dict(-3.0, "2026-12-21T18:00:00+00:00"),
+            _trade_dict(-3.0, "2026-12-21T19:00:00+00:00"),
+            _trade_dict(2.0, "2026-12-21T20:00:00+00:00"),
+        ]
+        s = streak_metrics(trades)
+        assert s["max_consecutive_wins"] == 2
+        assert s["max_consecutive_losses"] == 3
+        assert s["current_streak"] == 1
+
+    def test_backtest_result_carries_daily_metrics_and_trade_times(self):
+        bars = {"AAPL": _oscillating_bars(12)}
+        settings = Settings(
+            risk_state_file="", daily_loss_limit_pct=0.0,
+            stop_loss_max_pct=0.10,
+        )
+        result = BacktestEngine(BacktestConfig(initial_capital=10000.0)).run(
+            bars, FakeStrategy(buy_threshold=100.0), RiskEngine(settings),
+        )
+        assert result.trades
+        trade = result.trades[0]
+        assert trade.entry_time and trade.exit_time
+        assert "daily_profitable_day_pct" in result.metrics
+        assert "max_consecutive_wins" in result.metrics
+        assert trade.to_dict()["exit_time"] == trade.exit_time
+
+
+class TestAttributionMetrics:
+    def test_by_regime_metrics_groups_and_aggregates(self):
+        trades = [
+            _trade_dict(10.0, "2026-12-21T15:00:00+00:00", regime_state="TREND"),
+            _trade_dict(-2.0, "2026-12-21T16:00:00+00:00", regime_state="TREND"),
+            _trade_dict(-5.0, "2026-12-21T17:00:00+00:00", regime_state="RANGE"),
+        ]
+        by_regime = by_regime_metrics(trades)
+        assert set(by_regime) == {"RANGE", "TREND"}
+        assert by_regime["TREND"]["trade_count"] == 2
+        assert by_regime["TREND"]["net_pnl"] == pytest.approx(8.0)
+        assert by_regime["TREND"]["win_rate"] == pytest.approx(0.5)
+        assert by_regime["RANGE"]["expectancy"] == pytest.approx(-5.0)
+
+    def test_by_exit_reason_metrics(self):
+        trades = [
+            _trade_dict(10.0, "2026-12-21T15:00:00+00:00", exit_reason="take_profit"),
+            _trade_dict(-2.0, "2026-12-21T16:00:00+00:00", exit_reason="stop_loss"),
+        ]
+        by_reason = by_exit_reason_metrics(trades)
+        assert set(by_reason) == {"stop_loss", "take_profit"}
+        assert by_reason["take_profit"]["net_pnl"] == pytest.approx(10.0)
+
+    def test_backtest_trades_carry_exit_reason_attribution(self):
+        bars = {"AAPL": _loss_cycle_bars(2)}
+        settings = Settings(
+            risk_state_file="", daily_loss_limit_pct=0.0,
+            stop_loss_max_pct=0.10,
+        )
+        result = BacktestEngine(BacktestConfig(initial_capital=10000.0)).run(
+            bars, FakeStrategy(buy_threshold=100.0), RiskEngine(settings),
+        )
+        assert result.trades
+        assert result.trades[0].exit_reason == "stop_loss"
+        assert result.trades[0].to_dict()["exit_reason"] == "stop_loss"

@@ -43,7 +43,11 @@ from trading_bot.backtest.engine import (  # noqa: E402
     parse_bar_time,
     periods_per_year_for_timeframe,
 )
-from trading_bot.backtest.metrics import summary_metrics  # noqa: E402
+from trading_bot.backtest.metrics import (  # noqa: E402
+    by_exit_reason_metrics,
+    by_regime_metrics,
+    summary_metrics,
+)
 from trading_bot.config.settings import Settings  # noqa: E402
 from trading_bot.data.events import UsdEventCalendar  # noqa: E402
 from trading_bot.instrument import InstrumentSpec  # noqa: E402
@@ -181,6 +185,20 @@ def _report(
         "signals_generated": result.signals_generated,
         "signals_rejected": result.signals_rejected,
         "entries_blocked_by_filter": result.entries_blocked_by_filter,
+        "entries_blocked_by_daily_rules": result.entries_blocked_by_daily_rules,
+        "daily": {
+            key: result.metrics.get(key, 0.0)
+            for key in (
+                "daily_days", "daily_profitable_days", "daily_losing_days",
+                "daily_flat_days", "daily_profitable_day_pct",
+                "daily_losing_day_pct", "daily_avg_pnl", "daily_best_pnl",
+                "daily_worst_pnl", "daily_max_loss", "daily_trades_per_day",
+                "max_consecutive_wins", "max_consecutive_losses",
+                "current_streak",
+            )
+        },
+        "by_regime": by_regime_metrics(trades),
+        "by_exit_reason": by_exit_reason_metrics(trades),
         "buy_and_hold": {
             "net_return": bh_metrics.get("total_return", 0.0),
             "max_drawdown": bh_metrics.get("max_drawdown", 0.0),

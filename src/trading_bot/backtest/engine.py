@@ -35,7 +35,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
-from trading_bot.backtest.metrics import summary_metrics
+from trading_bot.backtest.metrics import (
+    daily_performance_metrics,
+    streak_metrics,
+    summary_metrics,
+)
 from trading_bot.config.settings import Settings
 from trading_bot.data.events import is_entry_session_open
 from trading_bot.instrument import UNIT_INSTRUMENT, InstrumentSpec
@@ -216,6 +220,12 @@ class BacktestTrade:
     entry_commission: float = 0.0
     exit_commission: float = 0.0
     swap_pl: float = 0.0
+    # ISO timestamps of the entry and exit bars, for daily aggregation.
+    entry_time: str = ""
+    exit_time: str = ""
+    # Market regime at entry (state + direction), for per-regime attribution.
+    regime_state: str = ""
+    regime_direction: str = ""
 
     @property
     def pnl(self) -> float:
@@ -243,6 +253,10 @@ class BacktestTrade:
             "entry_commission": self.entry_commission,
             "exit_commission": self.exit_commission,
             "swap_pl": self.swap_pl,
+            "entry_time": self.entry_time,
+            "exit_time": self.exit_time,
+            "regime_state": self.regime_state,
+            "regime_direction": self.regime_direction,
         }
 
 
@@ -553,11 +567,16 @@ class BacktestEngine:
 
         result.equity_curve = equity_curve
         result.trades = [t for t in result.trades]
+        trade_dicts = [t.to_dict() for t in result.trades]
         result.metrics = summary_metrics(
             [e["equity"] for e in equity_curve],
-            [t.to_dict() for t in result.trades],
+            trade_dicts,
             periods_per_year,
         )
+        # Daily consistency and streaks: the headline KPIs for a system
+        # judged on daily net P&L rather than trade count.
+        result.metrics.update(daily_performance_metrics(trade_dicts))
+        result.metrics.update(streak_metrics(trade_dicts))
         return result
 
     # ------------------------------------------------------------------
@@ -699,6 +718,8 @@ class BacktestEngine:
 
         decision = action.get("decision") or {}
         signal = action.get("signal") or {}
+        metadata = signal.get("metadata") or {}
+        regime = metadata.get("regime") or {}
         qty = float(decision.get("qty") or signal.get("quantity") or 0)
         if qty <= 0:
             return cash
@@ -745,6 +766,8 @@ class BacktestEngine:
             "swap_rollover_weekday": self._rollover_weekday(spec),
             "commission_per_lot": spec.commission_per_lot,
             "commission_per_fill": float(getattr(spec, "commission_per_fill", 0.0) or 0.0),
+            "regime_state": str(regime.get("state") or ""),
+            "regime_direction": str(regime.get("direction") or ""),
         }
         if signal_dir == "buy":
             cash -= notional + entry_commission
@@ -1060,6 +1083,10 @@ class BacktestEngine:
                 entry_commission=entry_commission,
                 exit_commission=exit_commission,
                 swap_pl=swap_pl,
+                entry_time=str(pos.get("entry_time") or ""),
+                exit_time=str(bar.get("timestamp") or "") if bar else "",
+                regime_state=str(pos.get("regime_state") or ""),
+                regime_direction=str(pos.get("regime_direction") or ""),
             )
         )
         result.orders_filled += 1

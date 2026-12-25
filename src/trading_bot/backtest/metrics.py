@@ -232,3 +232,147 @@ def summary_metrics(
         "average_holding_bars": _mean(holding_periods),
         "trade_count": float(len(pnls)),
     }
+
+
+# ---------------------------------------------------------------------------
+# Daily performance and streaks
+# ---------------------------------------------------------------------------
+
+def _trade_exit_day(trade: Dict[str, Any]) -> Optional[str]:
+    """UTC calendar day (``YYYY-MM-DD``) a trade closed on, or ``None``."""
+    stamp = trade.get("exit_time")
+    if not stamp:
+        exit_bar = trade.get("exit_bar") or {}
+        stamp = exit_bar.get("timestamp") if isinstance(exit_bar, dict) else None
+    if not stamp:
+        return None
+    parsed = None
+    try:  # local import keeps metrics dependency-free at module load
+        from trading_bot.backtest.engine import parse_bar_time
+        parsed = parse_bar_time(stamp)
+    except Exception:  # noqa: BLE001 - malformed timestamps are skipped
+        parsed = None
+    if parsed is None:
+        return None
+    return parsed.date().isoformat()
+
+
+def daily_pnl(trades: Sequence[Dict[str, Any]]) -> Dict[str, float]:
+    """Net P&L per exit day (``YYYY-MM-DD`` -> signed sum), oldest first."""
+    by_day: Dict[str, float] = {}
+    for trade in trades:
+        day = _trade_exit_day(trade)
+        if day is None:
+            continue
+        pnl = _as_floats([_pnl(trade)])
+        if not pnl:
+            continue
+        by_day[day] = by_day.get(day, 0.0) + pnl[0]
+    return {day: by_day[day] for day in sorted(by_day)}
+
+
+def daily_performance_metrics(
+    trades: Sequence[Dict[str, Any]],
+) -> Dict[str, float]:
+    """Daily-consistency metrics computed from closed trades.
+
+    Requires trades with ``exit_time`` (or an ``exit_bar`` timestamp);
+    trades without any timestamp are excluded from the daily aggregates.
+    """
+    by_day = daily_pnl(trades)
+    day_pnls = list(by_day.values())
+    days = len(day_pnls)
+    profitable = sum(1 for value in day_pnls if value > 0)
+    losing = sum(1 for value in day_pnls if value < 0)
+    flat = days - profitable - losing
+    total_trades = sum(
+        1 for trade in trades if _trade_exit_day(trade) is not None
+    )
+    return {
+        "daily_days": float(days),
+        "daily_profitable_days": float(profitable),
+        "daily_losing_days": float(losing),
+        "daily_flat_days": float(flat),
+        "daily_profitable_day_pct": profitable / days if days else 0.0,
+        "daily_losing_day_pct": losing / days if days else 0.0,
+        "daily_avg_pnl": sum(day_pnls) / days if days else 0.0,
+        "daily_best_pnl": max(day_pnls, default=0.0),
+        "daily_worst_pnl": min(day_pnls, default=0.0),
+        "daily_max_loss": abs(min(day_pnls, default=0.0)) if losing else 0.0,
+        "daily_trades_per_day": total_trades / days if days else 0.0,
+    }
+
+
+def streak_metrics(trades: Sequence[Dict[str, Any]]) -> Dict[str, float]:
+    """Consecutive win/loss streaks across closed trades (exit order)."""
+    pnls = [p for p in (_pnl(t) for t in trades) if p is not None]
+    max_wins = max_losses = current = 0
+    current_kind = 0  # 1 winning, -1 losing, 0 other
+    for pnl in pnls:
+        kind = 1 if pnl > 0 else (-1 if pnl < 0 else 0)
+        if kind == 0:
+            current = 0
+            current_kind = 0
+            continue
+        if kind == current_kind:
+            current += 1
+        else:
+            current = 1
+            current_kind = kind
+        if kind > 0:
+            max_wins = max(max_wins, current)
+        else:
+            max_losses = max(max_losses, current)
+    return {
+        "max_consecutive_wins": float(max_wins),
+        "max_consecutive_losses": float(max_losses),
+        "current_streak": float(current_kind * current),
+    }
+
+
+def _group_metrics(trades: Sequence[Dict[str, Any]]) -> Dict[str, float]:
+    """Aggregate one group of trades: count, net P&L, win rate, expectancy."""
+    pnls = _as_floats(_pnl(t) for t in trades)
+    wins = sum(1 for p in pnls if p > 0)
+    losses = sum(1 for p in pnls if p < 0)
+    gross_profit = sum(p for p in pnls if p > 0)
+    gross_loss = sum(-p for p in pnls if p < 0)
+    return {
+        "trade_count": float(len(pnls)),
+        "net_pnl": sum(pnls),
+        "win_rate": wins / len(pnls) if pnls else 0.0,
+        "expectancy": sum(pnls) / len(pnls) if pnls else 0.0,
+        "profit_factor": (
+            gross_profit / gross_loss
+            if gross_loss > 0
+            else (float("inf") if gross_profit > 0 else 0.0)
+        ),
+        "losing_trade_count": float(losses),
+    }
+
+
+def by_regime_metrics(
+    trades: Sequence[Dict[str, Any]],
+) -> Dict[str, Dict[str, float]]:
+    """Attribute performance per market regime state at entry.
+
+    Trades without a regime tag (the tag is recorded when the regime filter
+    produces one) are grouped under ``""``. This makes "which regime does
+    this strategy actually make money in" measurable instead of assumed.
+    """
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    for trade in trades:
+        state = str(trade.get("regime_state") or "")
+        groups.setdefault(state, []).append(trade)
+    return {state: _group_metrics(group) for state, group in sorted(groups.items())}
+
+
+def by_exit_reason_metrics(
+    trades: Sequence[Dict[str, Any]],
+) -> Dict[str, Dict[str, float]]:
+    """Attribute performance per exit reason (stop, target, signal, ...)."""
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    for trade in trades:
+        reason = str(trade.get("exit_reason") or "unspecified")
+        groups.setdefault(reason, []).append(trade)
+    return {reason: _group_metrics(group) for reason, group in sorted(groups.items())}
