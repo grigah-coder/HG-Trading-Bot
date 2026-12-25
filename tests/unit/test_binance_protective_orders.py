@@ -4,7 +4,7 @@ from trading_bot.exceptions import OrderRejectedError
 
 
 class AlgoClient:
-    precisionMode = 4
+    precisionMode = 4  # noqa: N815
 
     def __init__(self, *, hedge=False, fail_target=False):
         self.positions = []
@@ -17,7 +17,7 @@ class AlgoClient:
     def load_markets(self):
         return {}
 
-    def fapiPrivateGetPositionSideDual(self, params):
+    def fapiPrivateGetPositionSideDual(self, params):  # noqa: N802
         return {"dualSidePosition": self.hedge}
 
     def fetch_positions(self):
@@ -58,7 +58,7 @@ class AlgoClient:
             }
         raise AssertionError("unexpected order")
 
-    def fapiPrivatePostAlgoOrder(self, params):
+    def fapiPrivatePostAlgoOrder(self, params):  # noqa: N802
         if self.fail_target and params["type"] == "TAKE_PROFIT_MARKET":
             raise RuntimeError("test target failure")
         self.next_id += 1
@@ -72,10 +72,10 @@ class AlgoClient:
         self.open_algo.append(row)
         return row
 
-    def fapiPrivateGetOpenAlgoOrders(self, params):
+    def fapiPrivateGetOpenAlgoOrders(self, params):  # noqa: N802
         return list(self.open_algo)
 
-    def fapiPrivateDeleteAlgoOrder(self, params):
+    def fapiPrivateDeleteAlgoOrder(self, params):  # noqa: N802
         self.open_algo = [
             row for row in self.open_algo
             if str(row["algoId"]) != str(params["algoId"])
