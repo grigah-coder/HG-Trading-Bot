@@ -214,6 +214,15 @@ class TradeSupervisor:
             except (TypeError, ValueError):
                 pass
 
+    def protective_stop_levels(self) -> Dict[str, float]:
+        """Return current supervisor stops for exchange-side synchronization."""
+        return {
+            symbol: float(position.current_stop)
+            for symbol, position in self._positions.items()
+            if math.isfinite(float(position.current_stop))
+            and float(position.current_stop) > 0
+        }
+
     # ------------------------------------------------------------------
     # Main pass
     # ------------------------------------------------------------------
