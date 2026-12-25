@@ -415,6 +415,32 @@ information. Configure suitable RLS/authentication before sharing a deployment.
 
 ## Strategy and risk (current)
 
+* **Daily performance management** (entry-only; exits are never blocked):
+  once the day's realized net P&L reaches `DAILY_PROFIT_TARGET_USD` /
+  `DAILY_PROFIT_TARGET_PCT` (lower of the two, disabled by default), no new
+  positions are opened for the rest of the market day while existing
+  positions keep being managed. `MAX_TRADES_PER_DAY` caps new positions per
+  market day; `MAX_CONSECUTIVE_LOSSES` arms a time-based pause
+  (`CONSECUTIVE_LOSS_COOLDOWN_MINUTES`, 0 = until the next market day) after
+  that many consecutive losing trades — a win resets the streak but does not
+  lift an armed cooldown. Position size is never increased after losses (no
+  martingale, no loss-recovery multipliers). All state is persisted in
+  `RISK_STATE_FILE`, is restart-safe, and follows the market timezone;
+  results are fed from broker-confirmed Binance `REALIZED_PNL` income events
+  (fees/funding keep the existing conservative loss-only path) and, in
+  backtests, from simulated trade closes on simulated time. There is no
+  daily return target by default — set one only with quantitative
+  justification. A no-trade day is preferable to a forced trade.
+* **Signal quality score** (`strategy/quality.py`): every entry signal
+  carries a deterministic [0, 1] score of the independent evidence behind
+  it — EMA(200) alignment and slope, ADX/DI agreement, RSI momentum band
+  (overextension penalized), and ATR% sanity. The score is always recorded
+  in signal metadata and per-trade in backtests; `by_quality_bucket` reports
+  let you validate a threshold before enabling it. The *entry filter*
+  (`SIGNAL_QUALITY_FILTER_ENABLED` + `MIN_SIGNAL_QUALITY`) is off by default:
+  enabled, it turns weak (or unscored) signals into exit-only ones. Raise
+  `INDICATOR_LOOKBACK` to ≥ 240 bars so signals can be scored.
+
 * **MA crossover** (`STRATEGY=ma_cross`, default 10/30) on closed bars; long
   **and** short (`ALLOW_SHORT`, default `true`), one trade at a time,
   flip = close then open. With `ALLOW_SHORT=false` a sell cross only closes a
@@ -511,6 +537,14 @@ python scripts/research.py --data data/btcusdt_h1_train.csv \
 The research CLI applies the runtime regime filter by default. The `--baseline`
 preset disables it to preserve the original MA 10/30 comparison. Use
 `--disable-regime-filter` only when explicitly comparing unfiltered variants.
+
+Reports include daily-consistency metrics (% profitable/losing days, avg/best/
+worst day, max daily loss, trades/day, win/loss streaks), performance
+attribution by market regime and exit reason, and a signal-quality bucket
+table — so thresholds (regime, quality) are chosen on evidence, and every
+report is compared against the buy-and-hold benchmark on the same capital.
+`--min-quality X` enables the quality entry filter for a run; scores are
+recorded on every trade either way.
 
 Walk-forward uses 2018–2024 data only; `*_test.csv` (held-out 2025–2026) is
 refused unless `--allow-test-set` is passed for the single final evaluation.
