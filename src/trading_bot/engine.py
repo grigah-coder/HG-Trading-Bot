@@ -1692,6 +1692,29 @@ class TradingEngine:
             summary["errors"].append(f"supervisor error: {exc}")
             logger.warning("Trade supervisor failed: %s", exc)
             return
+
+        # Keep the supervisor's breakeven/trailing stop on the exchange too.
+        # The local supervisor is not a substitute for a server-side stop.
+        sync_stop = getattr(self.broker_adapter, "update_stop_loss", None)
+        get_stops = getattr(self.supervisor, "protective_stop_levels", None)
+        if callable(sync_stop) and callable(get_stops):
+            for symbol, stop_price in get_stops().items():
+                try:
+                    if not sync_stop(symbol, stop_price):
+                        reason = f"exchange stop update failed for {symbol}"
+                        summary["errors"].append(reason)
+                        if self.risk_engine is not None:
+                            self.risk_engine.trip_circuit_breaker(reason)
+                        self._alert(reason, level="critical")
+                        break
+                except Exception as exc:  # noqa: BLE001
+                    reason = f"exchange stop update failed for {symbol}: {exc}"
+                    summary["errors"].append(reason)
+                    if self.risk_engine is not None:
+                        self.risk_engine.trip_circuit_breaker(reason)
+                    self._alert(reason, level="critical")
+                    break
+
         for action in actions:
             pos_side = str(action.state.get("side", "long")).lower()
             signal = {
