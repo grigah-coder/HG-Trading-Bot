@@ -327,7 +327,8 @@ class MovingAverageCrossStrategy(Strategy):
 
         # The trend filter refuses entries only: an opposite cross must still
         # be able to close a held position.
-        exit_only = not self._htf_allows(symbol, side, last_bar)
+        htf_allows = self._htf_allows(symbol, side, last_bar)
+        exit_only = not htf_allows
         regime = self._classify_entry_regime(symbol_bars) if self.regime_filter_enabled else None
         if regime is not None and not regime.allows(side):
             exit_only = True
@@ -335,7 +336,7 @@ class MovingAverageCrossStrategy(Strategy):
                 "MA cross %s %s: entry blocked by market regime %s (%s)",
                 side, symbol, regime.state, regime.reason,
             )
-        if exit_only:
+        if not htf_allows:
             logger.info(
                 "MA cross %s %s: entry blocked by %s trend filter (exit only)",
                 side, symbol, self.htf_timeframe,
