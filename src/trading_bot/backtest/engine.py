@@ -226,6 +226,8 @@ class BacktestTrade:
     # Market regime at entry (state + direction), for per-regime attribution.
     regime_state: str = ""
     regime_direction: str = ""
+    # Signal-quality score at entry (None when not scored), for attribution.
+    quality_score: Optional[float] = None
 
     @property
     def pnl(self) -> float:
@@ -257,6 +259,7 @@ class BacktestTrade:
             "exit_time": self.exit_time,
             "regime_state": self.regime_state,
             "regime_direction": self.regime_direction,
+            "quality_score": self.quality_score,
         }
 
 
@@ -768,6 +771,11 @@ class BacktestEngine:
             "commission_per_fill": float(getattr(spec, "commission_per_fill", 0.0) or 0.0),
             "regime_state": str(regime.get("state") or ""),
             "regime_direction": str(regime.get("direction") or ""),
+            "quality_score": (
+                float(metadata["quality_score"])
+                if isinstance(metadata.get("quality_score"), (int, float))
+                else None
+            ),
         }
         if signal_dir == "buy":
             cash -= notional + entry_commission
@@ -1087,6 +1095,11 @@ class BacktestEngine:
                 exit_time=str(bar.get("timestamp") or "") if bar else "",
                 regime_state=str(pos.get("regime_state") or ""),
                 regime_direction=str(pos.get("regime_direction") or ""),
+                quality_score=(
+                    float(pos["quality_score"])
+                    if pos.get("quality_score") is not None
+                    else None
+                ),
             )
         )
         result.orders_filled += 1

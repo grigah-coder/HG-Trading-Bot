@@ -376,3 +376,41 @@ def by_exit_reason_metrics(
         reason = str(trade.get("exit_reason") or "unspecified")
         groups.setdefault(reason, []).append(trade)
     return {reason: _group_metrics(group) for reason, group in sorted(groups.items())}
+
+
+def by_quality_bucket_metrics(
+    trades: Sequence[Dict[str, Any]],
+) -> Dict[str, Dict[str, float]]:
+    """Attribute performance by signal-quality score bucket at entry.
+
+    Buckets are quartiles of the [0, 1] quality score; trades without a
+    score (the score is recorded on every signal by the strategies, so this
+    only happens for external trade lists) are grouped under ``unscored``.
+    This is the evidence used to pick or reject a minimum-quality filter.
+    """
+    buckets: Dict[str, List[Dict[str, Any]]] = {}
+    for trade in trades:
+        score = trade.get("quality_score")
+        if not isinstance(score, (int, float)) or not math.isfinite(float(score)):
+            key = "unscored"
+        else:
+            value = _close_score(float(score))
+            if value < 0.25:
+                key = "0.00-0.25"
+            elif value < 0.50:
+                key = "0.25-0.50"
+            elif value < 0.75:
+                key = "0.50-0.75"
+            else:
+                key = "0.75-1.00"
+        buckets.setdefault(key, []).append(trade)
+    order = ["unscored", "0.00-0.25", "0.25-0.50", "0.50-0.75", "0.75-1.00"]
+    return {
+        key: _group_metrics(buckets[key])
+        for key in order
+        if key in buckets
+    }
+
+
+def _close_score(value: float) -> float:
+    return max(0.0, min(1.0, value))
