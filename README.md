@@ -224,6 +224,7 @@ Exit priority: (1) early-exit loser → (2) breakeven at ≥ `breakeven_r` R →
 | `SUPABASE_ENABLED` | `false` | Publish live state to Supabase |
 | `SUPABASE_URL` | — | Project URL, e.g. `https://<ref>.supabase.co` |
 | `SUPABASE_SERVICE_KEY` | — | Service key (writes; bypasses RLS) |
+| `SUPABASE_OWNER_ID` | — | UUID of the single Supabase Auth user allowed to read the bot's rows |
 | `SUPABASE_PUBLISH_STATE` | `true` | Upsert `bot_state` + `positions` |
 | `SUPABASE_PUBLISH_SIGNALS` | `true` | Insert committee decisions to `signals` |
 | `SUPABASE_PUBLISH_TRADES` | `true` | Publish deduplicated broker income events to `trades` (requires the migration below) |
@@ -335,11 +336,13 @@ leaving them to fixed stops:
 * **Stop hit** — attempt a market close when the software stop is reached
   (`trailing_stop` or `stop_loss`).
 
-These are in-process checks, not confirmed exchange-side stop orders. They may
-fail or execute late, and do not run while the bot is offline. Each `ExitAction`
-uses the reduce-only close path; a failed close is retried on a later pass when
-broker data is available. Hedge-mode portfolios with multiple legs for the
-same symbol are reported as unavailable rather than being closed ambiguously.
+Breakeven and trailing changes are synchronized to a replacement exchange
+STOP_MARKET order before the old stop is cancelled. The exchange SL/TP orders
+remain active while the process is offline. If stop replacement or protection
+reconciliation cannot be verified, the risk circuit breaker blocks new entries.
+A close action uses the reduce-only market path; failed closes are retried when
+broker data is available. Hedge-mode portfolios are rejected rather than
+managed ambiguously.
 
 ## Phase C — State/API layer
 
@@ -483,8 +486,8 @@ refused unless `--allow-test-set` is passed for the single final evaluation.
 
 ## Verification status & disclaimer
 
-Unit/integration tests, `ruff check` and `mypy` are enforced in CI (Python
-3.10/3.12, Linux/Windows). **Passing tests, receiving signals and seeing fills
+Unit/integration tests, `ruff check` and `mypy` are enforced in CI (Windows,
+Python 3.14). **Passing tests, receiving signals and seeing fills
 do not establish that the strategy is profitable.** Treat Telegram notifications
 and the dashboard as an operations signal, not evidence of an edge.
 
