@@ -100,6 +100,9 @@ class Settings(BaseModel):
     committee_enabled: bool = Field(default=False)
     committee_min_confidence: float = Field(default=0.5, ge=0.0, le=1.0)
     committee_require_consensus: bool = Field(default=False)
+    # When false, committee HOLD is advisory and strategy entries still go
+    # through the independent risk and broker gates.
+    committee_gate_entries: bool = Field(default=False)
 
     # ------------------------------------------------------------------
     # Phase C: State/API layer (Supabase real-time)
@@ -445,6 +448,7 @@ class Settings(BaseModel):
             "enabled": self.committee_enabled,
             "min_confidence": self.committee_min_confidence,
             "require_consensus": self.committee_require_consensus,
+            "gate_entries": self.committee_gate_entries,
         }
 
     def supabase_config(self) -> Dict[str, Any]:
@@ -517,6 +521,9 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         committee_min_confidence=float(os.getenv("COMMITTEE_MIN_CONFIDENCE", "0.5")),
         committee_require_consensus=os.getenv(
             "COMMITTEE_REQUIRE_CONSENSUS", "false"
+        ).strip().lower() in {"1", "true", "yes", "y", "on"},
+        committee_gate_entries=os.getenv(
+            "COMMITTEE_GATE_ENTRIES", "false"
         ).strip().lower() in {"1", "true", "yes", "y", "on"},
         supabase_enabled=os.getenv("SUPABASE_ENABLED", "false").strip().lower() in {
             "1", "true", "yes", "y", "on",

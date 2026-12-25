@@ -919,8 +919,13 @@ class TradingEngine:
                         "Committee CLOSE for %s ignored: no open position", symbol
                     )
             elif action == DecisionAction.HOLD:
-                # Suppress the new entry; a signal meant to close still closes.
-                if not signal.get("exit_only"):
+                # Committee HOLD can be advisory. Regardless of this setting,
+                # strategy exits remain eligible and new entries still pass
+                # through the independent risk and portfolio checks below.
+                gate_entries = bool(
+                    getattr(self.settings, "committee_gate_entries", False)
+                )
+                if gate_entries and not signal.get("exit_only"):
                     summary["entries_blocked"] += 1
                     logger.info(
                         "Committee HOLD suppressed entry for %s %s",
@@ -928,18 +933,26 @@ class TradingEngine:
                     )
                     rewritten.append({**signal, "exit_only": True})
                 else:
+                    if not gate_entries and not signal.get("exit_only"):
+                        logger.info(
+                            "Committee HOLD is advisory for %s %s; keeping strategy signal",
+                            symbol, str(signal.get("side", "buy")).upper(),
+                        )
                     rewritten.append(signal)
             else:  # EXECUTE
                 want = str(getattr(decision, "side", "") or "").lower()
                 got = str(signal.get("side", "buy")).lower()
                 if want and want != got:
-                    # Director disagrees with the strategy direction: skip.
-                    summary["entries_blocked"] += 1
+                    # Strategy signals define the setup and direction. The
+                    # committee is advisory here: its opposite EXECUTE cannot
+                    # reverse the signal or turn an entry into an exit-only
+                    # signal. Keep the strategy direction and let the normal
+                    # risk and portfolio checks decide whether it can trade.
                     logger.info(
-                        "Committee EXECUTE %s disagrees with signal %s for %s; skipped",
+                        "Committee EXECUTE %s disagrees with signal %s for %s; keeping strategy direction",
                         want, got, symbol,
                     )
-                    rewritten.append({**signal, "exit_only": True})
+                    rewritten.append(signal)
                 else:
                     rewritten.append(signal)
 

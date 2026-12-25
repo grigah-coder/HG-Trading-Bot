@@ -225,6 +225,7 @@ design** — the validator rejects `LIVE_TRADING_ENABLED=true`,
 | `GEMINI_API_KEY` | — | Gemini free API key. **Default path.** |
 | `GEMINI_MODEL` | `gemini-2.0-flash` | Director model |
 | `COMMITTEE_MIN_CONFIDENCE` | `0.5` | `EXECUTE` below this confidence → `HOLD` |
+| `COMMITTEE_GATE_ENTRIES` | `false` | `true`: committee `HOLD` can suppress a strategy entry; risk checks still gate every order |
 | `COMMITTEE_REQUIRE_CONSENSUS` | `false` | `true`: an entry needs a strict majority of all configured analysts in its direction, with no directional opposition (neutral analysts abstain) |
 
 When `COMMITTEE_ENABLED=true` but no `GEMINI_API_KEY` is set, the committee
