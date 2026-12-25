@@ -217,6 +217,9 @@ def test_parser_strategy_defaults():
     assert args.donchian_period == 20
     assert args.donchian_ema_period == 200
     assert args.donchian_reward_risk == 3.0
+    assert args.mr_rsi_period == 14
+    assert args.mr_bb_period == 20
+    assert args.mr_bb_stddev == 2.0
     assert args.disable_regime_filter is False
 
 
@@ -233,6 +236,20 @@ def test_donchian_run_once_trades_on_trend():
     assert report["trade_count"] > 0
     assert all(t["side"] in {"buy", "sell"} for t in report["trades"])
 
+
+def test_mean_reversion_run_once_trades_on_random_walk():
+    report = _run(
+        _bars(1200, seed=7),
+        strategy_name="mean_reversion",
+        mr_rsi_period=7,
+        mr_bb_period=20,
+        mr_bb_stddev=2.0,
+        mr_atr_period=14,
+        mr_stop_atr_multiple=1.5,
+        mr_take_profit_atr_multiple=2.0,
+    )
+    assert report["trade_count"] > 0
+    assert all(t["side"] in {"buy", "sell"} for t in report["trades"])
 
 
 def test_symbol_defaults_mirror_binance_instrument_filters():

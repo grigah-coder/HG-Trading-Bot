@@ -59,6 +59,7 @@ from trading_bot.instrument import InstrumentSpec  # noqa: E402
 from trading_bot.risk.engine import RiskEngine  # noqa: E402
 from trading_bot.strategy.signals import (  # noqa: E402
     DonchianBreakoutStrategy,
+    MeanReversionStrategy,
     MovingAverageCrossStrategy,
 )
 
@@ -282,6 +283,14 @@ def run_once(
     donchian_atr_period: int = 14,
     donchian_stop_atr_multiple: float = 2.0,
     donchian_reward_risk: float = 3.0,
+    mr_rsi_period: int = 14,
+    mr_rsi_oversold: float = 30.0,
+    mr_rsi_overbought: float = 70.0,
+    mr_bb_period: int = 20,
+    mr_bb_stddev: float = 2.0,
+    mr_atr_period: int = 14,
+    mr_stop_atr_multiple: float = 1.5,
+    mr_take_profit_atr_multiple: float = 2.0,
     min_signal_quality: float = 0.0,
     commission_pct: float = 0.0,
     volume_min: float = 0.01,
@@ -335,6 +344,20 @@ def run_once(
             atr_period=donchian_atr_period,
             atr_stop_multiple=donchian_stop_atr_multiple,
             reward_risk=donchian_reward_risk,
+        )
+    elif strategy_name == "mean_reversion":
+        strategy = MeanReversionStrategy(
+            settings=settings,
+            rsi_period=mr_rsi_period,
+            rsi_oversold=mr_rsi_oversold,
+            rsi_overbought=mr_rsi_overbought,
+            bb_period=mr_bb_period,
+            bb_stddev=mr_bb_stddev,
+            stop_loss_pct=stop_pct,
+            take_profit_pct=take_profit_pct,
+            atr_period=mr_atr_period,
+            atr_stop_multiple=mr_stop_atr_multiple,
+            atr_take_profit_multiple=mr_take_profit_atr_multiple,
         )
     else:
         strategy = MovingAverageCrossStrategy(
@@ -447,9 +470,9 @@ def _parse_args(argv=None) -> argparse.Namespace:
                         # %% renders as a single % in --help (argparse %-formats
                         # help strings; Python 3.14 validates them eagerly).
                         help="Original MA crossover: 10/30, fixed %% stops, long-only, no HTF/ATR.")
-    parser.add_argument("--strategy", choices=["ma_cross", "donchian"],
+    parser.add_argument("--strategy", choices=["ma_cross", "donchian", "mean_reversion"],
                         default="ma_cross",
-                        help="Signal strategy: MA crossover or Donchian breakout with EMA trend filter.")
+                        help="Signal strategy: MA crossover, Donchian breakout with EMA trend filter, or Bollinger/RSI mean reversion.")
     parser.add_argument("--donchian-period", type=int, default=20,
                         help="Donchian channel period in bars.")
     parser.add_argument("--donchian-ema-period", type=int, default=200,
@@ -460,6 +483,22 @@ def _parse_args(argv=None) -> argparse.Namespace:
                         help="Donchian stop distance in ATR multiples.")
     parser.add_argument("--donchian-reward-risk", type=float, default=3.0,
                         help="Donchian target as a multiple of the stop distance.")
+    parser.add_argument("--mr-rsi-period", type=int, default=14,
+                        help="Mean-reversion RSI period in bars.")
+    parser.add_argument("--mr-rsi-oversold", type=float, default=30.0,
+                        help="Mean-reversion oversold RSI ceiling.")
+    parser.add_argument("--mr-rsi-overbought", type=float, default=70.0,
+                        help="Mean-reversion overbought RSI floor.")
+    parser.add_argument("--mr-bb-period", type=int, default=20,
+                        help="Mean-reversion Bollinger band period in bars.")
+    parser.add_argument("--mr-bb-stddev", type=float, default=2.0,
+                        help="Mean-reversion Bollinger band width in standard deviations.")
+    parser.add_argument("--mr-atr-period", type=int, default=14,
+                        help="Mean-reversion ATR period for stops (0 = fixed %% stops).")
+    parser.add_argument("--mr-stop-atr-multiple", type=float, default=1.5,
+                        help="Mean-reversion stop distance in ATR multiples.")
+    parser.add_argument("--mr-take-profit-atr-multiple", type=float, default=2.0,
+                        help="Mean-reversion target distance in ATR multiples.")
     parser.add_argument("--spread-usd", type=float, default=0.25, help="Full spread in price units.")
     parser.add_argument("--max-spread-pct", type=float, default=0.0)
     parser.add_argument("--slippage-pct", type=float, default=0.00005)
@@ -599,6 +638,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         donchian_atr_period=args.donchian_atr_period,
         donchian_stop_atr_multiple=args.donchian_stop_atr_multiple,
         donchian_reward_risk=args.donchian_reward_risk,
+        mr_rsi_period=args.mr_rsi_period,
+        mr_rsi_oversold=args.mr_rsi_oversold,
+        mr_rsi_overbought=args.mr_rsi_overbought,
+        mr_bb_period=args.mr_bb_period,
+        mr_bb_stddev=args.mr_bb_stddev,
+        mr_atr_period=args.mr_atr_period,
+        mr_stop_atr_multiple=args.mr_stop_atr_multiple,
+        mr_take_profit_atr_multiple=args.mr_take_profit_atr_multiple,
         min_signal_quality=args.min_quality,
         supervisor_config=None if args.disable_supervisor else {
             "early_exit_stop_fraction": args.supervisor_early_exit,

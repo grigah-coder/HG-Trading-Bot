@@ -133,6 +133,103 @@ def atr(
 
 
 
+def rsi(
+    prices: Sequence[Optional[float]], period: int = 14
+) -> List[Optional[float]]:
+    """Relative Strength Index (Wilder smoothing), aligned to ``prices``.
+
+    ``result[i]`` is the first RSI value once ``period`` price changes are
+    available (index ``period``); ``None`` before that or after a hole in
+    the input. A flat series (no gains and no losses) reads 50; gains with
+    zero losses read 100. No look-ahead.
+    """
+    if period < 1:
+        raise ValueError(f"period must be >= 1, got {period!r}")
+    result: List[Optional[float]] = [None] * len(prices)
+    avg_gain: Optional[float] = None
+    avg_loss: Optional[float] = None
+    gains: List[float] = []
+    losses: List[float] = []
+    prev: Optional[float] = None
+    for i, raw in enumerate(prices):
+        if raw is None:
+            prev = None
+            avg_gain = avg_loss = None
+            gains, losses = [], []
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            prev = None
+            avg_gain = avg_loss = None
+            gains, losses = [], []
+            continue
+        if not math.isfinite(value):
+            prev = None
+            avg_gain = avg_loss = None
+            gains, losses = [], []
+            continue
+        if prev is None:
+            prev = value
+            continue
+        delta = value - prev
+        prev = value
+        gain = max(delta, 0.0)
+        loss = max(-delta, 0.0)
+        if avg_gain is None or avg_loss is None:
+            gains.append(gain)
+            losses.append(loss)
+            if len(gains) < period:
+                continue
+            avg_gain = sum(gains) / period
+            avg_loss = sum(losses) / period
+        else:
+            avg_gain = (avg_gain * (period - 1) + gain) / period
+            avg_loss = (avg_loss * (period - 1) + loss) / period
+        if avg_loss == 0:
+            result[i] = 50.0 if avg_gain == 0 else 100.0
+        else:
+            result[i] = 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+    return result
+
+
+def bollinger_bands(
+    prices: Sequence[Optional[float]], period: int, stddev_multiple: float = 2.0
+) -> tuple[List[Optional[float]], List[Optional[float]], List[Optional[float]]]:
+    """Bollinger Bands: ``(middle, upper, lower)`` aligned to ``prices``.
+
+    The middle band is the SMA of ``period`` closes; the outer bands offset
+    it by ``stddev_multiple`` population standard deviations of the same
+    window. All three are ``None`` until a full window of finite prices is
+    available. No look-ahead.
+    """
+    if period < 1:
+        raise ValueError(f"period must be >= 1, got {period!r}")
+    if stddev_multiple < 0:
+        raise ValueError("stddev_multiple must be >= 0")
+    middle = sma(prices, period)
+    upper: List[Optional[float]] = [None] * len(prices)
+    lower: List[Optional[float]] = [None] * len(prices)
+    for i in range(len(prices)):
+        if i < period - 1 or middle[i] is None:
+            continue
+        window = prices[i - period + 1 : i + 1]
+        if any(v is None for v in window):
+            continue
+        try:
+            values = [float(v) for v in window if v is not None]
+        except (TypeError, ValueError):
+            continue
+        if len(values) != period or not all(math.isfinite(v) for v in values):
+            continue
+        mean = middle[i]
+        variance = sum((v - mean) ** 2 for v in values) / period
+        offset = stddev_multiple * math.sqrt(variance)
+        upper[i] = mean + offset
+        lower[i] = mean - offset
+    return middle, upper, lower
+
+
 def crossover(fast: List[Optional[float]], slow: List[Optional[float]]) -> List[bool]:
     """Element-wise strict crossover: ``fast[i] > slow[i] and fast[i-1] <= slow[i-1]``."""
     out: List[bool] = []

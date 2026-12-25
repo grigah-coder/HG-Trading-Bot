@@ -90,7 +90,7 @@ the same `TradingEngine`.
    1  Market data        fetch fresh bars per symbol (watchlist)
    2  Deal sync          read broker deal history → realized losses → risk engine
    3  HALT check         if the risk engine is halted, block new entries (exits still run)
-   4  Strategy           generate signals from bars (ma_cross / donchian)
+   4  Strategy           generate signals from bars (ma_cross / donchian / mean_reversion)
    5  Committee gate     (Phase A) Gemini director → EXECUTE / HOLD / CLOSE
    6  Position review    re-evaluate positions after missed/stale bars
    7  Risk approval      (gatekeeper) size, cap, approve/reject each signal
@@ -272,7 +272,8 @@ rows without broker IDs cannot be automatically deduplicated.
 ### Strategy, risk, scheduling, alerting
 
 See `.env.example` for the full annotated list (strategy: `STRATEGY=ma_cross |
-donchian`, MA/ATR/HTF/Donchian parameters, entry filters, risk limits,
+donchian | mean_reversion`, MA/ATR/HTF/Donchian/mean-reversion parameters,
+entry filters, risk limits,
 `SLEEPTIME`, `WATCHLIST`, Telegram settings, `BOT_LANGUAGE=en|ar` for Arabic
 Telegram messages, persistence paths, logging).
 
@@ -454,6 +455,15 @@ information. Configure suitable RLS/authentication before sharing a deployment.
   prior `DONCHIAN_PERIOD`-bar high/low **and** with the EMA trend; stops are
   `DONCHIAN_STOP_ATR_MULTIPLE` × ATR with target
   `DONCHIAN_REWARD_RISK` × stop distance.
+* **Mean reversion** (`STRATEGY=mean_reversion`): enter on the bounce back
+  inside a Bollinger band after a close outside it, with RSI turning away
+  from the extreme (`MR_*` parameters, ATR stops by default). Designed for
+  frequent range/scalp signals on short timeframes; the regime gate only
+  refuses entries in UNKNOWN/ABNORMAL/HIGH_VOLATILITY states, and the
+  strict committee consensus will veto most counter-trend bounces (pair
+  with `COMMITTEE_REQUIRE_CONSENSUS=false`). Like the other strategies it
+  has no demonstrated out-of-sample edge yet — validate with
+  `scripts/research.py --strategy mean_reversion` before Demo use.
 * **Sizing by risk** — quantity whose loss at the stop equals the risk budget,
   rounded **down** to the broker lot/step. The budget is the *lower* of the
   per-trade limit (`MAX_PORTFOLIO_RISK_PCT` of equity, default 0.25%) and the

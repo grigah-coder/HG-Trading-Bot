@@ -10,9 +10,18 @@ import pytest
 from trading_bot.config.settings import Settings
 from trading_bot.exceptions import StrategyError
 from trading_bot.strategy.base import Signal, Strategy
-from trading_bot.strategy.indicators import atr, crossover, crossunder, ema, sma
+from trading_bot.strategy.indicators import (
+    atr,
+    bollinger_bands,
+    crossover,
+    crossunder,
+    ema,
+    rsi,
+    sma,
+)
 from trading_bot.strategy.signals import (
     DonchianBreakoutStrategy,
+    MeanReversionStrategy,
     MovingAverageCrossStrategy,
 )
 
@@ -388,6 +397,168 @@ class TestDonchianBreakoutStrategy:
         assert strat.atr_period == 7
         assert strat.atr_stop_multiple == pytest.approx(2.5)
         assert strat.reward_risk == pytest.approx(2.0)
+
+
+# ---------------------------------------------------------------------------
+# RSI / Bollinger indicators and the mean-reversion strategy
+# ---------------------------------------------------------------------------
+
+class TestRSIAndBollinger:
+    def test_rsi_rising_series_is_100(self):
+        values = rsi([100.0 + i for i in range(20)], period=14)
+        assert values[-1] == pytest.approx(100.0)
+        assert values[13] is None
+        assert values[14] is not None
+
+    def test_rsi_flat_series_is_50(self):
+        assert rsi([100.0] * 20, period=14)[-1] == pytest.approx(50.0)
+
+    def test_rsi_falling_series_is_0(self):
+        assert rsi([200.0 - i for i in range(20)], period=7)[-1] == pytest.approx(0.0)
+
+    def test_rsi_invalid_period_raises(self):
+        with pytest.raises(ValueError):
+            rsi([1.0, 2.0], period=0)
+
+    def test_bollinger_flat_series_bands_collapse_to_mean(self):
+        mid, upper, lower = bollinger_bands([100.0] * 25, period=20, stddev_multiple=2.0)
+        assert mid[-1] == pytest.approx(100.0)
+        assert upper[-1] == pytest.approx(100.0)
+        assert lower[-1] == pytest.approx(100.0)
+        assert lower[18] is None
+
+    def test_bollinger_orders_bands(self):
+        mid, upper, lower = bollinger_bands(
+            [100.0 + (i % 7) for i in range(30)], period=20, stddev_multiple=2.0
+        )
+        assert lower[-1] <= mid[-1] <= upper[-1]
+
+    def test_bollinger_invalid_args_raise(self):
+        with pytest.raises(ValueError):
+            bollinger_bands([1.0], period=0)
+        with pytest.raises(ValueError):
+            bollinger_bands([1.0, 2.0], period=2, stddev_multiple=-1.0)
+
+
+class TestMeanReversionStrategy:
+    def _strat(self, **kwargs):
+        kwargs.setdefault("rsi_period", 7)
+        kwargs.setdefault("bb_period", 20)
+        kwargs.setdefault("bb_stddev", 2.0)
+        kwargs.setdefault("atr_period", 14)
+        return MeanReversionStrategy(**kwargs)
+
+    def _buy_bars(self):
+        closes = [100.0] * 20 + [98.0, 96.0, 94.0, 92.0, 90.0, 93.0]
+        return {"BTCUSDT": _ohlc_bars(closes)}
+
+    def _sell_bars(self):
+        closes = [100.0] * 20 + [102.0, 104.0, 106.0, 108.0, 110.0, 107.0]
+        return {"BTCUSDT": _ohlc_bars(closes)}
+
+    def test_buy_on_lower_band_reentry_with_rsi_turn(self):
+        (signal,) = self._strat().generate_signals(self._buy_bars())
+        assert signal["side"] == "buy"
+        assert signal["strategy_name"] == "mean_reversion"
+        assert signal["exit_only"] is False
+        assert signal["metadata"]["rsi"] < 55
+        assert signal["metadata"]["bb_lower"] < signal["metadata"]["bb_mid"]
+
+    def test_sell_on_upper_band_reentry_with_rsi_turn(self):
+        (signal,) = self._strat().generate_signals(self._sell_bars())
+        assert signal["side"] == "sell"
+        assert signal["metadata"]["rsi"] > 45
+        assert signal["metadata"]["bb_upper"] > signal["metadata"]["bb_mid"]
+
+    def test_flat_series_no_signal(self):
+        strat = self._strat()
+        assert strat.generate_signals({"BTCUSDT": _ohlc_bars([100.0] * 40)}) == []
+
+    def test_insufficient_bars_no_signal(self):
+        strat = self._strat()
+        assert strat.generate_signals({"BTCUSDT": _ohlc_bars([100.0, 90.0, 95.0])}) == []
+
+    def test_same_bar_does_not_emit_twice(self):
+        strat = self._strat()
+        bars = self._buy_bars()
+        assert len(strat.generate_signals(bars)) == 1
+        assert strat.generate_signals(bars) == []
+
+    def test_desired_side_at_band_extremes(self):
+        strat = self._strat()
+        stretched_down = _ohlc_bars([100.0] * 20 + [98.0, 96.0, 94.0, 92.0, 90.0])
+        stretched_up = _ohlc_bars([100.0] * 20 + [102.0, 104.0, 106.0, 108.0, 110.0])
+        flat = _ohlc_bars([100.0] * 30)
+        assert strat.desired_side(stretched_down) == "buy"
+        assert strat.desired_side(stretched_up) == "sell"
+        assert strat.desired_side(flat) is None
+        assert strat.desired_side(_ohlc_bars([1.0, 2.0])) is None
+
+    def test_atr_stops_use_configured_multiples(self):
+        strat = self._strat(
+            rsi_period=3, bb_period=5, bb_stddev=1.0,
+            atr_period=2, atr_stop_multiple=1.5, atr_take_profit_multiple=2.0,
+        )
+        (signal,) = strat.generate_signals(self._buy_bars())
+        assert signal["metadata"]["stop_source"] == "atr"
+        assert signal["take_profit_pct"] / signal["stop_loss_pct"] == pytest.approx(2.0 / 1.5)
+
+    def test_fixed_stops_when_atr_disabled(self):
+        (signal,) = self._strat(atr_period=0).generate_signals(self._buy_bars())
+        assert signal["metadata"]["stop_source"] == "pct"
+        assert signal["stop_loss_pct"] == pytest.approx(0.012)
+        assert signal["take_profit_pct"] == pytest.approx(0.04)
+
+    def test_regime_guard_blocks_entry_but_keeps_exit(self):
+        # 26 bars are below the regime lookback, so the regime classifies
+        # UNKNOWN and the bounce becomes exit-only rather than an entry.
+        strat = MeanReversionStrategy(
+            settings=Settings(regime_filter_enabled=True),
+            rsi_period=7, bb_period=20, bb_stddev=2.0, atr_period=14,
+        )
+        (signal,) = strat.generate_signals(self._buy_bars())
+        assert signal["exit_only"] is True
+        assert signal["metadata"]["regime"]["state"] == "UNKNOWN"
+
+    def test_invalid_parameters_raise(self):
+        with pytest.raises(StrategyError):
+            MeanReversionStrategy(rsi_period=1)
+        with pytest.raises(StrategyError):
+            MeanReversionStrategy(rsi_oversold=60.0)
+        with pytest.raises(StrategyError):
+            MeanReversionStrategy(rsi_overbought=40.0)
+        with pytest.raises(StrategyError):
+            MeanReversionStrategy(rsi_oversold=70.0, rsi_overbought=60.0)
+        with pytest.raises(StrategyError):
+            MeanReversionStrategy(bb_period=1)
+        with pytest.raises(StrategyError):
+            MeanReversionStrategy(bb_stddev=0.0)
+        with pytest.raises(StrategyError):
+            MeanReversionStrategy(atr_stop_multiple=0.0)
+        with pytest.raises(StrategyError):
+            MeanReversionStrategy(atr_take_profit_multiple=0.0)
+
+    def test_settings_supply_defaults(self):
+        strat = MeanReversionStrategy(
+            settings=Settings(
+                mr_rsi_period=7,
+                mr_rsi_oversold=25.0,
+                mr_rsi_overbought=75.0,
+                mr_bb_period=15,
+                mr_bb_stddev=2.5,
+                mr_atr_period=10,
+                mr_stop_atr_multiple=2.0,
+                mr_take_profit_atr_multiple=3.0,
+            )
+        )
+        assert strat.rsi_period == 7
+        assert strat.rsi_oversold == pytest.approx(25.0)
+        assert strat.rsi_overbought == pytest.approx(75.0)
+        assert strat.bb_period == 15
+        assert strat.bb_stddev == pytest.approx(2.5)
+        assert strat.atr_period == 10
+        assert strat.atr_stop_multiple == pytest.approx(2.0)
+        assert strat.atr_take_profit_multiple == pytest.approx(3.0)
 
 
 # ---------------------------------------------------------------------------

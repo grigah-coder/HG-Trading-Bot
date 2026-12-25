@@ -151,8 +151,9 @@ class Settings(BaseModel):
     # Higher-timeframe trend filter (closed bars only). Empty disables it.
     htf_timeframe: str = Field(default="")
     htf_trend_period: int = Field(default=30, ge=1)
-    # Strategy selection: "ma_cross" (dual-SMA baseline) or "donchian"
-    # (Donchian channel breakout with an EMA trend filter).
+    # Strategy selection: "ma_cross" (dual-SMA baseline), "donchian"
+    # (Donchian channel breakout with an EMA trend filter), or
+    # "mean_reversion" (Bollinger bounce with RSI confirmation).
     strategy: str = Field(default="ma_cross")
     # Donchian breakout parameters (used when strategy="donchian"): enter
     # on a close beyond the prior channel_period-bar high/low, only with
@@ -164,6 +165,21 @@ class Settings(BaseModel):
     donchian_atr_period: int = Field(default=14, ge=0)
     donchian_stop_atr_multiple: float = Field(default=2.0, gt=0)
     donchian_reward_risk: float = Field(default=3.0, gt=0)
+    # Mean-reversion parameters (used when strategy="mean_reversion"):
+    # enter long when a close that breached the lower Bollinger band
+    # re-enters it while RSI turns up from oversold territory; mirror for
+    # shorts at the upper band. Unlike the trend strategies, this one is
+    # designed for range/scalp conditions on short timeframes, so the
+    # regime filter only blocks entries in UNKNOWN/ABNORMAL/
+    # HIGH_VOLATILITY states (see MeanReversionStrategy).
+    mr_rsi_period: int = Field(default=14, ge=2)
+    mr_rsi_oversold: float = Field(default=30.0, gt=0, lt=50)
+    mr_rsi_overbought: float = Field(default=70.0, gt=50, lt=100)
+    mr_bb_period: int = Field(default=20, ge=2)
+    mr_bb_stddev: float = Field(default=2.0, gt=0)
+    mr_atr_period: int = Field(default=14, ge=0)
+    mr_stop_atr_multiple: float = Field(default=1.5, gt=0)
+    mr_take_profit_atr_multiple: float = Field(default=2.0, gt=0)
 
     # New entries require a directional, non-abnormal market regime.
     # Exit signals are never suppressed by this filter.
@@ -363,8 +379,10 @@ class Settings(BaseModel):
     @classmethod
     def _validate_strategy(cls, value: str) -> str:
         normalized = str(value).strip().lower()
-        if normalized not in {"ma_cross", "donchian"}:
-            raise ValueError("STRATEGY must be 'ma_cross' or 'donchian'")
+        if normalized not in {"ma_cross", "donchian", "mean_reversion"}:
+            raise ValueError(
+                "STRATEGY must be 'ma_cross', 'donchian', or 'mean_reversion'"
+            )
         return normalized
 
     @field_validator("supabase_owner_id")
@@ -419,6 +437,10 @@ class Settings(BaseModel):
         if self.stop_loss_min_pct > self.stop_loss_max_pct:
             raise ValueError(
                 "STOP_LOSS_MIN_PCT must not exceed STOP_LOSS_MAX_PCT"
+            )
+        if self.mr_rsi_oversold >= self.mr_rsi_overbought:
+            raise ValueError(
+                "MR_RSI_OVERSOLD must be below MR_RSI_OVERBOUGHT"
             )
         return self
 
@@ -575,6 +597,16 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
             os.getenv("DONCHIAN_STOP_ATR_MULTIPLE", "2.0")
         ),
         donchian_reward_risk=float(os.getenv("DONCHIAN_REWARD_RISK", "3.0")),
+        mr_rsi_period=int(os.getenv("MR_RSI_PERIOD", "14")),
+        mr_rsi_oversold=float(os.getenv("MR_RSI_OVERSOLD", "30")),
+        mr_rsi_overbought=float(os.getenv("MR_RSI_OVERBOUGHT", "70")),
+        mr_bb_period=int(os.getenv("MR_BB_PERIOD", "20")),
+        mr_bb_stddev=float(os.getenv("MR_BB_STDDEV", "2.0")),
+        mr_atr_period=int(os.getenv("MR_ATR_PERIOD", "14")),
+        mr_stop_atr_multiple=float(os.getenv("MR_STOP_ATR_MULTIPLE", "1.5")),
+        mr_take_profit_atr_multiple=float(
+            os.getenv("MR_TAKE_PROFIT_ATR_MULTIPLE", "2.0")
+        ),
         regime_filter_enabled=_env_bool("REGIME_FILTER_ENABLED", True),
         regime_lookback=int(os.getenv("REGIME_LOOKBACK", "50")),
         regime_min_efficiency=float(os.getenv("REGIME_MIN_EFFICIENCY", "0.28")),

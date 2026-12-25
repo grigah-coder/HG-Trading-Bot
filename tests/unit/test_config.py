@@ -243,6 +243,33 @@ def test_strategy_env_loading(monkeypatch):
     assert settings.donchian_ema_period == 150
 
 
+def test_mean_reversion_env_loading(monkeypatch):
+    monkeypatch.setenv("STRATEGY", "mean_reversion")
+    monkeypatch.setenv("MR_RSI_PERIOD", "7")
+    monkeypatch.setenv("MR_RSI_OVERSOLD", "25")
+    monkeypatch.setenv("MR_RSI_OVERBOUGHT", "75")
+    monkeypatch.setenv("MR_BB_PERIOD", "15")
+    monkeypatch.setenv("MR_BB_STDDEV", "2.5")
+    monkeypatch.setenv("MR_ATR_PERIOD", "10")
+    monkeypatch.setenv("MR_STOP_ATR_MULTIPLE", "2.0")
+    monkeypatch.setenv("MR_TAKE_PROFIT_ATR_MULTIPLE", "3.0")
+    settings = load_settings()
+    assert settings.strategy == "mean_reversion"
+    assert settings.mr_rsi_period == 7
+    assert settings.mr_rsi_oversold == 25.0
+    assert settings.mr_rsi_overbought == 75.0
+    assert settings.mr_bb_period == 15
+    assert settings.mr_bb_stddev == 2.5
+    assert settings.mr_atr_period == 10
+    assert settings.mr_stop_atr_multiple == 2.0
+    assert settings.mr_take_profit_atr_multiple == 3.0
+
+
+def test_mr_rsi_band_order_is_validated():
+    with pytest.raises(ValueError, match="mr_rsi_oversold"):
+        Settings(mr_rsi_oversold=80.0, mr_rsi_overbought=70.0)
+
+
 def test_load_settings_reads_news_sentiment_env(monkeypatch):
     monkeypatch.setenv("NEWS_SENTIMENT_ENABLED", "true")
     monkeypatch.setenv("NEWS_FEED_URL", "https://example.invalid/feed.xml")

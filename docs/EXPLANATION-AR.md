@@ -56,6 +56,7 @@ Binance Demo (Testnet)          Supabase                 المتصفح (الم�
 - `STRATEGY=ma_cross`: تقاطع متوسط متحرك سريع (10) فوق/تحت بطيء (30). تقاطع للأعلى = إشارة شراء، وللأسفل = إشارة بيع (البيع على المكشوف مفعّل `ALLOW_SHORT=true`).
 - الإشارة تُولّد مرة واحدة لكل شمعة (`symbol + side + timestamp`) حتى لا تتكرر بعدّة دورات.
 - البديل: `STRATEGY=donchian` — اختراق أعلى/أدنى قناة 20 شمعة مع فلتر EMA(200)، ووقف/هدف بمسافة ATR.
+- بديل ثالث للنشاط العالي: `STRATEGY=mean_reversion` — شراء عند ارتداد الإغلاق إلى داخل الحد السفلي لبولينجر (20, 2σ) بعد إغلاق خارجه مع تحوّل RSI صاعداً من التشبع البيعي، وبيع بالعكس عند الحد العلوي. مصممة للتداول المتكرر في السوق العرضي على إطارات قصيرة (1m)، ووقفها/هدفها بمسافة ATR (`MR_*`). ملحوظة مهمة: فلتر النظام فيها لا يرفض إلا حالات UNKNOWN/ABNORMAL/HIGH_VOLATILITY (لا يطلب اتجاهاً)، وإجماع اللجنة الصارم (`REQUIRE_CONSENSUS=true`) يرفض أغلب ارتداداتها العكسية للاتجاه — استعمل معها `false`. وككل الاستراتيجيات: لا أفضلية مثبتة خارج العينة بعد؛ تحقق بـ `scripts/research.py --strategy mean_reversion` قبل الاعتماد.
 - **فلتر النظام (Regime)**: مفعّل افتراضياً — الدخول فقط عندما يكون السوق في اتجاه واضح وغير متقلب بشكل شاذ (كفاءة ≥ 0.28، تقلب ≤ 2.5×،‏ ATR ≤ 5%).
 - **فلتر جودة الإشارة**: مطفي افتراضياً (`SIGNAL_QUALITY_FILTER_ENABLED=false`)؛ إن فُعّل تُرفض الإشارات ذات الدرجة < `MIN_SIGNAL_QUALITY`.
 
@@ -140,7 +141,7 @@ Binance Demo (Testnet)          Supabase                 المتصفح (الم�
 
 - `WATCHLIST=BTCUSDT` — الرموز المراقبة (افصل بفاصلة لعدة رموز، لكن التنفيذ الحالي BTC فقط).
 - `SLEEPTIME=1M` — كل دورة بعد دقيقة (1M=دقيقة، 30S=30 ثانية، رقم مجرد=ثوانٍ).
-- `STRATEGY=ma_cross|donchian`.
+- `STRATEGY=ma_cross|donchian|mean_reversion`، ومعلمات الارتداد: `MR_RSI_PERIOD=14`، ‏`MR_RSI_OVERSOLD=30`، ‏`MR_RSI_OVERBOUGHT=70`، ‏`MR_BB_PERIOD=20`، ‏`MR_BB_STDDEV=2.0`، ‏`MR_ATR_PERIOD=14`، ‏`MR_STOP_ATR_MULTIPLE=1.5`، ‏`MR_TAKE_PROFIT_ATR_MULTIPLE=2.0`.
 - معلمات MA: `MA_FAST_PERIOD=10`، `MA_SLOW_PERIOD=30` (غير موجودة في المثال، قيم الكود الافتراضية).
 - معلمات Donchian: `DONCHIAN_PERIOD=20`، ‏`DONCHIAN_EMA_PERIOD=200`، ‏`DONCHIAN_ATR_PERIOD=14`، ‏`DONCHIAN_STOP_ATR_MULTIPLE=2.0`، ‏`DONCHIAN_REWARD_RISK=3.0`.
 - `ALLOW_SHORT=true`، وATR stops (`ATR_PERIOD=0` مطفي افتراضياً؛ ‏`ATR_STOP_MULTIPLE=1.5`، ‏`ATR_TAKE_PROFIT_MULTIPLE=3.0`)، وفلتر الاتجاه الأعلى `HTF_TIMEFRAME` (فارغ=مطفي، `HTF_TREND_PERIOD=30`).
