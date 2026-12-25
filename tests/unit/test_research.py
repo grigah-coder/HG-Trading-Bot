@@ -190,6 +190,7 @@ def test_parser_strategy_defaults():
     assert args.donchian_period == 20
     assert args.donchian_ema_period == 200
     assert args.donchian_reward_risk == 3.0
+    assert args.disable_regime_filter is False
 
 
 def test_donchian_run_once_trades_on_trend():
@@ -204,3 +205,10 @@ def test_donchian_run_once_trades_on_trend():
     )
     assert report["trade_count"] > 0
     assert all(t["side"] in {"buy", "sell"} for t in report["trades"])
+
+
+
+def test_research_can_run_with_runtime_regime_filter_enabled():
+    report = _run(_bars(1200), regime_filter_enabled=True)
+    assert report["regime_filter"]["enabled"] is True
+    assert report["regime_filter"]["lookback"] == 50
