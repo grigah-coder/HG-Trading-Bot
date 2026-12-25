@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 from enum import Enum
 from pathlib import Path
+from uuid import UUID
 from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
@@ -336,6 +337,17 @@ class Settings(BaseModel):
             raise ValueError("STRATEGY must be 'ma_cross' or 'donchian'")
         return normalized
 
+    @field_validator("supabase_owner_id")
+    @classmethod
+    def _validate_supabase_owner_id(cls, value: str) -> str:
+        normalized = str(value or "").strip()
+        if not normalized:
+            return ""
+        try:
+            return str(UUID(normalized))
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise ValueError("SUPABASE_OWNER_ID must be a valid Auth user UUID") from exc
+
     @field_validator("bot_language")
     @classmethod
     def _validate_bot_language(cls, value: str) -> str:
@@ -353,6 +365,10 @@ class Settings(BaseModel):
         Binance must stay on the testnet. Real-money trading is never
         enabled by this repository.
         """
+        if self.supabase_enabled and not self.supabase_owner_id:
+            raise ValueError(
+                "SUPABASE_OWNER_ID is required when SUPABASE_ENABLED=true"
+            )
         if self.live_trading_enabled:
             raise ValueError(
                 "LIVE_TRADING_ENABLED is true; live trading is disabled by design"
