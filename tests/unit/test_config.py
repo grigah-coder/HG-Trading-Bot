@@ -54,6 +54,8 @@ def test_binance_defaults():
     assert settings.watchlist == ["BTCUSDT"]
     assert settings.state_api_host == "127.0.0.1"
     assert settings.strategy == "ma_cross"
+    assert settings.regime_filter_enabled is True
+    assert settings.regime_lookback == 50
 
 
 def test_binance_config_returns_connection_dict():
