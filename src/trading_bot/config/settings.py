@@ -134,7 +134,7 @@ class Settings(BaseModel):
     indicator_timeframe: str = Field(default="5 minutes")
     indicator_lookback: int = Field(default=200, ge=1)
     # Bars requested by ``--backtest``.
-    backtest_bars: int = Field(default=20000, ge=100)
+    backtest_bars: int = Field(default=100000, ge=100)
     # Commission charged by ``--backtest``, in account currency per lot per
     # fill. ``None``: whatever the contract specification says, normally 0.
     backtest_commission_per_lot: Optional[float] = Field(default=None, ge=0)
