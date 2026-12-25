@@ -86,8 +86,10 @@ def test_tick_size_precision_and_unknown_contract_fail_closed():
 
 def test_invalid_order_quantity_never_reaches_exchange():
     broker = adapter(Client())
-    assert broker.submit_order({"side": "buy", "quantity": float("nan")}) is None
-    assert broker.submit_order({"side": "invalid", "quantity": 1}) is None
+    with pytest.raises(OrderRejectedError):
+        broker.submit_order({"side": "buy", "quantity": float("nan")})
+    with pytest.raises(OrderRejectedError):
+        broker.submit_order({"side": "invalid", "quantity": 1})
 
 
 def test_engine_preserves_unknown_portfolio_and_does_not_prune():
