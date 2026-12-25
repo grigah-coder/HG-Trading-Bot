@@ -69,7 +69,7 @@ def test_strategy_regime_filter_blocks_entries_but_emits_exit_only_signal():
     settings = Settings(
         regime_filter_enabled=True,
         regime_lookback=50,
-        regime_min_efficiency=1.0,
+        regime_max_atr_pct=0.0001,
     )
     strategy = MovingAverageCrossStrategy(
         settings=settings, fast_period=3, slow_period=5,
