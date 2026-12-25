@@ -189,6 +189,7 @@ def _build_supervisor(settings: Settings):
         trail_pct=settings.supervisor_trail_pct,
         trail_r=settings.supervisor_trail_r,
         default_stop_pct=settings.stop_loss_pct,
+        state_file=settings.supervisor_state_file,
     )
 
 
