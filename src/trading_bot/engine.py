@@ -272,7 +272,7 @@ class TradingEngine:
         """
         if not self.settings.is_paper():
             raise ConfigurationError(
-                "system is not configured for paper/testnet trading; "
+                "system is not configured for paper/Binance Demo Trading; "
                 "refusing to start"
             )
         unsupported = requires_demo_validation(self.settings.watchlist)
