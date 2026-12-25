@@ -223,7 +223,7 @@ def test_engine_validation_paper_only():
     )
     state = AppState()
     engine = TradingEngine(settings=settings, state=state)
-    with pytest.raises(ConfigurationError, match="paper/testnet trading"):
+    with pytest.raises(ConfigurationError, match="paper/Binance Demo Trading"):
         engine.validate()
 
 
