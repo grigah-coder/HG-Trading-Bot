@@ -217,6 +217,11 @@ def run_once(
     events: Any,
     max_spread_pct: float,
     warmup_bars: Optional[List[Dict[str, Any]]] = None,
+    regime_filter_enabled: bool = False,
+    regime_lookback: int = 50,
+    regime_min_efficiency: float = 0.28,
+    regime_high_volatility_ratio: float = 2.5,
+    regime_max_atr_pct: float = 0.05,
     strategy_name: str = "ma_cross",
     donchian_period: int = 20,
     donchian_ema_period: int = 200,
@@ -236,6 +241,11 @@ def run_once(
         atr_period=atr_period,
         htf_timeframe=htf_timeframe,
         htf_trend_period=htf_period,
+        regime_filter_enabled=regime_filter_enabled,
+        regime_lookback=regime_lookback,
+        regime_min_efficiency=regime_min_efficiency,
+        regime_high_volatility_ratio=regime_high_volatility_ratio,
+        regime_max_atr_pct=regime_max_atr_pct,
     )
     # Buy-and-hold enters once, at the first price.
     first_close = float(bars[0]["close"])
@@ -255,7 +265,7 @@ def run_once(
     )
     if strategy_name == "donchian":
         strategy = DonchianBreakoutStrategy(
-            settings=None,
+            settings=settings,
             channel_period=donchian_period,
             ema_period=donchian_ema_period,
             stop_loss_pct=stop_pct,
@@ -266,7 +276,7 @@ def run_once(
         )
     else:
         strategy = MovingAverageCrossStrategy(
-            settings=None,
+            settings=settings,
             fast_period=fast,
             slow_period=slow,
             stop_loss_pct=stop_pct,
@@ -306,6 +316,13 @@ def run_once(
         slippage_pct=slippage_pct,
         periods_per_year=periods_per_year,
     )
+    report["regime_filter"] = {
+        "enabled": settings.regime_filter_enabled,
+        "lookback": settings.regime_lookback,
+        "min_efficiency": settings.regime_min_efficiency,
+        "high_volatility_ratio": settings.regime_high_volatility_ratio,
+        "max_atr_pct": settings.regime_max_atr_pct,
+    }
     report["trades"] = [t.to_dict() for t in result.trades]
     if not result.trades and result.signals_rejected:
         report["warning"] = (
@@ -335,6 +352,14 @@ def _parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--htf", default="", help='Trend-filter timeframe, e.g. "4 hour".')
     parser.add_argument("--htf-period", type=int, default=30)
     parser.add_argument("--long-only", action="store_true", help="Disable shorts (baseline).")
+    parser.add_argument(
+        "--disable-regime-filter", action="store_true",
+        help="Disable the directional/range/volatility entry filter (not the runtime default).",
+    )
+    parser.add_argument("--regime-lookback", type=int, default=50)
+    parser.add_argument("--regime-min-efficiency", type=float, default=0.28)
+    parser.add_argument("--regime-high-volatility-ratio", type=float, default=2.5)
+    parser.add_argument("--regime-max-atr-pct", type=float, default=0.05)
     parser.add_argument("--baseline", action="store_true",
                         # %% renders as a single % in --help (argparse %-formats
                         # help strings; Python 3.14 validates them eagerly).
@@ -405,6 +430,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.htf = ""
         args.long_only = True
         args.strategy = "ma_cross"
+        args.disable_regime_filter = True
 
     events = None
     if args.events:
@@ -438,6 +464,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         timeframe=args.timeframe,
         events=events,
         max_spread_pct=args.max_spread_pct,
+        regime_filter_enabled=not args.disable_regime_filter,
+        regime_lookback=args.regime_lookback,
+        regime_min_efficiency=args.regime_min_efficiency,
+        regime_high_volatility_ratio=args.regime_high_volatility_ratio,
+        regime_max_atr_pct=args.regime_max_atr_pct,
         strategy_name=args.strategy,
         donchian_period=args.donchian_period,
         donchian_ema_period=args.donchian_ema_period,
