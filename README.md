@@ -470,12 +470,12 @@ buy-and-hold gold on the same capital:
 
 ```bash
 # Baseline (MA crossover, long-only, fixed % stops) — the reference variant.
-python scripts/research.py --data data/xauusdt_h1_train.csv --baseline \
+python scripts/research.py --data data/btcusdt_h1_train.csv --baseline \
     --walk-forward --events data/USD_high_impact_events.csv --log variants.jsonl
 
 # Upgraded switches: ATR stops, H4 trend filter, long+short
-python scripts/research.py --data data/xauusdt_h1_train.csv \
-    --htf-data data/xauusdt_h4_train.csv --atr-period 14 --htf "4 hour" \
+python scripts/research.py --data data/btcusdt_h1_train.csv \
+    --htf-data data/btcusdt_h4_train.csv --atr-period 14 --htf "4 hour" \
     --walk-forward --per-year
 ```
 
