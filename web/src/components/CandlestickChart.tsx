@@ -13,7 +13,7 @@ function intervalLabel(interval: ChartInterval, barsAgo: number, candle?: Candle
     const iso = new Date(candle.timestamp).toISOString();
     return interval === '1d' ? iso.slice(5, 10) : `${iso.slice(5, 10)} ${iso.slice(11, 16)}`;
   }
-  const minutes = barsAgo * ({ '5m': 5, '15m': 15, '1h': 60, '4h': 240, '1d': 1440 }[interval]);
+  const minutes = barsAgo * ({ '1m': 1, '5m': 5, '15m': 15, '1h': 60, '4h': 240, '1d': 1440 }[interval]);
   if (!minutes) return 'LATEST';
   if (minutes >= 1440) return `−${Math.round(minutes / 1440)}d`;
   if (minutes >= 60) return `−${Math.round(minutes / 60)}h`;

@@ -269,6 +269,33 @@ trading loop; unavailable snapshots are not published as flat accounts. Apply
 to the existing Supabase database before enabling income publication. Older
 rows without broker IDs cannot be automatically deduplicated.
 
+**Website shows "no connection" / old data while the bot keeps trading?**
+Publishing is read-only telemetry and never blocks trading, so a broken
+bot↔website link fails silently in the UI. Usual causes, in order:
+(1) the bot was *started* with `SUPABASE_ENABLED=false` or incomplete
+`SUPABASE_*` values — fix `.env` and, with current code, the publisher
+hot-reloads it within ~15s **without restarting the bot**; for a bot already
+running older code, use the sidecar below instead of stopping it;
+(2) `SUPABASE_URL` pasted with a trailing `/rest/v1` (now auto-stripped) or
+`SUPABASE_SERVICE_KEY` set to a publishable (`sb_publishable_...`) key —
+writes need the secret (`sb_secret_...`, sent via the `apikey` header only)
+or legacy `service_role` JWT; (3) `SUPABASE_OWNER_ID` differs from the
+website login user — RLS then hides every row; (4) the website was built
+before `NEXT_PUBLIC_SUPABASE_*` were set (redeploy the site only).
+
+```powershell
+# Sidecar: reconnects the dashboard next to the ALREADY-RUNNING bot.
+# Read-only (account/positions/closed candles), never touches the bot
+# process or its positions. Separate terminal, same venv/.env:
+.\venv\Scripts\python.exe scripts\publish_state.py --once   # diagnose + one publish
+.\venv\Scripts\python.exe scripts\publish_state.py          # loop; Ctrl+C stops only the sidecar
+```
+
+Stop the sidecar before restarting the bot on fixed code (the bot then
+publishes itself). If the broker drops out after a good snapshot, the
+publisher now re-sends the last complete state marked `data_stale=true`
+instead of letting the dashboard freeze on an ancient timestamp.
+
 ### Strategy, risk, scheduling, alerting
 
 See `.env.example` for the full annotated list (the only strategy is mean

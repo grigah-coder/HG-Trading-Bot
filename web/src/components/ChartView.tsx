@@ -19,7 +19,7 @@ import BotPositions from './BotPositions';
 import Dialog from './Dialog';
 
 const INTERVALS: Array<{ id: ChartInterval; label: string }> = [
-  { id: '5m', label: '5 د' }, { id: '15m', label: '15 د' },
+  { id: '1m', label: '1 د' }, { id: '5m', label: '5 د' }, { id: '15m', label: '15 د' },
   { id: '1h', label: 'ساعة' }, { id: '4h', label: '4 س' }, { id: '1d', label: 'يوم' },
 ];
 

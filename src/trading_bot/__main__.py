@@ -25,13 +25,13 @@ import uuid
 from typing import Any
 
 from trading_bot.analysts import (
-    ATRAnalyst,
     Analyst,
+    ATRAnalyst,
     BollingerAnalyst,
     MomentumAnalyst,
     SentimentAnalyst,
 )
-from trading_bot.api.publisher import StatePublisher
+from trading_bot.api.publisher import HotReloadStatePublisher, StatePublisher
 from trading_bot.api.server import StateAPIServer
 from trading_bot.backtest.engine import (
     BacktestConfig,
@@ -40,7 +40,7 @@ from trading_bot.backtest.engine import (
 )
 from trading_bot.broker.binance_adapter import BinanceBrokerAdapter
 from trading_bot.committee.engine import Committee
-from trading_bot.config.settings import Settings, load_settings
+from trading_bot.config.settings import Settings, default_env_file, load_settings
 from trading_bot.data.binance_provider import BinanceDataProvider
 from trading_bot.data.news_sentiment import NewsSentimentProvider
 from trading_bot.db.repository import Repository
@@ -183,26 +183,42 @@ def _build_supervisor(settings: Settings):
 
 
 def _build_state_publisher(settings: Settings):
-    """Build the Phase C Supabase state publisher, or ``None`` if disabled."""
+    """Build the Phase C Supabase state publisher (hot-reloadable).
+
+    Always returns a publisher object: when Supabase is disabled or
+    incomplete at startup it stays a no-op but re-reads ``.env`` while the
+    bot runs, so fixing ``SUPABASE_*`` in ``.env`` reconnects the dashboard
+    without stopping/restarting the trading process.
+    """
     cfg = settings.supabase_config()
+    initial: StatePublisher | None = None
     if not cfg.get("enabled", False):
-        logger.info("Supabase state publishing disabled")
-        return None
-    if not cfg.get("url") or not cfg.get("service_key") or not cfg.get("owner_id"):
+        logger.info(
+            "Supabase state publishing disabled at startup; edit SUPABASE_* "
+            "in .env while the bot runs and publishing will auto-enable "
+            "(no restart needed)"
+        )
+    elif not cfg.get("url") or not cfg.get("service_key") or not cfg.get("owner_id"):
         logger.warning(
             "SUPABASE_ENABLED=true requires SUPABASE_URL, SUPABASE_SERVICE_KEY "
-            "and SUPABASE_OWNER_ID; state publishing will be a no-op"
+            "and SUPABASE_OWNER_ID; publishing inactive until .env is fixed "
+            "(hot-reload will enable it without a restart)"
         )
-        return None
-    logger.info("Supabase state publishing enabled -> %s", cfg["url"])
-    return StatePublisher(
-        url=cfg["url"],
-        service_key=cfg["service_key"],
-        owner_id=cfg["owner_id"],
-        publish_state=cfg.get("publish_state", True),
-        publish_signals=cfg.get("publish_signals", True),
-        publish_trades=cfg.get("publish_trades", True),
-    )
+    else:
+        initial = StatePublisher(
+            url=cfg["url"],
+            service_key=cfg["service_key"],
+            owner_id=cfg["owner_id"],
+            publish_state=cfg.get("publish_state", True),
+            publish_signals=cfg.get("publish_signals", True),
+            publish_trades=cfg.get("publish_trades", True),
+        )
+        logger.info(
+            "Supabase state publishing enabled -> %s (auto-reloads if .env "
+            "changes; no restart needed)",
+            cfg["url"],
+        )
+    return HotReloadStatePublisher(default_env_file(), initial=initial)
 
 
 def _build_components(settings, state: AppState):

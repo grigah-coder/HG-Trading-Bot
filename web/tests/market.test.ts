@@ -23,6 +23,17 @@ test('accepts recent, closed and contiguous bot candles', () => {
   assert.equal(parsed?.symbols.BTCUSDT.at(-1)?.timestamp, snapshot - interval);
 });
 
+test('accepts the bot default 1m candles', () => {
+  const step = 60_000;
+  const rows = Array.from({ length: 30 }, (_, i) => ({
+    timestamp: snapshot - (30 - i) * step,
+    open: 100, high: 103, low: 99, close: 101 + i / 100, volume: 0,
+  }));
+  const parsed = parseMarketData(raw(rows, '1m'), snapshot);
+  assert.equal(parsed?.timeframe, '1m');
+  assert.equal(parsed?.symbols.BTCUSDT.length, 30);
+});
+
 test('rejects stale, incomplete and too-short chart histories', () => {
   assert.equal(parseMarketData(raw(candles()), snapshot + 3 * interval), null);
   assert.equal(parseMarketData(raw(candles(20)), snapshot), null);

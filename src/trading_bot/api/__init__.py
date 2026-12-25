@@ -6,6 +6,6 @@ The bot writes with the service key (bypasses RLS); the dashboard reads and
 subscribes with the anon key via Supabase Realtime.
 """
 
-from trading_bot.api.publisher import StatePublisher
+from trading_bot.api.publisher import HotReloadStatePublisher, StatePublisher
 
-__all__ = ["StatePublisher"]
+__all__ = ["HotReloadStatePublisher", "StatePublisher"]

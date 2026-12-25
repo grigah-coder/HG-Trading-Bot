@@ -4,7 +4,7 @@
 import type { AssetId } from './types';
 
 export type MarketId = Exclude<AssetId, 'all'>;
-export type ChartInterval = '5m' | '15m' | '1h' | '4h' | '1d';
+export type ChartInterval = '1m' | '5m' | '15m' | '1h' | '4h' | '1d';
 
 export interface Market {
   id: MarketId;
@@ -53,7 +53,7 @@ function noise(index: number, seed: number): number {
 
 /** Generate a reproducible sample series; it is deliberately not a market feed. */
 export function exampleCandles(market: Market, interval: ChartInterval): Candle[] {
-  const seeds: Record<ChartInterval, number> = { '5m': 1, '15m': 2, '1h': 3, '4h': 4, '1d': 5 };
+  const seeds: Record<ChartInterval, number> = { '1m': 0, '5m': 1, '15m': 2, '1h': 3, '4h': 4, '1d': 5 };
   const seed = seeds[interval] + (market.id === 'gold' ? 6 : market.id === 'eur' ? 12 : 0);
   const anchors = [0.925, 0.914, 0.929, 0.922, 0.941, 0.936, 0.955, 0.948, 0.964, 0.957, 0.973, 0.970, 0.989, 0.982, 0.997, 1];
   const count = 96;

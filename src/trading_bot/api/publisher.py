@@ -4,14 +4,22 @@ Each iteration the bot upserts a read-only snapshot of its testnet state to
 Supabase. The web dashboard polls these tables. Writes use the service key
 (bypasses Row Level Security); publication errors are logged and never affect
 the trading loop.
+
+``HotReloadStatePublisher`` wraps a publisher and re-reads the ``SUPABASE_*``
+values from the ``.env`` file while the bot keeps running, so fixing the
+configuration no longer requires stopping the trading process.
 """
 
 from __future__ import annotations
 
 import math
 import re
+import threading
+import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from uuid import UUID
 
 from trading_bot.logging_config import get_logger
 
@@ -21,6 +29,44 @@ try:  # requests is a runtime dependency; keep the import soft for tests.
     import requests
 except Exception:  # pragma: no cover - only without the dependency
     requests = None  # type: ignore[assignment]
+
+try:  # python-dotenv is a runtime dependency; soft-import for tests.
+    from dotenv import dotenv_values
+except Exception:  # pragma: no cover - only without the dependency
+    dotenv_values = None  # type: ignore[assignment]
+
+_TRUE_VALUES = {"1", "true", "yes", "y", "on"}
+
+
+def _normalize_supabase_url(url: str) -> str:
+    """Strip trailing slashes and a pasted ``/rest/v1`` suffix.
+
+    Users commonly paste ``https://<ref>.supabase.co/rest/v1`` as the project
+    URL; without this the publisher would request ``/rest/v1/rest/v1/...``
+    and every write would fail with HTTP 404 while trading continued.
+    """
+    normalized = (url or "").strip().rstrip("/")
+    if normalized.endswith("/rest/v1"):
+        normalized = normalized[: -len("/rest/v1")].rstrip("/")
+    return normalized
+
+
+def _is_legacy_jwt(key: str) -> bool:
+    """Return True for a legacy three-part JWT (service_role / anon)."""
+    parts = (key or "").split(".")
+    return len(parts) == 3 and all(parts)
+
+
+def service_key_kind(key: str) -> str:
+    """Classify a Supabase key without ever logging the key itself."""
+    value = (key or "").strip()
+    if value.startswith("sb_secret_"):
+        return "secret key (sb_secret_...)"
+    if value.startswith("sb_publishable_"):
+        return "publishable key (sb_publishable_...) — cannot bypass RLS writes"
+    if _is_legacy_jwt(value):
+        return "legacy JWT key"
+    return "unknown format"
 
 
 class StatePublisher:
@@ -38,8 +84,8 @@ class StatePublisher:
         timeout: float = 10.0,
         client: Any = None,
     ) -> None:
-        self.url = (url or "").rstrip("/")
-        self.service_key = service_key
+        self.url = _normalize_supabase_url(url)
+        self.service_key = (service_key or "").strip()
         self.owner_id = str(owner_id or "").strip()
         self.publish_state = bool(publish_state)
         self.publish_signals = bool(publish_signals)
@@ -47,32 +93,73 @@ class StatePublisher:
         self.timeout = float(timeout)
         self._client = client
         self._last_error: Optional[str] = None
+        # Last complete broker snapshot, used only for a clearly marked
+        # heartbeat (data_stale=true) if the broker becomes unavailable.
+        self._last_good_snapshot: Optional[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = None
+        if self.service_key.startswith("sb_publishable_"):
+            logger.warning(
+                "SUPABASE_SERVICE_KEY is a publishable (sb_publishable_) key; "
+                "it cannot write as service_role and every publish will be "
+                "rejected by RLS. Use the secret (sb_secret_...) or legacy "
+                "service_role key from the Supabase dashboard instead."
+            )
 
     @property
     def configured(self) -> bool:
         return bool(self.url and self.service_key and self.owner_id)
 
+    @property
+    def last_error(self) -> Optional[str]:
+        """Most recent publication error (diagnostics; never secrets)."""
+        return self._last_error
+
     # ------------------------------------------------------------------
     # Main entry point (called once per engine iteration)
     # ------------------------------------------------------------------
-    def publish(self, engine: Any) -> None:
-        """Build a snapshot from the engine and push it to Supabase."""
+    def publish(self, engine: Any) -> bool:
+        """Build a snapshot from the engine and push it to Supabase.
+
+        Returns True only when the ``bot_state`` row was upserted.
+        """
         if not self.configured or not self.publish_state:
-            return
+            return False
         try:
             account = self._safe_call(engine, "get_account")
             positions = self._safe_call(engine, "get_positions")
+            stale_heartbeat = False
             if account is None or positions is None:
-                # Preserve the previous timestamp rather than publishing a
-                # falsely fresh, flat account when the broker is unavailable.
-                logger.warning("Skipping state publish: broker snapshot unavailable")
-                return
+                if self._last_good_snapshot is None:
+                    # Never invent a first snapshot: there is nothing truthful
+                    # to publish yet, flat or otherwise.
+                    logger.warning(
+                        "Skipping state publish: broker snapshot unavailable"
+                    )
+                    return False
+                # The broker dropped out after a good snapshot. Republish the
+                # last complete account/positions, explicitly marked stale,
+                # so the dashboard shows "bot alive, broker data old" instead
+                # of silently freezing on an ancient timestamp that looks
+                # like a dead connection.
+                logger.warning(
+                    "Broker snapshot unavailable; publishing last known state "
+                    "marked data_stale=true"
+                )
+                account, positions = self._last_good_snapshot
+                stale_heartbeat = True
+            else:
+                self._last_good_snapshot = (account, positions)
             snapshot = self._build_snapshot(engine, account, positions)
+            if stale_heartbeat:
+                snapshot["data_stale"] = True
             if self._upsert("bot_state", snapshot, on_conflict="id"):
                 self._upsert_positions(engine, positions)
+                self._last_error = None
+                return True
+            return False
         except Exception as exc:  # noqa: BLE001
             self._last_error = str(exc)
             logger.warning("Supabase state publish failed: %s", exc)
+            return False
 
     def publish_signal(self, decision: Any, *, symbol: str = "") -> None:
         """Log a committee signal/decision to the signals table."""
@@ -243,12 +330,18 @@ class StatePublisher:
     # REST helpers
     # ------------------------------------------------------------------
     def _headers(self) -> Dict[str, str]:
-        return {
+        headers = {
             "apikey": self.service_key,
-            "Authorization": f"Bearer {self.service_key}",
             "Content-Type": "application/json",
             "Prefer": "return=minimal",
         }
+        # New Supabase API keys (sb_secret_... / sb_publishable_...) are not
+        # JWTs: PostgREST identifies them by the apikey header alone, and a
+        # Bearer token built from one fails authentication on every write.
+        # Legacy service_role/anon keys are JWTs and keep the Bearer header.
+        if _is_legacy_jwt(self.service_key):
+            headers["Authorization"] = f"Bearer {self.service_key}"
+        return headers
 
     def _upsert(
         self, table: str, row: Any, *, on_conflict: str, ignore_duplicates: bool = False,
@@ -315,6 +408,254 @@ class StatePublisher:
         except Exception as exc:  # noqa: BLE001
             logger.debug("broker %s failed: %s", method, exc)
             return None
+
+
+def _read_env_file(path: Path) -> Dict[str, str]:
+    """Read a ``.env`` file fresh (never cached in ``os.environ``)."""
+    values: Dict[str, str] = {}
+    if dotenv_values is not None:
+        try:
+            for key, value in (dotenv_values(path) or {}).items():
+                if key:
+                    values[str(key)] = "" if value is None else str(value)
+            return values
+        except Exception:  # noqa: BLE001 - fall back to the manual parser
+            values = {}
+    try:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key, _, value = stripped.partition("=")
+            key = key.strip()
+            if key.startswith("export "):
+                key = key[len("export ") :].strip()
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            if key:
+                values[key] = value
+    except OSError:
+        return {}
+    return values
+
+
+def _env_flag(values: Dict[str, str], name: str, default: bool) -> bool:
+    if name not in values:
+        return default
+    return str(values.get(name) or "").strip().lower() in _TRUE_VALUES
+
+
+class HotReloadStatePublisher:
+    """State publisher that picks up ``.env`` fixes without a restart.
+
+    The bot builds its publisher once at startup, so pointing
+    ``SUPABASE_ENABLED`` / ``SUPABASE_URL`` / ``SUPABASE_SERVICE_KEY`` /
+    ``SUPABASE_OWNER_ID`` at a corrected project in ``.env`` used to have no
+    effect until the process was stopped and restarted — while the dashboard
+    kept showing the last (old) row. This wrapper re-reads the ``.env`` file
+    (throttled, and only when it changed) and rebuilds the delegate publisher
+    when the Supabase settings change. It is a no-op while unconfigured and
+    never raises into the trading loop.
+    """
+
+    def __init__(
+        self,
+        env_file: Any,
+        *,
+        initial: Optional[StatePublisher] = None,
+        client: Any = None,
+        check_interval_seconds: float = 15.0,
+    ) -> None:
+        self._env_file = Path(env_file)
+        self._delegate = initial if initial is not None and initial.configured else None
+        # A delegate handed in at boot (even unconfigured) still carries the
+        # publish_* flags; remember them so file reloads keep the same flags
+        # when the file does not mention them.
+        self._boot_flags = (
+            (initial.publish_state, initial.publish_signals, initial.publish_trades)
+            if initial is not None
+            else (True, True, True)
+        )
+        self._client = client
+        self._check_interval = max(0.0, float(check_interval_seconds))
+        self._lock = threading.Lock()
+        self._last_check = 0.0
+        self._signature: Optional[Tuple[int, int]] = None
+        self._applied_tuple: Optional[Tuple[Any, ...]] = None
+        self._warned_state: Optional[str] = None
+        self._capture_signature()
+
+    # -- introspection used by the engine --------------------------------
+    @property
+    def configured(self) -> bool:
+        return self._delegate is not None and self._delegate.configured
+
+    @property
+    def publish_state(self) -> bool:
+        return self._delegate.publish_state if self._delegate else False
+
+    @property
+    def publish_signals(self) -> bool:
+        return self._delegate.publish_signals if self._delegate else False
+
+    @property
+    def publish_trades(self) -> bool:
+        return self._delegate.publish_trades if self._delegate else False
+
+    @property
+    def last_error(self) -> Optional[str]:
+        return self._delegate.last_error if self._delegate else None
+
+    @property
+    def url(self) -> str:
+        return self._delegate.url if self._delegate else ""
+
+    # -- publisher interface ----------------------------------------------
+    def publish(self, engine: Any) -> bool:
+        self._maybe_reload()
+        if self._delegate is None:
+            return False
+        return self._delegate.publish(engine)
+
+    def publish_signal(self, decision: Any, *, symbol: str = "") -> None:
+        self._maybe_reload()
+        if self._delegate is None:
+            return
+        self._delegate.publish_signal(decision, symbol=symbol)
+
+    def publish_trade(self, deal: Dict[str, Any]) -> bool:
+        self._maybe_reload()
+        if self._delegate is None:
+            return False
+        return self._delegate.publish_trade(deal)
+
+    # -- reload machinery ---------------------------------------------------
+    def _capture_signature(self) -> Optional[Tuple[int, int]]:
+        try:
+            stat = self._env_file.stat()
+        except OSError:
+            self._signature = None
+            return None
+        self._signature = (stat.st_mtime_ns, stat.st_size)
+        return self._signature
+
+    def _maybe_reload(self) -> None:
+        try:
+            self._reload_inner()
+        except Exception as exc:  # noqa: BLE001 - publishing never blocks trading
+            logger.debug("publisher .env reload check failed: %s", exc)
+
+    def _reload_inner(self) -> None:
+        now = time.monotonic()
+        if now - self._last_check < self._check_interval:
+            return
+        self._last_check = now
+        with self._lock:
+            try:
+                stat = self._env_file.stat()
+                signature = (stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                if self._warned_state != "env-missing":
+                    logger.warning(
+                        "State publisher: %s not found; keeping current "
+                        "Supabase settings (edit .env to change them without "
+                        "restarting)",
+                        self._env_file,
+                    )
+                    self._warned_state = "env-missing"
+                return
+            if signature == self._signature and self._applied_tuple is not None:
+                return
+            self._signature = signature
+            values = _read_env_file(self._env_file)
+            self._apply(values)
+
+    def _delegate_tuple(self) -> Optional[Tuple[Any, ...]]:
+        if self._delegate is None:
+            return None
+        return (
+            True,
+            self._delegate.url,
+            self._delegate.service_key,
+            self._delegate.owner_id,
+            self._delegate.publish_state,
+            self._delegate.publish_signals,
+            self._delegate.publish_trades,
+        )
+
+    def _apply(self, values: Dict[str, str]) -> None:
+        enabled = _env_flag(values, "SUPABASE_ENABLED", False)
+        url = _normalize_supabase_url(values.get("SUPABASE_URL", ""))
+        service_key = (values.get("SUPABASE_SERVICE_KEY") or "").strip()
+        owner_raw = (values.get("SUPABASE_OWNER_ID") or "").strip()
+        publish_state, publish_signals, publish_trades = self._boot_flags
+        config_tuple = (
+            enabled,
+            url,
+            service_key,
+            owner_raw,
+            _env_flag(values, "SUPABASE_PUBLISH_STATE", publish_state),
+            _env_flag(values, "SUPABASE_PUBLISH_SIGNALS", publish_signals),
+            _env_flag(values, "SUPABASE_PUBLISH_TRADES", publish_trades),
+        )
+        if config_tuple == self._applied_tuple or config_tuple == self._delegate_tuple():
+            self._applied_tuple = config_tuple
+            return
+        self._applied_tuple = config_tuple
+        if not enabled:
+            if self._delegate is not None or self._warned_state != "disabled":
+                logger.info(
+                    "Supabase state publishing disabled in .env (will "
+                    "auto-enable if .env is fixed while the bot runs)"
+                )
+            self._warned_state = "disabled"
+            self._delegate = None
+            return
+        problems: List[str] = []
+        if not url:
+            problems.append("SUPABASE_URL is empty")
+        if not service_key:
+            problems.append("SUPABASE_SERVICE_KEY is empty")
+        elif service_key.startswith("sb_publishable_"):
+            problems.append(
+                "SUPABASE_SERVICE_KEY is a publishable key; use the secret "
+                "(sb_secret_...) or legacy service_role key"
+            )
+        owner_id = ""
+        if not owner_raw:
+            problems.append("SUPABASE_OWNER_ID is empty")
+        else:
+            try:
+                owner_id = str(UUID(owner_raw))
+            except (TypeError, ValueError, AttributeError):
+                problems.append("SUPABASE_OWNER_ID is not a valid UUID")
+        if problems:
+            self._delegate = None
+            state = "; ".join(problems)
+            if self._warned_state != state:
+                logger.warning(
+                    "Supabase state publishing not active: %s. Fix .env — no "
+                    "restart needed, publishing will auto-enable.",
+                    state,
+                )
+                self._warned_state = state
+            return
+        self._delegate = StatePublisher(
+            url=url,
+            service_key=service_key,
+            owner_id=owner_id,
+            publish_state=config_tuple[4],
+            publish_signals=config_tuple[5],
+            publish_trades=config_tuple[6],
+            client=self._client,
+        )
+        self._warned_state = None
+        logger.info(
+            "Supabase state publishing enabled (reloaded from .env) -> %s [%s]",
+            url,
+            service_key_kind(service_key),
+        )
 
 
 def _num(value: Any) -> Optional[float]:
