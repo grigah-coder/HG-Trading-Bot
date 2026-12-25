@@ -288,7 +288,7 @@ All commands below assume the PowerShell virtual environment is active:
 
 **Demo Trading engine:**
 
-```bash
+```powershell
 python -m trading_bot
 ```
 
@@ -296,13 +296,13 @@ python -m trading_bot
 *same* strategy and risk code as Demo Trading (full cost model: spread,
 slippage, commission, swap, simulated daily loss limit):
 
-```bash
+```powershell
 python -m trading_bot --backtest
 ```
 
 **Check Telegram settings** (prints your chat id, sends a test message):
 
-```bash
+```powershell
 python -m trading_bot --telegram-test
 ```
 
@@ -475,7 +475,7 @@ Set `TELEGRAM_ENABLED=true`.
 
 ## Testing and linting
 
-```bash
+```powershell
 # Tests (mocked broker/Telegram; no real account needed)
 pytest -q
 
@@ -497,7 +497,7 @@ One command backtests exported CSVs through the *same* strategy and risk code
 as live trading, with all costs and lot rounding, and compares against
 buy-and-hold gold on the same capital:
 
-```bash
+```powershell
 # Baseline (MA crossover, long-only, fixed % stops) — the reference variant.
 python scripts/research.py --data data/btcusdt_h1_train.csv --baseline \
     --walk-forward --events data/USD_high_impact_events.csv --log variants.jsonl
