@@ -29,6 +29,26 @@ exchange outages, gaps or slippage.
 
 ---
 
+## Morocco: regional and regulatory checks
+
+This repository is simulation-only and does not determine whether a product is
+legally available to a Morocco resident. Binance states that TradFi Perps are
+subject to regional restrictions and that eligibility depends on the verified
+account location. Confirm that the specific contracts appear in your own
+Binance Demo account before testing them.
+
+The Moroccan Office des Changes published a warning on 21 December 2026 stating
+that transactions using virtual currencies may violate exchange-control
+regulations. That notice does not specifically classify every Binance
+TradFi derivative contract. Its application to USDT/USDC-settled derivatives
+requires clarification from the relevant Moroccan authority or qualified
+local counsel. Do not treat Binance website access as legal authorization.
+
+Official references:
+- [Binance TradFi Perpetuals: regional availability and API support](https://www.binance.com/en/support/faq/detail/1b88e951ee42414396b0c3a86ba4be4f)
+- [Binance EUR/USD contract launch notice](https://www.binance.com/en/support/announcement/detail/fb1d142e0ac148b29bfde744e5f50928)
+- [Moroccan Office des Changes notice, 21 December 2026](https://www.oc.gov.ma/en/actualites/nouvelle-mise-en-garde-des-autorites-financieres-contre-lutilisation-des-monnaies)
+
 ## Design principles
 
 * **Risk first** — an independent risk engine approves or rejects new entries;
