@@ -341,7 +341,7 @@ def test_started_masks_login_and_states_demo_only():
     assert "12345678" not in message
     assert "binance-testnet" in message
     assert "live trading is disabled" in message
-    assert "Watching: XAUUSDT" in message
+    assert "Watching: BTCUSDT" in message
     assert "Balance: 100,000.00 USDT" in message
 
 
