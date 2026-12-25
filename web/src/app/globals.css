@@ -347,3 +347,16 @@ strong { font-weight: 700; }
 .auth-card .auth-error { color: #f19a9e; background: #351e22; border: 1px solid #63363c; border-radius: 6px; padding: 8px; }
 .auth-signout { position: fixed; z-index: 45; top: 72px; left: 18px; padding: 7px 10px; border: 1px solid #30433e; border-radius: 7px; background: #15231f; color: #9ec8ba; font-size: 9px; }
 @media (max-width: 700px) { .auth-signout { top: 66px; left: 10px; } }
+
+/* Extended Supabase Auth modes */
+.auth-card .auth-field { display: flex; flex-direction: column; gap: 6px; }
+.auth-card .auth-options { display: flex; align-items: center; justify-content: space-between; gap: 10px; direction: rtl; }
+.auth-card .auth-checkbox { display: flex; align-items: center; gap: 7px; color: #a8bbb5; font-size: 10px; font-weight: 600; cursor: pointer; }
+.auth-card .auth-checkbox input { width: 16px; height: 16px; flex: 0 0 16px; padding: 0; margin: 0; accent-color: var(--teal); direction: ltr; }
+.auth-card .auth-link { display: inline-flex; align-items: center; justify-content: center; width: auto; height: auto; min-height: 0; margin: 0; padding: 3px 0; border: 0; background: transparent; color: var(--teal); font-size: 10px; font-weight: 700; white-space: nowrap; }
+.auth-card .auth-link:hover { background: transparent; color: #8aecd8; }
+.auth-card .auth-switch { display: flex; align-items: center; justify-content: center; gap: 5px; color: #91a7a1; font-size: 10px; }
+.auth-card .auth-switch .auth-link { font-weight: 800; }
+.auth-card .auth-back { align-self: center; }
+.auth-card .auth-success { color: #8bd6c1; background: #11251f; border: 1px solid #285448; border-radius: 6px; padding: 8px; }
+@media (max-width: 420px) { .auth-card .auth-options { align-items: flex-start; flex-direction: column; } }

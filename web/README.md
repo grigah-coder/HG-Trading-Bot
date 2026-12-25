@@ -44,7 +44,19 @@ npm run build
 ## Connect the bot's read-only data
 
 Set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY` in
-`web/.env.local`, or in your deployment environment. Create a user in Supabase
+`web/.env.local`, or in your deployment environment. The key can be the public
+anon key or publishable key; never use the service-role or secret key in the
+browser. The login page supports account creation, password recovery, and
+**Remember me** (which persists only the session, never the password).
+
+For confirmation and recovery emails, set **Supabase Dashboard → Authentication
+→ URL Configuration → Site URL** to the deployed app URL and add that URL to
+**Redirect URLs**. Also allow `http://localhost:3000` for local development.
+Request a new reset email after changing these settings. New accounts do not
+automatically receive access to bot data; the row must belong to the authorized
+`SUPABASE_OWNER_ID` user.
+
+Create a user in Supabase
 Dashboard → Authentication → Users. Run the bot with Supabase publishing enabled and set `SUPABASE_OWNER_ID` to that Auth user UUID. Use the current bot version: it updates
 `bot_state`, publishes current positions, prunes closed position rows after a
 successful broker snapshot, and includes bounded candle data in the existing
