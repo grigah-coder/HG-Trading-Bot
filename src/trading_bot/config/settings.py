@@ -162,6 +162,14 @@ class Settings(BaseModel):
     donchian_stop_atr_multiple: float = Field(default=2.0, gt=0)
     donchian_reward_risk: float = Field(default=3.0, gt=0)
 
+    # New entries require a directional, non-abnormal market regime.
+    # Exit signals are never suppressed by this filter.
+    regime_filter_enabled: bool = Field(default=True)
+    regime_lookback: int = Field(default=50, ge=20, le=500)
+    regime_min_efficiency: float = Field(default=0.28, ge=0, le=1)
+    regime_high_volatility_ratio: float = Field(default=2.5, gt=1)
+    regime_max_atr_pct: float = Field(default=0.05, gt=0, lt=1)
+
     # ------------------------------------------------------------------
     # Entry filters (new entries only; exits are never filtered)
     # ------------------------------------------------------------------
@@ -517,6 +525,11 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
             os.getenv("DONCHIAN_STOP_ATR_MULTIPLE", "2.0")
         ),
         donchian_reward_risk=float(os.getenv("DONCHIAN_REWARD_RISK", "3.0")),
+        regime_filter_enabled=_env_bool("REGIME_FILTER_ENABLED", True),
+        regime_lookback=int(os.getenv("REGIME_LOOKBACK", "50")),
+        regime_min_efficiency=float(os.getenv("REGIME_MIN_EFFICIENCY", "0.28")),
+        regime_high_volatility_ratio=float(os.getenv("REGIME_HIGH_VOLATILITY_RATIO", "2.5")),
+        regime_max_atr_pct=float(os.getenv("REGIME_MAX_ATR_PCT", "0.05")),
         time_filter_enabled=os.getenv("TIME_FILTER_ENABLED", "true").strip().lower() in {
             "1", "true", "yes", "y", "on",
         },
