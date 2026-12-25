@@ -488,7 +488,7 @@ class BinanceBrokerAdapter:
         if position is None:
             return True
         try:
-            orders = self._open_algo_orders()
+            orders = self._open_algo_orders(symbol)
         except Exception as exc:  # noqa: BLE001
             logger.error("Cannot update %s stop: algo-order snapshot failed: %s", symbol, exc)
             return False
