@@ -18,13 +18,14 @@ synchronized to the exchange. This execution path still requires end-to-end
 validation on Binance Futures testnet before use. It is not a guarantee against
 exchange outages, gaps or slippage.
 
-> **Current instrument routing:** the Binance USD-M Futures testnet adapter is
-> configured for `BTCUSDT`. The requested `EURUSD` and `XAUUSD` instruments
-> are explicitly classified as requiring a separate MT5/CFD broker adapter.
-> They are rejected by the Binance-only runtime rather than sent to Binance or
-> silently substituted with `XAUUSDT`. Broker selection, contract metadata,
-> demo credentials and execution rules must be verified before enabling that
-> adapter.
+> **Current instrument routing:** this project uses Binance Demo Trading only.
+> `BTCUSDT` is the only execution-enabled contract. Binance production lists
+> `XAUUSDT` for gold and `EURUSDUSDC` for EUR/USD exposure. The bot maps the
+> internal names `XAUUSD` and `EURUSD` to those exact exchange IDs, but blocks
+> entries until both contracts are confirmed on the configured Demo API and
+> their exchange-hosted protective-order behavior is tested. A production
+> listing is not proof of Demo availability. No MT5 or third-party CFD broker
+> is required for these Binance contracts.
 
 ---
 
