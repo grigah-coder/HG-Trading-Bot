@@ -66,15 +66,19 @@ export interface Trade {
   /** Open/close timestamp (ISO 8601). */
   openedAt: string;
   closedAt: string | null;
+  /** Broker income-event category, when this row is an event rather than a completed trade. */
+  reason?: string;
   /** Whether the underlying metric is broker-verified. */
   verified: boolean;
 }
 
-/** Derived KPI aggregates over displayed records. Income events are not necessarily completed trades. */
+/** Aggregates over displayed rows; broker income-event count is not trade count. */
 export interface TradeKpis {
+  /** Demo closed-trade PnL or recognized broker PnL/fee/funding events. */
   netPnl: number;
   /** Demo-only percentage; live income rows cannot establish a trade win rate. */
   winRate: number | null;
+  /** Number of displayed records, not a count of completed broker trades. */
   tradeCount: number;
 }
 
