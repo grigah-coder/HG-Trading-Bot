@@ -12,7 +12,7 @@ authors = [
     { name = "grigah-coder" },
 ]
 license = "MIT"
-keywords = ["algorithmic-trading", "binance", "btc usdt", "quantitative", "paper-trading", "risk-management", "gemini", "llm"]
+keywords = ["algorithmic-trading", "binance", "btcusdt", "quantitative", "paper-trading", "risk-management", "gemini", "llm"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Financial and Insurance Industry",
