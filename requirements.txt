@@ -1,8 +1,8 @@
 # Runtime dependencies for the trading bot.
 # Keep minimal. Pinned via `pip-compile` or loose lower bounds; versions are
 # resolved at install time. See requirements-dev.txt for dev/test tooling.
-# Binance backend (testnet by default). Pure-Python, cross-platform.
-ccxt>=4.0
+# Binance Demo Trading backend. Requires CCXT Demo Trading API support.
+ccxt>=4.5.26
 numpy>=1.24
 pydantic>=2.0
 python-dotenv>=1.0.0

@@ -15,25 +15,46 @@ market). Startup/loop reconciliation checks their quantity and side; if
 protection is missing or mismatched, the bot attempts an emergency reduce-only
 close and halts new entries. The supervisor's breakeven/trailing stop is also
 synchronized to the exchange. This execution path still requires end-to-end
-validation on Binance Futures testnet before use. It is not a guarantee against
+validation on Binance Futures Demo Trading before use. It is not a guarantee against
 exchange outages, gaps or slippage.
 
-> **Current instrument routing:** the Binance USD-M Futures testnet adapter is
-> configured for `BTCUSDT`. The requested `EURUSD` and `XAUUSD` instruments
-> are explicitly classified as requiring a separate MT5/CFD broker adapter.
-> They are rejected by the Binance-only runtime rather than sent to Binance or
-> silently substituted with `XAUUSDT`. Broker selection, contract metadata,
-> demo credentials and execution rules must be verified before enabling that
-> adapter.
+> **Current instrument routing:** this project uses Binance Demo Trading only.
+> `BTCUSDT` is the only execution-enabled contract. Binance production lists
+> `XAUUSDT` for gold and `EURUSDUSDC` for EUR/USD exposure. The bot maps the
+> internal names `XAUUSD` and `EURUSD` to those exact exchange IDs, but blocks
+> entries until both contracts are confirmed on the configured Demo API and
+> their exchange-hosted protective-order behavior is tested. A production
+> listing is not proof of Demo availability. No MT5 or third-party CFD broker
+> is required for these Binance contracts.
 
 ---
+
+## Morocco: regional and regulatory checks
+
+This repository is simulation-only and does not determine whether a product is
+legally available to a Morocco resident. Binance states that TradFi Perps are
+subject to regional restrictions and that eligibility depends on the verified
+account location. Confirm that the specific contracts appear in your own
+Binance Demo account before testing them.
+
+The Moroccan Office des Changes published a warning on 21 December 2026 stating
+that transactions using virtual currencies may violate exchange-control
+regulations. That notice does not specifically classify every Binance
+TradFi derivative contract. Its application to USDT/USDC-settled derivatives
+requires clarification from the relevant Moroccan authority or qualified
+local counsel. Do not treat Binance website access as legal authorization.
+
+Official references:
+- [Binance TradFi Perpetuals: regional availability and API support](https://www.binance.com/en/support/faq/detail/1b88e951ee42414396b0c3a86ba4be4f)
+- [Binance EUR/USD contract launch notice](https://www.binance.com/en/support/announcement/detail/fb1d142e0ac148b29bfde744e5f50928)
+- [Moroccan Office des Changes notice, 21 December 2026](https://www.oc.gov.ma/en/actualites/nouvelle-mise-en-garde-des-autorites-financieres-contre-lutilisation-des-monnaies)
 
 ## Design principles
 
 * **Risk first** — an independent risk engine approves or rejects new entries;
   exit-only paths remain available when entries are blocked.
-* **Paper/testnet only** — the broker adapter refuses to send orders unless it
-  is connected to the Binance testnet. Live trading is never activated by this
+* **Paper/Demo Trading only** — the broker adapter refuses to send orders unless it
+  is connected to the Binance Demo Trading. Live trading is never activated by this
   repository.
 * **AI directs, risk decides** — Gemini gives direction (`EXECUTE / HOLD /
   CLOSE`); the risk engine still sizes, caps and approves every order.
@@ -99,9 +120,10 @@ HG-Trading-Bot/
 ├── requirements.txt          # Runtime dependencies
 ├── requirements-dev.txt      # Dev / test dependencies
 ├── scripts/
-│   └── research.py           # Walk-forward research harness over CSVs
+│   ├── research.py           # Walk-forward research harness over CSVs
+│   └── verify_binance_demo.py # Read-only Demo API smoke check
 ├── src/trading_bot/
-│   ├── __main__.py           # Entry point: live loop, --backtest, --telegram-test
+│   ├── __main__.py           # Entry point: Demo Trading loop, --backtest, --telegram-test
 │   ├── engine.py             # Central trading engine (orchestrates the loop)
 │   ├── lifecycle.py          # Start-up / graceful shutdown / signal handlers
 │   ├── scheduler.py          # Trading-loop cadence (SLEEPTIME)
@@ -117,8 +139,8 @@ HG-Trading-Bot/
 │   ├── supervisor/           # Phase B: TradeSupervisor + ExitAction
 │   ├── api/                  # Phase C: StatePublisher + StateAPIServer
 │   ├── backtest/             # Backtesting engine and metrics
-│   ├── broker/               # Binance broker adapter (testnet only)
-│   ├── config/               # Validated settings (paper/testnet only)
+│   ├── broker/               # Binance broker adapter (Demo Trading only)
+│   ├── config/               # Validated settings (paper/Demo Trading only)
 │   ├── data/                 # Market data, calendar, validation, news sentiment
 │   ├── db/                   # SQLite models, migrations and repository
 │   ├── monitoring/           # Health checks, notifier, reports
@@ -135,8 +157,9 @@ HG-Trading-Bot/
 ## Requirements
 
 * **Python 3.14** (64-bit, Windows).
-* A **Binance USD-M Futures testnet** account — create a key pair at
-  <https://testnet.binancefuture.com>. No terminal needed; runs on any OS.
+* A **Binance USD-M Futures Demo Trading** account — create a key pair at
+  <https://demo.binance.com/en/my/settings/api-management>.
+* The project is developed and CI-tested on Windows with Python 3.14.
 * Optional: a **Gemini** free API key from
   <https://aistudio.google.com/app/apikey> (for the analyst committee).
 * Optional: a **Telegram** bot + chat id (for alerts, incl. Arabic messages).
@@ -147,27 +170,33 @@ HG-Trading-Bot/
 ## Installation
 
 1. Clone the repository:
-   ```bash
+   ```powershell
    git clone https://github.com/grigah-coder/HG-Trading-Bot.git
    cd HG-Trading-Bot
    ```
 
 2. Create and activate a virtual environment:
-   ```bash
+   ```powershell
    python -m venv venv
-   source venv/bin/activate        # Windows: venv\Scripts\activate
+   .\venv\Scripts\Activate.ps1
    ```
 
 3. Install dependencies:
-   ```bash
-   pip install -e .[dev]
+   ```powershell
+   python -m pip install -e ".[dev]"
    ```
 
 4. Configure your environment:
-   ```bash
-   cp .env.example .env
+   ```powershell
+   Copy-Item .env.example .env
    # Edit .env. See "Configuration" below. Never commit .env.
    ```
+
+5. Verify the Binance Demo API before starting the bot:
+   ```powershell
+   python scripts/verify_binance_demo.py
+   ```
+   This is a read-only check. It does not submit, cancel, or modify orders.
 
 ---
 
@@ -176,17 +205,17 @@ HG-Trading-Bot/
 All operational values are environment variables (loaded from a `.env` file).
 Every value is validated on startup. **Live / mainnet trading is disabled by
 design** — the validator rejects `LIVE_TRADING_ENABLED=true`,
-`TRADING_MODE=live`, or `BINANCE_TESTNET=false`.
+`TRADING_MODE=live`, or `BINANCE_DEMO_TRADING=false`.
 
 ### Broker (Binance only)
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `BROKER` | `binance` | Always `binance` (MetaTrader5/Alpaca removed) |
-| `BINANCE_API_KEY` / `BINANCE_API_SECRET` | — | Binance **testnet** key pair |
-| `BINANCE_TESTNET` | `true` | Must stay `true` (mainnet refused) |
+| `BINANCE_API_KEY` / `BINANCE_API_SECRET` | — | Binance **Demo Trading** key pair |
+| `BINANCE_DEMO_TRADING` | `true` | Must stay `true` (mainnet refused) |
 | `BINANCE_SYMBOL` | `BTCUSDT` | Bitcoin against USDT |
-| `BINANCE_FUTURES` | `true` | USD-M Futures (spot testnet if `false`) |
+| `BINANCE_FUTURES` | `true` | USD-M Futures (spot Demo Trading if `false`) |
 
 ### Phase A — Analyst committee + Gemini
 
@@ -251,29 +280,29 @@ Telegram messages, persistence paths, logging).
 
 ## Running
 
-All commands assume the virtual environment is active:
+All commands below assume the PowerShell virtual environment is active:
 
-```bash
-source venv/bin/activate        # Windows: venv\Scripts\activate
+```powershell
+.\venv\Scripts\Activate.ps1
 ```
 
-**Live (testnet) engine:**
+**Demo Trading engine:**
 
-```bash
+```powershell
 python -m trading_bot
 ```
 
 **One-off backtest** over the last `BACKTEST_BARS` closed bars, through the
-*same* strategy and risk code as live trading (full cost model: spread,
+*same* strategy and risk code as Demo Trading (full cost model: spread,
 slippage, commission, swap, simulated daily loss limit):
 
-```bash
+```powershell
 python -m trading_bot --backtest
 ```
 
 **Check Telegram settings** (prints your chat id, sends a test message):
 
-```bash
+```powershell
 python -m trading_bot --telegram-test
 ```
 
@@ -282,11 +311,11 @@ shutdown: the scheduler stops, open work is reconciled and monitoring closes.
 
 ### Running the full stack
 
-1. **Start the bot** with your Binance testnet keys,
+1. **Start the bot** with your Binance Demo Trading keys,
    `COMMITTEE_ENABLED=true`, `GEMINI_API_KEY`, and `SUPABASE_ENABLED=true` +
    `SUPABASE_URL` / `SUPABASE_SERVICE_KEY` / `SUPABASE_OWNER_ID`.
 2. **Open the dashboard** (Next.js + Supabase) to view the latest published
-   testnet state, matching position snapshots and available bot candles. State
+   Demo Trading state, matching position snapshots and available bot candles. State
    is polled every 30 seconds. Market cards and the practice simulator use
    labelled example prices; browser practice orders never reach the broker.
    See [web/README.md](web/README.md) for setup and data limitations.
@@ -429,7 +458,7 @@ stays English so one-line log layouts are never garbled by right-to-left text.
 
 | Message | Meaning |
 |---|---|
-| `Bot started` / `Bot stopped` | Process started/stopped (testnet mode, masked account, balance/equity, open positions). |
+| `Bot started` / `Bot stopped` | Process started/stopped (Demo Trading mode, masked account, balance/equity, open positions). |
 | `📊 SIGNAL` | The strategy produced a signal. **Not a trade.** |
 | `TRADE BLOCKED` | Risk/filter rejection with the exact reason. |
 | `ORDER FAILED` | The broker rejected the order (broker code shown). |
@@ -446,7 +475,7 @@ Set `TELEGRAM_ENABLED=true`.
 
 ## Testing and linting
 
-```bash
+```powershell
 # Tests (mocked broker/Telegram; no real account needed)
 pytest -q
 
@@ -468,7 +497,7 @@ One command backtests exported CSVs through the *same* strategy and risk code
 as live trading, with all costs and lot rounding, and compares against
 buy-and-hold gold on the same capital:
 
-```bash
+```powershell
 # Baseline (MA crossover, long-only, fixed % stops) — the reference variant.
 python scripts/research.py --data data/btcusdt_h1_train.csv --baseline \
     --walk-forward --events data/USD_high_impact_events.csv --log variants.jsonl
@@ -495,8 +524,8 @@ Python 3.14). **Passing tests, receiving signals and seeing fills
 do not establish that the strategy is profitable.** Treat Telegram notifications
 and the dashboard as an operations signal, not evidence of an edge.
 
-The system is testnet-only by design. Real-money trading is never activated by
-this repository. Before trusting any deployment, run a testnet smoke test:
+The system is Demo Trading-only by design. Real-money trading is never activated by
+this repository. Before trusting any deployment, run a Demo Trading smoke test:
 start the bot, confirm the startup notification, and watch one
 signal → risk-check → open → exit cycle in the logs.
 

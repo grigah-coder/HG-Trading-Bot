@@ -4,8 +4,8 @@ Validated configuration loaded from environment variables (optionally from a
 ``.env`` file). Every operational value lives here; nothing is hardcoded in
 trading logic.
 
-Default operating mode is paper trading only on the **Binance testnet**. Live
-/ mainnet trading is disabled and the settings validator rejects any attempt
+Default operating mode is paper trading only on **Binance Demo Trading**.
+Live/mainnet trading is disabled and the settings validator rejects attempts
 to enable it.
 """
 
@@ -72,14 +72,14 @@ class Settings(BaseModel):
     """
 
     # ------------------------------------------------------------------
-    # Operating mode (paper / testnet only)
+    # Operating mode (paper / Demo Trading only)
     # ------------------------------------------------------------------
     trading_mode: TradingMode = Field(default=TradingMode.PAPER)
     live_trading_enabled: bool = Field(default=False)
 
     # ------------------------------------------------------------------
-    # Broker: Binance USD-M Futures (testnet only)
-    # Real-money / mainnet trading is refused by validation.
+    # Broker: Binance USD-M Futures (Demo Trading only).
+    # binance_testnet is retained as a backwards-compatible field name.
     # ------------------------------------------------------------------
     binance_api_key: str = Field(default="")
     binance_api_secret: str = Field(default="")
@@ -360,9 +360,9 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def _enforce_safe_mode(self) -> "Settings":
-        """Refuse live / mainnet trading; testnet only.
+        """Refuse live / mainnet trading; Demo Trading only.
 
-        Binance must stay on the testnet. Real-money trading is never
+        Binance must stay on the Demo Trading. Real-money trading is never
         enabled by this repository.
         """
         if self.supabase_enabled and not self.supabase_owner_id:
@@ -379,8 +379,8 @@ class Settings(BaseModel):
             )
         if not self.binance_testnet:
             raise ValueError(
-                "BINANCE_TESTNET is false; Binance mainnet trading is disabled "
-                "by design (use the testnet)"
+                "BINANCE_DEMO_TRADING is false; Binance mainnet trading is disabled "
+                "by design (use Demo Trading)"
             )
         return self
 
@@ -393,7 +393,7 @@ class Settings(BaseModel):
         return self
 
     def is_demo(self) -> bool:
-        """Return True when restricted to a demo/testnet account."""
+        """Return True when restricted to a Demo Trading account."""
         return bool(self.binance_testnet)
 
     def is_paper(self) -> bool:
@@ -409,7 +409,7 @@ class Settings(BaseModel):
         return {
             "api_key": self.binance_api_key,
             "secret": self.binance_api_secret,
-            "testnet": self.binance_testnet,
+            "demo_trading": self.binance_testnet,
             "symbol": self.binance_symbol,
             "futures": self.binance_futures,
         }
@@ -484,9 +484,9 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         },
         binance_api_key=os.getenv("BINANCE_API_KEY", ""),
         binance_api_secret=os.getenv("BINANCE_API_SECRET", ""),
-        binance_testnet=os.getenv("BINANCE_TESTNET", "true").strip().lower() in {
-            "1", "true", "yes", "y", "on",
-        },
+        binance_testnet=os.getenv(
+            "BINANCE_DEMO_TRADING", os.getenv("BINANCE_TESTNET", "true")
+        ).strip().lower() in {"1", "true", "yes", "y", "on"},
         binance_symbol=os.getenv("BINANCE_SYMBOL", "BTCUSDT").strip().upper(),
         binance_futures=os.getenv("BINANCE_FUTURES", "true").strip().lower() in {
             "1", "true", "yes", "y", "on",

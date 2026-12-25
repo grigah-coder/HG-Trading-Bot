@@ -19,10 +19,10 @@ def _make_settings(**overrides):
         binance_api_key="test-key",
         binance_api_secret="test-secret",
         binance_testnet=True,
-        binance_symbol="XAUUSDT",
+        binance_symbol="BTCUSDT",
         trading_mode="paper",
         live_trading_enabled=False,
-        watchlist=["XAUUSDT"],
+        watchlist=["BTCUSDT"],
         indicator_lookback=50,
         indicator_timeframe="5 minutes",
         risk_state_file="",
@@ -217,13 +217,13 @@ def test_engine_validation_paper_only():
         binance_testnet=False,
         trading_mode="live",
         live_trading_enabled=True,
-        watchlist=["XAUUSDT"],
+        watchlist=["BTCUSDT"],
         indicator_lookback=50,
         indicator_timeframe="5 minutes",
     )
     state = AppState()
     engine = TradingEngine(settings=settings, state=state)
-    with pytest.raises(ConfigurationError, match="paper/testnet trading"):
+    with pytest.raises(ConfigurationError, match="paper/Binance Demo Trading"):
         engine.validate()
 
 

@@ -2,11 +2,11 @@
 
 Usage::
 
-    python -m trading_bot                  # runs the Binance testnet engine
+    python -m trading_bot                  # runs the Binance Demo Trading engine
     python -m trading_bot --backtest       # one historical simulation
     python -m trading_bot --telegram-test  # checks the Telegram settings
 
-Defaults to **Binance testnet** trading only. Live/mainnet trading is
+Defaults to **Binance Demo Trading** trading only. Live/mainnet trading is
 disabled by configuration.
 
 Wires every phase component together:
@@ -222,23 +222,23 @@ def _build_components(settings, state: AppState):
     Returns a dict of component instances ready for injection into
     :class:`TradingEngine`.
     """
-    # --- Broker: Binance USD-M Futures (testnet) ------------------------
+    # --- Broker: Binance USD-M Futures (Demo Trading) ------------------------
     cfg = settings.binance_config()
     broker_adapter = BinanceBrokerAdapter(
         api_key=cfg["api_key"],
         secret=cfg["secret"],
-        testnet=cfg["testnet"],
+        demo_trading=cfg["demo_trading"],
         symbol=cfg["symbol"],
         futures=cfg["futures"],
     )
     data_provider = BinanceDataProvider(
         symbol=cfg["symbol"], futures=cfg["futures"],
-        testnet=cfg["testnet"], timeframe=settings.indicator_timeframe,
+        demo_trading=cfg["demo_trading"], timeframe=settings.indicator_timeframe,
     )
     logger.info(
         "Broker: Binance %s (%s)",
         "USD-M Futures" if cfg["futures"] else "Spot",
-        "testnet" if cfg["testnet"] else "mainnet",
+        "Demo Trading" if cfg["demo_trading"] else "LIVE DISABLED",
     )
 
     # --- Risk engine (sizes trades from the broker's contract specs) -----
@@ -326,11 +326,11 @@ def _build_components(settings, state: AppState):
 
 
 def main(backtest: bool = False) -> int:
-    """Run the testnet engine (or a backtest when ``backtest`` is true)."""
+    """Run the Binance Demo Trading engine (or a backtest when ``backtest`` is true)."""
     configure_logging()
     settings = load_settings()
     logger.info(
-        "Starting HG Trading Bot (mode=%s, testnet=%s, backtest=%s)",
+        "Starting HG Trading Bot (mode=%s, demo_trading=%s, backtest=%s)",
         settings.trading_mode,
         settings.is_demo(),
         backtest,
@@ -338,7 +338,7 @@ def main(backtest: bool = False) -> int:
 
     # Validate broker credentials before constructing any broker/data
     # components so we fail fast with a clear message. The broker adapter
-    # additionally refuses to send orders unless it is on the testnet.
+    # additionally refuses to send orders unless it is in Demo Trading.
     if (
         not str(getattr(settings, "binance_api_key", "") or "").strip()
         or not str(getattr(settings, "binance_api_secret", "") or "").strip()
@@ -346,7 +346,7 @@ def main(backtest: bool = False) -> int:
         logger.critical(
             "Binance credentials are missing in .env. Copy .env.example to "
             ".env and fill in BINANCE_API_KEY / BINANCE_API_SECRET from your "
-            "Binance testnet account (BINANCE_TESTNET=true). Mainnet trading "
+            "Binance Demo Trading account (BINANCE_DEMO_TRADING=true). Mainnet trading "
             "is disabled by design."
         )
         return 2
@@ -447,13 +447,13 @@ def _run_backtest(settings: Settings) -> int:
     broker = BinanceBrokerAdapter(
         api_key=cfg["api_key"],
         secret=cfg["secret"],
-        testnet=cfg["testnet"],
+        demo_trading=cfg["demo_trading"],
         symbol=cfg["symbol"],
         futures=cfg["futures"],
     )
     data_provider = BinanceDataProvider(
         symbol=cfg["symbol"], futures=cfg["futures"],
-        testnet=cfg["testnet"], timeframe=settings.indicator_timeframe,
+        demo_trading=cfg["demo_trading"], timeframe=settings.indicator_timeframe,
     )
     try:
         broker.verify_connection()

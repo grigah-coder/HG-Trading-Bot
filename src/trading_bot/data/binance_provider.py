@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from trading_bot.data.validation import DataValidationError, validate_bar
 from trading_bot.logging_config import get_logger
+from trading_bot.markets import market_route
 
 logger = get_logger(__name__)
 
@@ -63,14 +64,18 @@ class BinanceDataProvider:
         *,
         timeframe: str = "5m",
         futures: bool = True,
-        testnet: bool = True,
+        demo_trading: bool = True,
+        testnet: Optional[bool] = None,
         client: Any = None,
         clock: Optional[Callable[[], datetime]] = None,
     ) -> None:
         self.symbol = symbol.upper()
         self.timeframe = to_ccxt_timeframe(timeframe)
         self.futures = bool(futures)
-        self.testnet = bool(testnet)
+        if testnet is not None:
+            demo_trading = bool(testnet)
+        self.demo_trading = bool(demo_trading)
+        self.testnet = self.demo_trading  # deprecated compatibility alias
         self._client = client
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._markets_loaded = False
@@ -85,8 +90,12 @@ class BinanceDataProvider:
             raise RuntimeError("ccxt is required for the Binance provider")
         exchange = ccxt.binanceusdm if self.futures else ccxt.binance
         client = exchange({"enableRateLimit": True})
-        if self.testnet:
-            client.set_sandbox_mode(True)
+        if not self.demo_trading:
+            raise RuntimeError("Live Binance market-data mode is disabled")
+        enable_demo = getattr(client, "enable_demo_trading", None)
+        if not callable(enable_demo):
+            raise RuntimeError("Installed CCXT lacks Binance Demo Trading support; upgrade CCXT. Sandbox mode is not an equivalent fallback.")
+        enable_demo(True)
         self._client = client
         return client
 
@@ -95,6 +104,36 @@ class BinanceDataProvider:
         if not self._markets_loaded:
             client.load_markets()
             self._markets_loaded = True
+
+    def _resolve_symbol(self, symbol: str) -> str:
+        """Resolve an internal/exchange ID to CCXT's unified market symbol.
+
+        A missing contract on the configured Demo endpoint is an explicit
+        data failure. Never fall back to another quote currency or venue.
+        """
+        client = self._get_client()
+        route = market_route(symbol)
+        exchange_id = route.exchange_symbol if route else str(symbol).strip().upper()
+        markets = getattr(client, "markets", None)
+        if markets is None:
+            # Lightweight test doubles may omit the CCXT market catalogue.
+            return exchange_id
+        if not isinstance(markets, dict) or not markets:
+            raise ValueError("Binance Demo returned an empty or invalid market catalogue")
+        for market in markets.values():
+            if (
+                isinstance(market, dict)
+                and str(market.get("id") or "").upper() == exchange_id
+            ):
+                unified = market.get("symbol")
+                if isinstance(unified, str) and unified:
+                    return unified
+        if exchange_id in markets:
+            return exchange_id
+        raise ValueError(
+            f"{exchange_id} is not listed on the configured Binance "
+            f"Demo market endpoint"
+        )
 
     # ------------------------------------------------------------------
     # DataProvider protocol
@@ -117,8 +156,9 @@ class BinanceDataProvider:
             return None
         try:
             self._ensure_markets()
+            exchange_symbol = self._resolve_symbol(symbol)
             raw = self._get_client().fetch_ohlcv(
-                symbol.upper(), tf, limit=min(count + 1, 1500)
+                exchange_symbol, tf, limit=min(count + 1, 1500)
             )
         except Exception as exc:  # noqa: BLE001 - data failures degrade to None
             logger.warning("Binance fetch_ohlcv failed: %s", exc)
@@ -170,7 +210,7 @@ class BinanceDataProvider:
         """Return bid/ask/last for ``symbol``."""
         try:
             self._ensure_markets()
-            ticker = self._get_client().fetch_ticker(symbol.upper())
+            ticker = self._get_client().fetch_ticker(self._resolve_symbol(symbol))
         except Exception as exc:  # noqa: BLE001
             logger.warning("Binance fetch_ticker failed: %s", exc)
             return None

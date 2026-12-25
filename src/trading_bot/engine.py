@@ -35,7 +35,7 @@ from trading_bot.exceptions import (
     RiskDataUnavailableError,
 )
 from trading_bot.logging_config import get_logger
-from trading_bot.markets import requires_external_broker
+from trading_bot.markets import requires_demo_validation
 from trading_bot.monitoring.reports import Reporter
 from trading_bot.order.lifecycle import OPEN_STATES
 from trading_bot.scheduler import Scheduler
@@ -272,16 +272,17 @@ class TradingEngine:
         """
         if not self.settings.is_paper():
             raise ConfigurationError(
-                "system is not configured for paper/testnet trading; "
+                "system is not configured for paper/Binance Demo Trading; "
                 "refusing to start"
             )
-        unsupported = requires_external_broker(self.settings.watchlist)
+        unsupported = requires_demo_validation(self.settings.watchlist)
         if unsupported:
             symbols = ", ".join(unsupported)
             raise ConfigurationError(
-                f"{symbols} require a separate MT5/CFD broker adapter; "
-                "the current runtime is Binance-only and will not route "
-                "these instruments through Binance"
+                f"{symbols} are not enabled for Binance Demo execution yet. "
+                "The contracts may exist on Binance production, but the bot "
+                "requires verified Demo-market availability and exchange-side "
+                "protective-order support before enabling them"
             )
         # Binance credentials are required to connect to the account.
         api_key = str(getattr(self.settings, "binance_api_key", "") or "").strip()
