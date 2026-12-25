@@ -480,8 +480,14 @@ class BinanceBrokerAdapter:
         side = "SELL" if str(position.get("side")).lower() == "long" else "BUY"
         qty = float(position.get("qty") or 0)
         active = self._bot_algo_orders(symbol, orders)
-        stops = [o for o in active if self._algo_type(o) == "STOP_MARKET"]
-        targets = [o for o in active if self._algo_type(o) == "TAKE_PROFIT_MARKET"]
+        # Binance may report the market variant as STOP/TAKE_PROFIT in the
+        # algo-order response even though STOP_MARKET/TAKE_PROFIT_MARKET was
+        # submitted. Only bot-created conditional orders are considered here.
+        stops = [o for o in active if self._algo_type(o) in {"STOP_MARKET", "STOP"}]
+        targets = [
+            o for o in active
+            if self._algo_type(o) in {"TAKE_PROFIT_MARKET", "TAKE_PROFIT"}
+        ]
         if len(stops) != 1 or len(targets) != 1:
             return False
         entry = float(position.get("entry_price") or 0)
@@ -645,8 +651,11 @@ class BinanceBrokerAdapter:
             logger.error("Cannot update %s stop: algo-order snapshot failed: %s", symbol, exc)
             return False
         active = self._bot_algo_orders(symbol, orders)
-        stops = [o for o in active if self._algo_type(o) == "STOP_MARKET"]
-        targets = [o for o in active if self._algo_type(o) == "TAKE_PROFIT_MARKET"]
+        stops = [o for o in active if self._algo_type(o) in {"STOP_MARKET", "STOP"}]
+        targets = [
+            o for o in active
+            if self._algo_type(o) in {"TAKE_PROFIT_MARKET", "TAKE_PROFIT"}
+        ]
         if len(stops) != 1 or len(targets) != 1:
             return False
         current = stops[0]
