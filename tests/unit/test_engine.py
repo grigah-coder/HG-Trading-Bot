@@ -263,7 +263,8 @@ def test_entry_suppression_logs_and_state_cover_three_paths(caplog):
         "RISK_HALTED", "DAILY_LOSS_LIMIT", "DAILY_PROFIT_TARGET",
         "MAX_TRADES_PER_DAY", "COOLDOWN", "MIN_SIZE", "SYMBOL_ALREADY_HELD",
         "BROKER_UNREACHABLE", "STALE_DATA", "NEWS_BLACKOUT",
-        "SPREAD_TOO_WIDE", "SESSION_CLOSED", "OTHER",
+        "SPREAD_TOO_WIDE", "SESSION_CLOSED", "PROTECTIVE_ORDERS_MISSING",
+        "CIRCUIT_BREAKER_TRIPPED", "OTHER",
     ]
     settings = _make_settings(watchlist=["AAPL"])
     cases = [
@@ -300,7 +301,8 @@ def test_entry_suppression_logs_and_state_cover_three_paths(caplog):
     assert len(suppression_lines) == 3
     assert all(
         re.fullmatch(
-            r"ENTRY_SUPPRESSED reason=(NO_SIGNAL|SESSION_CLOSED|OTHER) "
+            r"ENTRY_SUPPRESSED reason=(NO_SIGNAL|SESSION_CLOSED|OTHER|"
+            r"PROTECTIVE_ORDERS_MISSING|CIRCUIT_BREAKER_TRIPPED) "
             r"symbol=AAPL detail=.+",
             line,
         )

@@ -808,6 +808,13 @@ class TradingEngine:
                         or "critical:" in failure_text.lower()
                     ):
                         reason = f"Binance protective-order failure: {failure_text}"
+                        order_symbol = str(
+                            order.get("symbol") or ""
+                        ).upper()
+                        self._record_entry_suppression(
+                            SuppressionReason.CIRCUIT_BREAKER_TRIPPED,
+                            order_symbol, reason,
+                        )
                         if self.risk_engine is not None:
                             self.risk_engine.trip_circuit_breaker(reason)
                         self._alert(reason, level="critical")
@@ -2168,8 +2175,29 @@ class TradingEngine:
             )
             if callable(protection_check) and not protection_check(positions):
                 reason = "exchange protective-order reconciliation failed"
-                if self.risk_engine is not None:
-                    self.risk_engine.trip_circuit_breaker(reason)
+                prot_symbol = ""
+                if positions:
+                    try:
+                        prot_symbol = str(
+                            positions[0].get("symbol", "") or ""
+                        ).upper()
+                    except (AttributeError, TypeError):
+                        prot_symbol = ""
+                self._record_entry_suppression(
+                    SuppressionReason.PROTECTIVE_ORDERS_MISSING, prot_symbol,
+                    reason,
+                )
+                # Do NOT trip the circuit breaker here: a protection gap on
+                # existing positions must not blanket-suppress every new
+                # entry. The binance adapter still requires SL/TP before
+                # accepting any order, so the protection invariant holds at
+                # the order-submission level. Log critically and let the
+                # risk engine's normal gates decide per-entry.
+                logger.critical(
+                    "Protective orders missing for %s: %s — entries not "
+                    "blanket-suppressed; check existing positions",
+                    prot_symbol or "<unknown>", reason,
+                )
                 raise RiskDataUnavailableError(reason)
 
             orders = self.broker_adapter.get_orders() or []

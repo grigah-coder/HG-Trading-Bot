@@ -315,6 +315,26 @@ class TestMeanReversionStrategy:
         assert signal["metadata"]["stop_source"] == "atr"
         assert signal["take_profit_pct"] / signal["stop_loss_pct"] == pytest.approx(2.0 / 1.5)
 
+    def test_atr_take_profit_equals_r_multiple_times_stop_distance(self):
+        # take_profit_r_multiple=2.0 => take profit distance = 2 x stop distance
+        strat = self._strat(
+            rsi_period=3, bb_period=5, bb_stddev=1.0,
+            atr_period=2, atr_stop_multiple=1.5,
+            take_profit_r_multiple=2.0,
+        )
+        (signal,) = strat.generate_signals(self._buy_bars())
+        assert signal["take_profit_pct"] / signal["stop_loss_pct"] == pytest.approx(2.0)
+
+    def test_atr_take_profit_r_multiple_one_equals_stop_distance(self):
+        # R-multiple of 1.0 => take profit distance equals stop distance
+        strat = self._strat(
+            rsi_period=3, bb_period=5, bb_stddev=1.0,
+            atr_period=2, atr_stop_multiple=1.5,
+            take_profit_r_multiple=1.0,
+        )
+        (signal,) = strat.generate_signals(self._buy_bars())
+        assert signal["take_profit_pct"] == pytest.approx(signal["stop_loss_pct"])
+
     def test_fixed_stops_when_atr_disabled(self):
         (signal,) = self._strat(atr_period=0).generate_signals(self._buy_bars())
         assert signal["metadata"]["stop_source"] == "pct"

@@ -251,6 +251,7 @@ class Settings(BaseModel):
     stop_loss_pct: float = Field(default=0.012, gt=0, lt=1)
     take_profit_pct: float = Field(default=0.04, gt=0, lt=1)
     min_reward_risk_ratio: float = Field(default=1.0, ge=0)
+    take_profit_r_multiple: Optional[float] = Field(default=None, ge=0)
     daily_loss_limit_enabled: bool = Field(default=True)
     daily_loss_limit_usd: float = Field(default=500.0, ge=0)
     daily_loss_limit_pct: float = Field(default=0.005, ge=0, le=1)
@@ -635,6 +636,7 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         stop_loss_pct=float(os.getenv("STOP_LOSS_PCT", "0.012")),
         take_profit_pct=float(os.getenv("TAKE_PROFIT_PCT", "0.04")),
         min_reward_risk_ratio=float(os.getenv("MIN_REWARD_RISK_RATIO", "1.0")),
+        take_profit_r_multiple=_env_optional_float("MR_TAKE_PROFIT_R_MULTIPLE"),
         daily_loss_limit_enabled=os.getenv("DAILY_LOSS_LIMIT_ENABLED", "true").strip().lower() in {
             "1", "true", "yes", "y", "on",
         },

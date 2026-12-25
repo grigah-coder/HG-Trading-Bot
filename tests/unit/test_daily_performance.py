@@ -363,6 +363,27 @@ def test_risk_engine_blocks_entry_during_cooldown() -> None:
     assert "cooldown" in decision["rejection_reason"]
 
 
+def test_risk_engine_cooldown_expires_and_allows_entries() -> None:
+    start = datetime(2026, 12, 21, 14, 0, tzinfo=UTC)
+    clock = _clock_at(start)
+    engine = RiskEngine(
+        _settings(
+            max_consecutive_losses=1,
+            consecutive_loss_cooldown_minutes=30,
+            daily_loss_limit_pct=0,
+        ),
+        clock=clock,
+    )
+    engine.record_trade_result(-50.0, ref="t1")
+    blocked = engine.assess(_signal(), _account(), [])
+    assert not blocked["approved"]
+    assert "cooldown" in blocked["rejection_reason"]
+    # Advance past the 30-minute cooldown; entries resume.
+    clock.advance(minutes=35)
+    allowed = engine.assess(_signal(), _account(), [])
+    assert allowed["approved"] is True
+
+
 def test_risk_engine_profit_target_does_not_trip_breaker() -> None:
     """Reaching the target blocks entries but exits must keep running."""
     engine = RiskEngine(_settings(

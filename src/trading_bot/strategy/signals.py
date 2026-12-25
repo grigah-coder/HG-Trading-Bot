@@ -20,6 +20,7 @@ from trading_bot.strategy.base import Signal, Strategy
 from trading_bot.strategy.indicators import atr, bollinger_bands, ema, rsi
 from trading_bot.strategy.quality import signal_quality
 from trading_bot.strategy.regime import classify_regime
+from trading_bot.suppression import SuppressionReason
 
 logger = get_logger(__name__)
 
@@ -85,6 +86,7 @@ class MeanReversionStrategy(Strategy):
         atr_period: Optional[int] = None,
         atr_stop_multiple: Optional[float] = None,
         atr_take_profit_multiple: Optional[float] = None,
+        take_profit_r_multiple: Optional[float] = None,
         clock=None,
     ) -> None:
         super().__init__(settings=settings, clock=clock)
@@ -122,6 +124,23 @@ class MeanReversionStrategy(Strategy):
             if atr_take_profit_multiple is not None
             else _setting("mr_take_profit_atr_multiple", 2.0)
         )
+        if self.atr_stop_multiple <= 0:
+            raise StrategyError("atr_stop_multiple must be positive")
+        if self.atr_take_profit_multiple <= 0:
+            raise StrategyError("atr_take_profit_multiple must be positive")
+        # Take profit as an R-multiple of the stop distance. When not set
+        # explicitly, it is derived from atr_take_profit_multiple /
+        # atr_stop_multiple so existing behaviour is unchanged.
+        if take_profit_r_multiple is not None:
+            self.take_profit_r_multiple = float(take_profit_r_multiple)
+        else:
+            r_multiple_setting = _setting("take_profit_r_multiple", None)
+            if r_multiple_setting is not None:
+                self.take_profit_r_multiple = float(r_multiple_setting)
+            else:
+                self.take_profit_r_multiple = (
+                    self.atr_take_profit_multiple / self.atr_stop_multiple
+                )
         if self.rsi_period < 2:
             raise StrategyError("rsi_period must be at least 2")
         if not (0 < self.rsi_oversold < 50):
@@ -136,10 +155,6 @@ class MeanReversionStrategy(Strategy):
             raise StrategyError("bb_stddev must be positive")
         if self.atr_period < 0:
             raise StrategyError("atr_period must be >= 0")
-        if self.atr_stop_multiple <= 0:
-            raise StrategyError("atr_stop_multiple must be positive")
-        if self.atr_take_profit_multiple <= 0:
-            raise StrategyError("atr_take_profit_multiple must be positive")
         self.stop_loss_pct = stop_loss_pct
         self.take_profit_pct = take_profit_pct
         self.quantity = quantity
@@ -236,6 +251,11 @@ class MeanReversionStrategy(Strategy):
 
         required = max(self.bb_period + 1, self.rsi_period + 2)
         if len(closes) < required:
+            logger.info(
+                "ENTRY_SUPPRESSED reason=%s symbol=%s detail=insufficient bars "
+                "(%d < %d)",
+                SuppressionReason.NO_SIGNAL, symbol, len(closes), required,
+            )
             logger.debug(
                 "Strategy %s %s: HOLD (insufficient bars: %d < %d)",
                 self.name, symbol, len(closes), required,
@@ -245,6 +265,11 @@ class MeanReversionStrategy(Strategy):
         price = closes[-1]
         prev_close = closes[-2]
         if price is None or price <= 0 or prev_close is None:
+            logger.info(
+                "ENTRY_SUPPRESSED reason=%s symbol=%s detail=no usable close "
+                "on last bars",
+                SuppressionReason.NO_SIGNAL, symbol,
+            )
             logger.debug(
                 "Strategy %s %s: HOLD (no usable close on last bars)",
                 self.name, symbol,
@@ -260,6 +285,10 @@ class MeanReversionStrategy(Strategy):
             or lower[-2] is None or upper[-2] is None
             or rsi_values[-1] is None or rsi_values[-2] is None
         ):
+            logger.info(
+                "ENTRY_SUPPRESSED reason=%s symbol=%s detail=band/RSI not ready",
+                SuppressionReason.NO_SIGNAL, symbol,
+            )
             logger.debug(
                 "Strategy %s %s: HOLD (band/RSI not ready)",
                 self.name, symbol,
@@ -289,6 +318,11 @@ class MeanReversionStrategy(Strategy):
         elif sell_trigger:
             side = "sell"
         else:
+            logger.info(
+                "ENTRY_SUPPRESSED reason=%s symbol=%s detail=no band re-entry "
+                "close=%.4f rsi=%.2f",
+                SuppressionReason.NO_SIGNAL, symbol, price, rsi_now,
+            )
             logger.debug(
                 "Strategy %s %s: HOLD (no band re-entry) close=%.4f "
                 "lower=%s upper=%s rsi=%s",
@@ -373,8 +407,9 @@ class MeanReversionStrategy(Strategy):
         stop_source = "pct"
         if self.atr_period > 0:
             if atr_last is not None and atr_last > 0:
-                stop_pct = self.atr_stop_multiple * atr_last / price
-                take_pct = self.atr_take_profit_multiple * atr_last / price
+                stop_distance = self.atr_stop_multiple * atr_last
+                stop_pct = stop_distance / price
+                take_pct = self.take_profit_r_multiple * stop_pct
                 stop_source = "atr"
 
         last_ts = str(symbol_bars[-1].get("timestamp", ""))
