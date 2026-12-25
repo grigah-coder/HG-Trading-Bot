@@ -591,6 +591,10 @@ class BinanceBrokerAdapter:
         """
         if not self.ensure_connected():
             raise OrderRejectedError("Binance testnet is unavailable")
+        if not self.futures:
+            raise OrderRejectedError(
+                "Exchange-hosted reduce-only SL/TP is supported only on USD-M Futures"
+            )
         symbol = str(kwargs.get("symbol") or self.symbol).upper()
         side = str(kwargs.get("side") or "").strip().lower()
         try:
