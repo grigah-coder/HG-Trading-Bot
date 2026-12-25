@@ -547,7 +547,7 @@ class BinanceBrokerAdapter:
             self._cancel_algo_order(symbol, replacement)
             return False
         try:
-            refreshed = self._open_algo_orders()
+            refreshed = self._open_algo_orders(symbol)
         except Exception:
             return False
         return self._protection_matches(position, refreshed)
@@ -725,7 +725,7 @@ class BinanceBrokerAdapter:
             )
             if not isinstance(target_order, dict) or not target_order.get("algoId"):
                 raise ValueError("Binance did not acknowledge the take-profit algo order")
-            active = self._open_algo_orders()
+            active = self._open_algo_orders(symbol)
             if not self._protection_matches(position, active):
                 raise ValueError("exchange did not confirm both reduce-only protective orders")
         except Exception as exc:  # noqa: BLE001
