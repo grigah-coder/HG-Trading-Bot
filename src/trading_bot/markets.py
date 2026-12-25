@@ -12,6 +12,8 @@ from typing import Iterable
 
 @dataclass(frozen=True)
 class MarketRoute:
+    """Describe the venue and execution readiness for one instrument."""
+
     symbol: str
     asset_class: str
     venue: str
