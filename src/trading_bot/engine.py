@@ -205,7 +205,6 @@ class TradingEngine:
         # order. Disabled (None) preserves the original single-strategy flow.
         self.committee = committee
         # symbol -> committee Decision for the current pass (recomputed once).
-        self._committee_cache: Dict[str, Optional[Any]] = {}
         # Phase B: in-process supervisor. None disables its exit checks;
         # exchange-side protection must be verified independently.
         self.supervisor = supervisor
@@ -403,7 +402,7 @@ class TradingEngine:
                     for s in signals
                 )
             elif self._last_signal_result != "strategy error":
-                self._last_signal_result = "HOLD (no crossover)"
+                self._last_signal_result = "HOLD (no signal)"
             logger.info(
                 "Strategy evaluated: %d signal(s) [%s]",
                 len(signals), self._last_signal_result,
@@ -806,7 +805,6 @@ class TradingEngine:
                     symbol, self.settings.indicator_timeframe,
                     len(symbol_bars), latest,
                 )
-                self._load_htf_bars(symbol)
             except Exception as exc:  # noqa: BLE001
                 summary["errors"].append(f"data error for {symbol}: {exc}")
                 data_stale = True
@@ -814,21 +812,6 @@ class TradingEngine:
         self.state.set_data_stale(data_stale)
         self._last_data_fresh = not data_stale and bool(bars)
         return bars
-
-    def _load_htf_bars(self, symbol: str) -> None:
-        """Push closed higher-timeframe bars to a trend-filter strategy."""
-        setter = getattr(self.strategy, "set_higher_timeframe_bars", None)
-        htf_timeframe = str(getattr(self.settings, "htf_timeframe", "") or "")
-        if not callable(setter) or not htf_timeframe or self.data_provider is None:
-            return
-        try:
-            htf_bars = self.data_provider.get_historical_bars(
-                symbol, self.settings.indicator_lookback, htf_timeframe,
-            ) or []
-        except Exception as exc:  # noqa: BLE001 - filter fails closed
-            logger.warning("HTF bars unavailable for %s: %s", symbol, exc)
-            htf_bars = []
-        setter(symbol, htf_bars)
 
     def _with_pending_exits(
         self,

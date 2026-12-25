@@ -53,7 +53,6 @@ def test_binance_defaults():
     assert settings.binance_futures is True
     assert settings.watchlist == ["BTCUSDT"]
     assert settings.state_api_host == "127.0.0.1"
-    assert settings.strategy == "ma_cross"
     assert settings.regime_filter_enabled is True
     assert settings.regime_lookback == 50
 
@@ -205,19 +204,13 @@ def test_log_file_default_matches_env_example():
     assert f"LOG_FILE={Settings().log_file}" in env_example
 
 
-def test_strategy_and_language_defaults():
+def test_language_and_mr_defaults():
     settings = Settings()
-    assert settings.strategy == "ma_cross"
     assert settings.bot_language == "en"
-    assert settings.donchian_period == 20
-    assert settings.donchian_ema_period == 200
-    assert settings.donchian_atr_period == 14
-    assert settings.donchian_reward_risk == 3.0
-
-
-def test_invalid_strategy_rejected():
-    with pytest.raises(ValueError, match="STRATEGY"):
-        Settings(strategy="magic")
+    assert settings.mr_rsi_period == 14
+    assert settings.mr_bb_period == 20
+    assert settings.mr_atr_period == 14
+    assert settings.mr_take_profit_atr_multiple == 2.0
 
 
 def test_invalid_bot_language_rejected():
@@ -231,16 +224,35 @@ def test_bot_language_normalizes_arabic_variants():
     assert Settings(bot_language="EN").bot_language == "en"
 
 
-def test_strategy_env_loading(monkeypatch):
-    monkeypatch.setenv("STRATEGY", "donchian")
+def test_bot_language_env_loading(monkeypatch):
     monkeypatch.setenv("BOT_LANGUAGE", "ar")
-    monkeypatch.setenv("DONCHIAN_PERIOD", "33")
-    monkeypatch.setenv("DONCHIAN_EMA_PERIOD", "150")
     settings = load_settings()
-    assert settings.strategy == "donchian"
     assert settings.bot_language == "ar"
-    assert settings.donchian_period == 33
-    assert settings.donchian_ema_period == 150
+
+
+def test_mean_reversion_env_loading(monkeypatch):
+    monkeypatch.setenv("MR_RSI_PERIOD", "7")
+    monkeypatch.setenv("MR_RSI_OVERSOLD", "25")
+    monkeypatch.setenv("MR_RSI_OVERBOUGHT", "75")
+    monkeypatch.setenv("MR_BB_PERIOD", "15")
+    monkeypatch.setenv("MR_BB_STDDEV", "2.5")
+    monkeypatch.setenv("MR_ATR_PERIOD", "10")
+    monkeypatch.setenv("MR_STOP_ATR_MULTIPLE", "2.0")
+    monkeypatch.setenv("MR_TAKE_PROFIT_ATR_MULTIPLE", "3.0")
+    settings = load_settings()
+    assert settings.mr_rsi_period == 7
+    assert settings.mr_rsi_oversold == 25.0
+    assert settings.mr_rsi_overbought == 75.0
+    assert settings.mr_bb_period == 15
+    assert settings.mr_bb_stddev == 2.5
+    assert settings.mr_atr_period == 10
+    assert settings.mr_stop_atr_multiple == 2.0
+    assert settings.mr_take_profit_atr_multiple == 3.0
+
+
+def test_mr_rsi_band_order_is_validated():
+    with pytest.raises(ValueError, match="mr_rsi_oversold"):
+        Settings(mr_rsi_oversold=80.0, mr_rsi_overbought=70.0)
 
 
 def test_load_settings_reads_news_sentiment_env(monkeypatch):

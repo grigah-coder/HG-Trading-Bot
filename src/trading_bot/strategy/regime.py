@@ -126,5 +126,5 @@ def classify_regime(
         )
     return Regime(
         "RANGE", "", atr_pct, atr_ratio, efficiency, slope_atr,
-        "directional movement is insufficient; avoid breakout/crossover entries",
+        "directional movement is insufficient; avoid directional entries",
     )

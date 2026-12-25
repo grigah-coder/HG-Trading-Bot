@@ -10,14 +10,13 @@ Examples
 --------
     # Shipped hourly BTCUSDT history: singles, attribution and per-year table
     python scripts/research.py --data data/btcusdt_h1_full.csv \
-        --strategy donchian --per-year --out report.json
+        --per-year --out report.json
 
-    # Walk-forward grid selection uses pre-2025 folds only (2022-2024 here)
+    # Walk-forward evaluation uses pre-2025 folds only (2022-2024 here)
     python scripts/research.py --data data/btcusdt_h1_full.csv \
-        --walk-forward --baseline
+        --walk-forward
 
-    # Optional extras when the CSVs exist: --events <calendar.csv> and
-    # --htf-data <higher_timeframe.csv> --htf "4 hour" --atr-period 14
+    # Optional extras when the CSVs exist: --events <calendar.csv>
 
 Rules
 -----
@@ -57,10 +56,7 @@ from trading_bot.config.settings import Settings  # noqa: E402
 from trading_bot.data.events import UsdEventCalendar  # noqa: E402
 from trading_bot.instrument import InstrumentSpec  # noqa: E402
 from trading_bot.risk.engine import RiskEngine  # noqa: E402
-from trading_bot.strategy.signals import (  # noqa: E402
-    DonchianBreakoutStrategy,
-    MovingAverageCrossStrategy,
-)
+from trading_bot.strategy.signals import MeanReversionStrategy  # noqa: E402
 
 UTC = timezone.utc
 
@@ -249,16 +245,8 @@ def run_once(
     *,
     symbol: str,
     capital: float,
-    fast: int,
-    slow: int,
     stop_pct: float,
     take_profit_pct: float,
-    atr_period: int,
-    atr_stop_multiple: float,
-    atr_take_profit_multiple: float,
-    htf_timeframe: str,
-    htf_period: int,
-    htf_bars: Optional[List[Dict[str, Any]]],
     allow_short: bool,
     spread_usd: float,
     slippage_pct: float,
@@ -276,12 +264,14 @@ def run_once(
     regime_min_efficiency: float = 0.28,
     regime_high_volatility_ratio: float = 2.5,
     regime_max_atr_pct: float = 0.05,
-    strategy_name: str = "ma_cross",
-    donchian_period: int = 20,
-    donchian_ema_period: int = 200,
-    donchian_atr_period: int = 14,
-    donchian_stop_atr_multiple: float = 2.0,
-    donchian_reward_risk: float = 3.0,
+    mr_rsi_period: int = 14,
+    mr_rsi_oversold: float = 30.0,
+    mr_rsi_overbought: float = 70.0,
+    mr_bb_period: int = 20,
+    mr_bb_stddev: float = 2.0,
+    mr_atr_period: int = 14,
+    mr_stop_atr_multiple: float = 1.5,
+    mr_take_profit_atr_multiple: float = 2.0,
     min_signal_quality: float = 0.0,
     commission_pct: float = 0.0,
     volume_min: float = 0.01,
@@ -295,12 +285,9 @@ def run_once(
     settings = Settings(
         risk_state_file="",
         indicator_timeframe=timeframe,
-        indicator_lookback=max(500, slow * 4, atr_period * 4),
+        indicator_lookback=max(500, mr_bb_period * 4, mr_atr_period * 4),
         allow_short=allow_short,
         max_spread_pct=max_spread_pct,
-        atr_period=atr_period,
-        htf_timeframe=htf_timeframe,
-        htf_trend_period=htf_period,
         regime_filter_enabled=regime_filter_enabled,
         regime_lookback=regime_lookback,
         regime_min_efficiency=regime_min_efficiency,
@@ -325,31 +312,19 @@ def run_once(
         swap_rollover_weekday=swap_rollover_weekday,
         commission_per_lot=commission_per_lot,
     )
-    if strategy_name == "donchian":
-        strategy = DonchianBreakoutStrategy(
-            settings=settings,
-            channel_period=donchian_period,
-            ema_period=donchian_ema_period,
-            stop_loss_pct=stop_pct,
-            take_profit_pct=take_profit_pct,
-            atr_period=donchian_atr_period,
-            atr_stop_multiple=donchian_stop_atr_multiple,
-            reward_risk=donchian_reward_risk,
-        )
-    else:
-        strategy = MovingAverageCrossStrategy(
-            settings=settings,
-            fast_period=fast,
-            slow_period=slow,
-            stop_loss_pct=stop_pct,
-            take_profit_pct=take_profit_pct,
-            atr_period=atr_period,
-            atr_stop_multiple=atr_stop_multiple,
-            atr_take_profit_multiple=atr_take_profit_multiple,
-            htf_timeframe=htf_timeframe,
-            htf_trend_period=htf_period,
-            htf_bars={symbol: htf_bars} if htf_bars is not None else None,
-        )
+    strategy = MeanReversionStrategy(
+        settings=settings,
+        rsi_period=mr_rsi_period,
+        rsi_oversold=mr_rsi_oversold,
+        rsi_overbought=mr_rsi_overbought,
+        bb_period=mr_bb_period,
+        bb_stddev=mr_bb_stddev,
+        stop_loss_pct=stop_pct,
+        take_profit_pct=take_profit_pct,
+        atr_period=mr_atr_period,
+        atr_stop_multiple=mr_stop_atr_multiple,
+        atr_take_profit_multiple=mr_take_profit_atr_multiple,
+    )
     periods_per_year = periods_per_year_for_timeframe(timeframe, GOLD_MINUTES_PER_SESSION)
     engine = BacktestEngine(
         config=BacktestConfig(
@@ -374,7 +349,6 @@ def run_once(
         {symbol: bars},
         strategy,
         risk_engine,
-        higher_timeframe_bars={symbol: htf_bars} if htf_bars is not None else None,
         warmup_bars={symbol: warmup_bars} if warmup_bars else None,
         supervisor=supervisor,
     )
@@ -414,20 +388,12 @@ def run_once(
 def _parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--data", required=True, help="Entry-timeframe CSV (UTC).")
-    parser.add_argument("--htf-data", default="", help="Higher-timeframe CSV (closed bars).")
     parser.add_argument("--symbol", default="BTCUSDT")
     parser.add_argument("--capital", type=float, default=10_000.0)
     parser.add_argument("--timeframe", default="1 hour")
-    parser.add_argument("--fast", type=int, default=10)
-    parser.add_argument("--slow", type=int, default=30)
+    parser.add_argument("--long-only", action="store_true", help="Disable shorts.")
     parser.add_argument("--stop-pct", type=float, default=0.012)
     parser.add_argument("--take-profit-pct", type=float, default=0.04)
-    parser.add_argument("--atr-period", type=int, default=0)
-    parser.add_argument("--atr-stop-multiple", type=float, default=1.5)
-    parser.add_argument("--atr-take-profit-multiple", type=float, default=3.0)
-    parser.add_argument("--htf", default="", help='Trend-filter timeframe, e.g. "4 hour".')
-    parser.add_argument("--htf-period", type=int, default=30)
-    parser.add_argument("--long-only", action="store_true", help="Disable shorts (baseline).")
     parser.add_argument(
         "--disable-regime-filter", action="store_true",
         help="Disable the directional/range/volatility entry filter (not the runtime default).",
@@ -443,23 +409,22 @@ def _parse_args(argv=None) -> argparse.Namespace:
     )
     parser.add_argument("--regime-high-volatility-ratio", type=float, default=2.5)
     parser.add_argument("--regime-max-atr-pct", type=float, default=0.05)
-    parser.add_argument("--baseline", action="store_true",
-                        # %% renders as a single % in --help (argparse %-formats
-                        # help strings; Python 3.14 validates them eagerly).
-                        help="Original MA crossover: 10/30, fixed %% stops, long-only, no HTF/ATR.")
-    parser.add_argument("--strategy", choices=["ma_cross", "donchian"],
-                        default="ma_cross",
-                        help="Signal strategy: MA crossover or Donchian breakout with EMA trend filter.")
-    parser.add_argument("--donchian-period", type=int, default=20,
-                        help="Donchian channel period in bars.")
-    parser.add_argument("--donchian-ema-period", type=int, default=200,
-                        help="EMA trend-filter period in bars for Donchian entries.")
-    parser.add_argument("--donchian-atr-period", type=int, default=14,
-                        help="ATR period for Donchian stops.")
-    parser.add_argument("--donchian-stop-atr-multiple", type=float, default=2.0,
-                        help="Donchian stop distance in ATR multiples.")
-    parser.add_argument("--donchian-reward-risk", type=float, default=3.0,
-                        help="Donchian target as a multiple of the stop distance.")
+    parser.add_argument("--mr-rsi-period", type=int, default=14,
+                        help="Mean-reversion RSI period in bars.")
+    parser.add_argument("--mr-rsi-oversold", type=float, default=30.0,
+                        help="Mean-reversion oversold RSI ceiling.")
+    parser.add_argument("--mr-rsi-overbought", type=float, default=70.0,
+                        help="Mean-reversion overbought RSI floor.")
+    parser.add_argument("--mr-bb-period", type=int, default=20,
+                        help="Mean-reversion Bollinger band period in bars.")
+    parser.add_argument("--mr-bb-stddev", type=float, default=2.0,
+                        help="Mean-reversion Bollinger band width in standard deviations.")
+    parser.add_argument("--mr-atr-period", type=int, default=14,
+                        help="Mean-reversion ATR period for stops (0 = fixed %% stops).")
+    parser.add_argument("--mr-stop-atr-multiple", type=float, default=1.5,
+                        help="Mean-reversion stop distance in ATR multiples.")
+    parser.add_argument("--mr-take-profit-atr-multiple", type=float, default=2.0,
+                        help="Mean-reversion target distance in ATR multiples.")
     parser.add_argument("--spread-usd", type=float, default=0.25, help="Full spread in price units.")
     parser.add_argument("--max-spread-pct", type=float, default=0.0)
     parser.add_argument("--slippage-pct", type=float, default=0.00005)
@@ -500,8 +465,6 @@ def _parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--per-year", action="store_true", help="Run each calendar year separately.")
     parser.add_argument("--walk-forward", action="store_true", help="Walk-forward over test years <=2024.")
     parser.add_argument("--wf-test-years", default="2021,2022,2023,2024")
-    parser.add_argument("--grid", default="10x30,10x50,20x50",
-                        help="fastxslow grid selected on each train window.")
     parser.add_argument("--out", default="", help="Write JSON report here.")
     parser.add_argument("--log", default="", help="Append every variant tried (JSON lines).")
     parser.add_argument("--allow-test-set", action="store_true",
@@ -531,7 +494,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not bars:
         print(f"No bars loaded from {args.data}", file=sys.stderr)
         return 2
-    htf_bars = load_bars_csv(args.htf_data, symbol=args.symbol.upper()) if args.htf_data else None
     spec_defaults = symbol_defaults(args.symbol)
     for option, key in (
         ("contract_size", "contract_size"),
@@ -542,15 +504,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ):
         if getattr(args, option) is None:
             setattr(args, option, spec_defaults[key])
-
-    if args.baseline:
-        args.fast, args.slow = 10, 30
-        args.atr_period = 0
-        args.htf = ""
-        args.long_only = True
-        args.strategy = "ma_cross"
-        args.disable_regime_filter = True
-        args.disable_supervisor = True
 
     events = None
     if args.events:
@@ -568,11 +521,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         capital=args.capital,
         stop_pct=args.stop_pct,
         take_profit_pct=args.take_profit_pct,
-        atr_period=args.atr_period,
-        atr_stop_multiple=args.atr_stop_multiple,
-        atr_take_profit_multiple=args.atr_take_profit_multiple,
-        htf_timeframe=args.htf,
-        htf_period=args.htf_period,
         allow_short=not args.long_only,
         spread_usd=args.spread_usd,
         slippage_pct=args.slippage_pct,
@@ -593,12 +541,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         regime_min_efficiency=args.regime_min_efficiency,
         regime_high_volatility_ratio=args.regime_high_volatility_ratio,
         regime_max_atr_pct=args.regime_max_atr_pct,
-        strategy_name=args.strategy,
-        donchian_period=args.donchian_period,
-        donchian_ema_period=args.donchian_ema_period,
-        donchian_atr_period=args.donchian_atr_period,
-        donchian_stop_atr_multiple=args.donchian_stop_atr_multiple,
-        donchian_reward_risk=args.donchian_reward_risk,
+        mr_rsi_period=args.mr_rsi_period,
+        mr_rsi_oversold=args.mr_rsi_oversold,
+        mr_rsi_overbought=args.mr_rsi_overbought,
+        mr_bb_period=args.mr_bb_period,
+        mr_bb_stddev=args.mr_bb_stddev,
+        mr_atr_period=args.mr_atr_period,
+        mr_stop_atr_multiple=args.mr_stop_atr_multiple,
+        mr_take_profit_atr_multiple=args.mr_take_profit_atr_multiple,
         min_signal_quality=args.min_quality,
         supervisor_config=None if args.disable_supervisor else {
             "early_exit_stop_fraction": args.supervisor_early_exit,
@@ -609,17 +559,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         },
     )
 
-    def _run(slice_bars_, fast, slow, label, warmup_bars_=None):
+    def _run(slice_bars_, label, warmup_bars_=None):
         report = run_once(
-            slice_bars_, fast=fast, slow=slow,
+            slice_bars_,
             warmup_bars=warmup_bars_,
-            htf_bars=slice_bars(htf_bars) if htf_bars else None,
             **common,
         )
         _log_variant(args.log, {
-            "label": label, "strategy": args.strategy,
-            "fast": fast, "slow": slow,
-            "atr_period": args.atr_period, "htf": args.htf,
+            "label": label, "strategy": "mean_reversion",
+            "mr_rsi_period": args.mr_rsi_period,
+            "mr_bb_period": args.mr_bb_period,
+            "mr_atr_period": args.mr_atr_period,
             "allow_short": not args.long_only,
             "net_return": report.get("net_return"),
             "sharpe": report.get("sharpe"),
@@ -628,9 +578,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return report
 
     output: Dict[str, Any] = {"params": {
-        "strategy": args.strategy,
-        "fast": args.fast, "slow": args.slow, "atr_period": args.atr_period,
-        "htf": args.htf, "allow_short": not args.long_only,
+        "strategy": "mean_reversion",
+        "mr_rsi_period": args.mr_rsi_period,
+        "mr_rsi_oversold": args.mr_rsi_oversold,
+        "mr_rsi_overbought": args.mr_rsi_overbought,
+        "mr_bb_period": args.mr_bb_period,
+        "mr_bb_stddev": args.mr_bb_stddev,
+        "mr_atr_period": args.mr_atr_period,
+        "mr_stop_atr_multiple": args.mr_stop_atr_multiple,
+        "mr_take_profit_atr_multiple": args.mr_take_profit_atr_multiple,
+        "stop_pct": args.stop_pct,
+        "take_profit_pct": args.take_profit_pct,
+        "allow_short": not args.long_only,
         "capital": args.capital, "spread_usd": args.spread_usd,
         "commission_per_lot": args.commission_per_lot,
         "commission_pct": args.commission_pct,
@@ -660,13 +619,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "for a single held-out evaluation.",
                 file=sys.stderr,
             )
-        grid = []
-        for item in args.grid.split(","):
-            item = item.strip()
-            if not item:
-                continue
-            f_text, s_text = item.split("x")
-            grid.append((int(f_text), int(s_text)))
         folds = []
         # With no pre-2025 bars the loop cannot produce a single fold; the
         # hint above already explains why, so skip the per-year noise.
@@ -686,33 +638,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     file=sys.stderr,
                 )
                 continue
-            best = None
-            for fast, slow in grid:
-                candidate = _run(train, fast, slow, f"train<{year} {fast}x{slow}")
-                score = candidate.get("sharpe", 0.0)
-                if best is None or score > best[0]:
-                    best = (score, fast, slow)
-            assert best is not None
-            _, fast, slow = best
             # Supply pre-test closed bars as indicator context only. The
             # backtest engine excludes them from fills and performance data.
             warmup_count = max(
-                500, args.slow * 4, args.donchian_ema_period * 4,
-                args.atr_period * 4, args.donchian_atr_period * 4,
+                500, args.mr_bb_period * 4, args.mr_atr_period * 4,
             )
             warmup = slice_bars(wf_bars, end=test_start)[-warmup_count:]
             test_report = _run(
-                test, fast, slow, f"test {year} {fast}x{slow}",
+                test, f"test {year}",
                 warmup_bars_=warmup,
             )
             test_report.pop("trades", None)
             folds.append({
-                "test_year": year, "selected": f"{fast}x{slow}",
+                "test_year": year,
                 "report": test_report,
             })
             print(
-                f"[walk-forward] {year}: selected {fast}x{slow} on train "
-                f"-> net {test_report.get('net_return', 0):.2%} "
+                f"[walk-forward] {year}: net {test_report.get('net_return', 0):.2%} "
                 f"sharpe {test_report.get('sharpe', 0):.2f} "
                 f"trades {test_report.get('trade_count')} "
                 f"(buy&hold {test_report.get('buy_and_hold', {}).get('net_return', 0):.2%})"
@@ -725,7 +667,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if moment is not None:
                 years.setdefault(moment.year, []).append(bar)
         output["per_year"] = {
-            str(year): _run(year_bars, args.fast, args.slow, f"year {year}")
+            str(year): _run(year_bars, f"year {year}")
             for year, year_bars in sorted(years.items())
         }
         for year, rep in output["per_year"].items():
@@ -736,7 +678,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"buy&hold {rep.get('buy_and_hold', {}).get('net_return', 0):.2%}"
             )
     else:
-        report = _run(bars, args.fast, args.slow, "single")
+        report = _run(bars, "single")
         report.pop("trades", None)
         output["report"] = report
         print(

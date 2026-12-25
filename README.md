@@ -90,7 +90,7 @@ the same `TradingEngine`.
    1  Market data        fetch fresh bars per symbol (watchlist)
    2  Deal sync          read broker deal history → realized losses → risk engine
    3  HALT check         if the risk engine is halted, block new entries (exits still run)
-   4  Strategy           generate signals from bars (ma_cross / donchian)
+   4  Strategy           generate signals from bars (mean reversion: Bollinger bounce + RSI)
    5  Committee gate     (Phase A) Gemini director → EXECUTE / HOLD / CLOSE
    6  Position review    re-evaluate positions after missed/stale bars
    7  Risk approval      (gatekeeper) size, cap, approve/reject each signal
@@ -271,8 +271,9 @@ rows without broker IDs cannot be automatically deduplicated.
 
 ### Strategy, risk, scheduling, alerting
 
-See `.env.example` for the full annotated list (strategy: `STRATEGY=ma_cross |
-donchian`, MA/ATR/HTF/Donchian parameters, entry filters, risk limits,
+See `.env.example` for the full annotated list (the only strategy is mean
+reversion, `MR_*` parameters,
+entry filters, risk limits,
 `SLEEPTIME`, `WATCHLIST`, Telegram settings, `BOT_LANGUAGE=en|ar` for Arabic
 Telegram messages, persistence paths, logging).
 
@@ -327,9 +328,9 @@ shutdown: the scheduler stops, open work is reconciled and monitoring closes.
 When `COMMITTEE_ENABLED=true`, four analysts each produce a structured view of
 the market for the symbol:
 
-* **MovingAverageAnalyst** — trend/bias from the moving-average state.
+* **BollingerAnalyst** — band extremes confirmed by RSI (bounce/fade setups).
 * **MomentumAnalyst** — direction and strength of recent price action.
-* **VolatilityAnalyst** — regime and stop suitability (Donchian/ATR).
+* **ATRAnalyst** — volatility regime (compressed / normal / stretched).
 * **SentimentAnalyst** — headline sentiment from the optional news feed.
 
 Each returns a **bias + confidence + rationale**. The **Gemini** director
@@ -441,19 +442,22 @@ information. Configure suitable RLS/authentication before sharing a deployment.
   enabled, it turns weak (or unscored) signals into exit-only ones. Raise
   `INDICATOR_LOOKBACK` to ≥ 240 bars so signals can be scored.
 
-* **MA crossover** (`STRATEGY=ma_cross`, default 10/30) on closed bars; long
-  **and** short (`ALLOW_SHORT`, default `true`), one trade at a time,
-  flip = close then open. With `ALLOW_SHORT=false` a sell cross only closes a
-  long and is ignored when flat.
-* **Regime gate** (enabled by default): new entries require a directional
-  market regime; range, abnormal candles/gaps, high volatility and insufficient
-  history block entries. Opposite-side exits are never blocked. This is a
-  deterministic filter, not a profitability guarantee; thresholds require
-  instrument/timeframe-specific out-of-sample validation.
-* **Donchian breakout** (`STRATEGY=donchian`): enter on a close beyond the
-  prior `DONCHIAN_PERIOD`-bar high/low **and** with the EMA trend; stops are
-  `DONCHIAN_STOP_ATR_MULTIPLE` × ATR with target
-  `DONCHIAN_REWARD_RISK` × stop distance.
+* **Regime gate** (enabled by default): the strategy refuses new entries in
+  UNKNOWN (insufficient history), ABNORMAL (extreme candle/gap) and
+  HIGH_VOLATILITY states; RANGE and TREND regimes are allowed. Opposite-side
+  exits are never blocked. This is a deterministic filter, not a
+  profitability guarantee; thresholds require instrument/timeframe-specific
+  out-of-sample validation.
+* **Mean reversion** (the only signal strategy): enter on the bounce back
+  inside a Bollinger band after a close outside it, with RSI turning away
+  from the extreme (`MR_*` parameters, ATR stops by default; long
+  **and** short via `ALLOW_SHORT`, default `true`). Designed for frequent
+  range/scalp signals on short timeframes — on the execution-ready
+  `BTCUSDT`, use a short timeframe (e.g. `INDICATOR_TIMEFRAME=1m`) with a
+  fast `SLEEPTIME`. Spread/fee are paid on every trade, so validate with
+  `scripts/research.py` before Demo use, and note the strict committee
+  consensus (`COMMITTEE_REQUIRE_CONSENSUS=true`) will veto most
+  counter-trend bounces.
 * **Sizing by risk** — quantity whose loss at the stop equals the risk budget,
   rounded **down** to the broker lot/step. The budget is the *lower* of the
   per-trade limit (`MAX_PORTFOLIO_RISK_PCT` of equity, default 0.25%) and the
@@ -525,28 +529,20 @@ Trade Supervisor exit logic as Demo Trading, with all costs and lot rounding
 against buy-and-hold on the same capital:
 
 ```powershell
-# Baseline (MA crossover, long-only, fixed % stops, no supervisor) on the
-# shipped 2022-2026 hourly BTCUSDT history.
-python scripts/research.py --data data/btcusdt_h1_full.csv --baseline \
+# Mean-reversion strategy on the shipped 2022-2026 hourly BTCUSDT history.
+python scripts/research.py --data data/btcusdt_h1_full.csv \
     --per-year --log variants.jsonl
 
-# Current Donchian breakout strategy with the live Trade Supervisor simulated.
+# Walk-forward evaluation uses pre-2025 folds only (2022-2024 here).
 python scripts/research.py --data data/btcusdt_h1_full.csv \
-    --strategy donchian --per-year
-
-# Walk-forward grid selection uses pre-2025 folds only (2022-2024 here).
-python scripts/research.py --data data/btcusdt_h1_full.csv \
-    --walk-forward --baseline
+    --walk-forward
 ```
 
 Pass `--events <calendar.csv>` to add an optional high-impact USD news blackout
-calendar, or `--htf-data <higher_timeframe.csv> --htf "4 hour" --atr-period 14`
-when a higher-timeframe CSV is available.
+calendar.
 
 The research CLI applies the runtime regime filter and Trade Supervisor by
-default, matching Demo Trading. `--baseline` disables the regime filter and
-supervisor to preserve the original MA 10/30 comparison; `--disable-supervisor`
-runs bracket exits only. Instrument sizing defaults are resolved per symbol
+default, matching Demo Trading. `--disable-supervisor` runs bracket exits only. Instrument sizing defaults are resolved per symbol
 (`BTCUSDT`: contract 1, volume min/step 0.001, 1 decimal; `XAUUSD`: contract
 100, volume min/step 0.01, 2 decimals) and every default can be overridden
 with `--contract-size`, `--volume-min`, `--volume-step`, `--digits`,

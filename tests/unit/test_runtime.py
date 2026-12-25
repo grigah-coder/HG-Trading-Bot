@@ -39,6 +39,17 @@ def test_parse_sleep_time_supports_units_and_fallback():
     assert _parse_sleep_time(0) == 0.05
 
 
+def test_build_strategy_selects_mean_reversion_from_settings():
+    from trading_bot.__main__ import _build_strategy
+    from trading_bot.strategy.signals import MeanReversionStrategy
+
+    settings = Settings(mr_rsi_period=7, mr_bb_period=15)
+    strategy = _build_strategy(settings)
+    assert isinstance(strategy, MeanReversionStrategy)
+    assert strategy.rsi_period == 7
+    assert strategy.bb_period == 15
+
+
 def test_main_reconciles_before_scheduling_with_sleep_interval(monkeypatch):
     """``main`` reconciles at startup and schedules at SLEEPTIME cadence."""
     from trading_bot import __main__ as entry

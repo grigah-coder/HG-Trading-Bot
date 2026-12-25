@@ -156,7 +156,7 @@ class TestRepository:
             "quantity": 3.0,
             "stop_loss_pct": 0.02,
             "take_profit_pct": 0.04,
-            "strategy_name": "ma_cross",
+            "strategy_name": "mean_reversion",
             "strength": 1.0,
             "metadata": {"fast": 10.0, "slow": 9.0},
         }

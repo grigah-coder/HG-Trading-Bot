@@ -356,7 +356,6 @@ class BacktestEngine:
         strategy: Any,
         risk_engine: Any,
         *,
-        higher_timeframe_bars: Optional[Dict[str, List[Dict[str, Any]]]] = None,
         warmup_bars: Optional[Dict[str, List[Dict[str, Any]]]] = None,
         supervisor: Optional[Any] = None,
     ) -> BacktestResult:
@@ -364,9 +363,7 @@ class BacktestEngine:
 
         ``bars`` maps symbol -> list of validated bar dicts (oldest-first).
         Each bar must have ``timestamp``, ``open``, ``high``, ``low``, ``close``,
-        ``volume``. ``higher_timeframe_bars`` optionally supplies closed
-        H1/H4 bars per symbol for strategies with a trend filter; only bars
-        that have closed by the current bar are handed to the strategy.
+        ``volume``.
 
         Returns a :class:`BacktestResult` with the equity curve, trades and
         metrics. Never raises — failures are recorded as errors.
@@ -540,20 +537,6 @@ class BacktestEngine:
                 prefix = symbol_warmup.get(symbol, [])
                 combined = prefix + sb[:i + 1]
                 history[symbol] = combined[-lookback:]
-                if (
-                    higher_timeframe_bars is not None
-                    and strategy is not None
-                    and hasattr(strategy, "set_higher_timeframe_bars")
-                ):
-                    now_ts = parse_bar_time(sb[i].get("timestamp")) if i < len(sb) else None
-                    htf = higher_timeframe_bars.get(symbol) or []
-                    closed_htf = [
-                        b for b in htf
-                        if now_ts is None
-                        or (parse_bar_time(b.get("timestamp")) or now_ts) <= now_ts
-                    ]
-                    strategy.set_higher_timeframe_bars(symbol, closed_htf)
-
             signals: List[Dict[str, Any]] = []
             if strategy is not None:
                 try:

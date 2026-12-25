@@ -16,7 +16,7 @@ Signal shape (dict form, consumed by the risk engine and order manager)::
         "take_profit_pct": 0.04,       # fractional take-profit distance
         "signal_id": "sig-<uuid>",     # idempotency key
         "timestamp": "...iso...",      # tz-aware UTC
-        "strategy_name": "ma_cross",   # originating strategy
+        "strategy_name": "mean_reversion",  # originating strategy
         "strength": 1.0,               # 0..1 confidence
         "metadata": {},                # strategy-specific extras
     }
