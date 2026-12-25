@@ -31,6 +31,7 @@ class StatePublisher:
         *,
         url: str,
         service_key: str,
+        owner_id: str = "",
         publish_state: bool = True,
         publish_signals: bool = True,
         publish_trades: bool = True,
@@ -39,6 +40,7 @@ class StatePublisher:
     ) -> None:
         self.url = (url or "").rstrip("/")
         self.service_key = service_key
+        self.owner_id = str(owner_id or "").strip()
         self.publish_state = bool(publish_state)
         self.publish_signals = bool(publish_signals)
         self.publish_trades = bool(publish_trades)
@@ -48,7 +50,7 @@ class StatePublisher:
 
     @property
     def configured(self) -> bool:
-        return bool(self.url and self.service_key)
+        return bool(self.url and self.service_key and self.owner_id)
 
     # ------------------------------------------------------------------
     # Main entry point (called once per engine iteration)
@@ -77,6 +79,7 @@ class StatePublisher:
         if not self.configured or not self.publish_signals or decision is None:
             return
         row = {
+            "owner_id": self.owner_id,
             "symbol": symbol or getattr(decision, "symbol", None) or "",
             "side": getattr(decision, "side", None),
             "action": (
@@ -102,6 +105,7 @@ class StatePublisher:
         elif not isinstance(event_time, str):
             event_time = None
         row = {
+            "owner_id": self.owner_id,
             "broker_deal_id": deal_id,
             "event_time": event_time,
             "symbol": str(deal.get("symbol", "") or ""),
@@ -144,6 +148,7 @@ class StatePublisher:
 
         return {
             "id": 1,
+            "owner_id": self.owner_id,
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "running": bool(_get(state, "is_running", lambda: False)())
             if callable(_get(state, "is_running", None)) else False,
@@ -189,6 +194,7 @@ class StatePublisher:
                     reason = getattr(tracked, "reason", "") or ""
             rows.append(
                 {
+                    "owner_id": self.owner_id,
                     "symbol": symbol,
                     "side": side,
                     "qty": _num(p.get("qty") or p.get("quantity")),
@@ -219,7 +225,7 @@ class StatePublisher:
         filter_query = (
             f"symbol=not.in.({','.join(symbols)})" if symbols else "symbol=not.is.null"
         )
-        url = f"{self.url}/rest/v1/positions?{filter_query}"
+        url = f"{self.url}/rest/v1/positions?owner_id=eq.{self.owner_id}&{filter_query}"
         try:
             client = self._client if self._client is not None else requests
             resp = client.delete(url, headers=self._headers(), timeout=self.timeout)
