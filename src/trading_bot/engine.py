@@ -2199,6 +2199,7 @@ class TradingEngine:
                     prot_symbol or "<unknown>", reason,
                 )
                 raise RiskDataUnavailableError(reason)
+                raise RiskDataUnavailableError(reason)
 
             orders = self.broker_adapter.get_orders() or []
 
