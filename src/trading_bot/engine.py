@@ -1797,6 +1797,19 @@ class TradingEngine:
             if positions is None:
                 raise RiskDataUnavailableError("broker returned no position snapshot")
             self._last_open_positions = len(positions)
+
+            # Exchanges with native conditional orders must prove that every
+            # open position still has matching SL and TP coverage. A failed
+            # check blocks new entries through the independent circuit breaker.
+            protection_check = getattr(
+                self.broker_adapter, "reconcile_protection", None,
+            )
+            if callable(protection_check) and not protection_check(positions):
+                reason = "exchange protective-order reconciliation failed"
+                if self.risk_engine is not None:
+                    self.risk_engine.trip_circuit_breaker(reason)
+                raise RiskDataUnavailableError(reason)
+
             orders = self.broker_adapter.get_orders() or []
 
             # Detect new fills/terminal states before the manager reconciles
