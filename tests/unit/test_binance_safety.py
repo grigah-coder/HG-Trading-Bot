@@ -199,9 +199,12 @@ def test_missing_quantity_and_hedge_mode_are_not_reported_as_flat():
 def test_entries_fail_closed_but_reduce_only_exit_remains_available():
     from trading_bot.order.manager import OrderManager
     class CloseClient(Client):
-        def create_order(self, symbol, kind, side, qty, params=None):
+        def create_order(self, symbol, kind, side, qty, price=None, params=None):
             self.order_call = (symbol, kind, side, qty, params)
+            self.positions = []
             return {"id": "close-1", "symbol": symbol, "side": side, "amount": qty, "status": "closed"}
+        def fapiPrivateGetOpenAlgoOrders(self, params):
+            return []
     client = CloseClient()
     client.positions = [{"symbol": "BTC/USDT:USDT", "side": "short", "contracts": 0.5,
                          "entryPrice": 100, "markPrice": 90, "unrealizedPnl": 5}]
