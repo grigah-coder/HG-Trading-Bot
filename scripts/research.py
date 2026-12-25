@@ -1,10 +1,10 @@
-"""Honest research harness: backtest a strategy on exported CSV bars.
+"""Research harness for reproducible, cost-aware strategy backtests.
 
-One command runs the *same* strategy and risk code used live over CSV bars
-(from ``scripts/export_xauusd_bars.py``, UTC timestamps), with the full cost
-model (spread, slippage, commission, swap incl. triple-swap day), lot-step
-rounding, the simulated daily loss limit and the entry filters. It reports
-walk-forward results and a buy-and-hold gold comparison on the same capital.
+One command runs the same deterministic strategy and risk components over
+user-supplied OHLCV CSV data with UTC timestamps. The simulation includes
+spread, slippage, commission, swap, lot-step rounding, daily loss limits and
+entry filters. It reports walk-forward results and a buy-and-hold benchmark
+on the same capital. The CSV must match the selected instrument and venue.
 
 Examples
 --------
