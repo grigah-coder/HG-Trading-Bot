@@ -64,14 +64,18 @@ class BinanceDataProvider:
         *,
         timeframe: str = "5m",
         futures: bool = True,
-        testnet: bool = True,
+        demo_trading: bool = True,
+        testnet: Optional[bool] = None,
         client: Any = None,
         clock: Optional[Callable[[], datetime]] = None,
     ) -> None:
         self.symbol = symbol.upper()
         self.timeframe = to_ccxt_timeframe(timeframe)
         self.futures = bool(futures)
-        self.testnet = bool(testnet)
+        if testnet is not None:
+            demo_trading = bool(testnet)
+        self.demo_trading = bool(demo_trading)
+        self.testnet = self.demo_trading  # deprecated compatibility alias
         self._client = client
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._markets_loaded = False
@@ -86,8 +90,12 @@ class BinanceDataProvider:
             raise RuntimeError("ccxt is required for the Binance provider")
         exchange = ccxt.binanceusdm if self.futures else ccxt.binance
         client = exchange({"enableRateLimit": True})
-        if self.testnet:
-            client.set_sandbox_mode(True)
+        if not self.demo_trading:
+            raise RuntimeError("Live Binance market-data mode is disabled")
+        enable_demo = getattr(client, "enable_demo_trading", None)
+        if not callable(enable_demo):
+            raise RuntimeError("Installed CCXT lacks Binance Demo Trading support; upgrade CCXT. Sandbox mode is not an equivalent fallback.")
+        enable_demo(True)
         self._client = client
         return client
 
