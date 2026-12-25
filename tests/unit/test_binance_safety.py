@@ -89,6 +89,27 @@ def test_ambiguous_or_non_finite_position_fails_closed():
     assert adapter(client).get_positions() is None
 
 
+def test_get_orders_fetches_managed_symbol_and_normalizes_it():
+    class OrdersClient(Client):
+        def fetch_open_orders(self, symbol=None):
+            # CCXT raises when symbol is omitted; the adapter must scope it.
+            if symbol is None:
+                raise RuntimeError("symbol required")
+            self.calls.append(("fetch_open_orders", symbol))
+            return [
+                {"id": "1", "symbol": "BTC/USDT:USDT", "side": "buy",
+                 "amount": 0.01, "status": "open"},
+                {"id": "2", "symbol": "ETH/USDT:USDT", "side": "sell",
+                 "amount": 0.1, "status": "open"},
+            ]
+
+    client = OrdersClient()
+    orders = adapter(client).get_orders()
+    assert client.calls == [("fetch_open_orders", "BTCUSDT")]
+    assert [order["order_id"] for order in orders] == ["1"]
+    assert orders[0]["symbol"] == "BTCUSDT"
+
+
 def test_account_permissions_are_exposed_to_risk_gate():
     client = Client()
     account = adapter(client).get_account()

@@ -270,8 +270,14 @@ class StatePublisher:
             logger.warning("Supabase upsert %s failed: %s", table, exc)
             return False
         if resp.status_code >= 300:
-            self._last_error = f"{table}: HTTP {resp.status_code}"
-            logger.warning("Supabase upsert %s -> HTTP %s", table, resp.status_code)
+            detail = _response_detail(resp)
+            self._last_error = f"{table}: HTTP {resp.status_code}" + (
+                f" ({detail})" if detail else ""
+            )
+            logger.warning(
+                "Supabase upsert %s -> HTTP %s%s", table, resp.status_code,
+                f": {detail}" if detail else "",
+            )
             return False
         return True
 
@@ -287,8 +293,14 @@ class StatePublisher:
             logger.warning("Supabase insert %s failed: %s", table, exc)
             return False
         if resp.status_code >= 300:
-            self._last_error = f"{table}: HTTP {resp.status_code}"
-            logger.warning("Supabase insert %s -> HTTP %s", table, resp.status_code)
+            detail = _response_detail(resp)
+            self._last_error = f"{table}: HTTP {resp.status_code}" + (
+                f" ({detail})" if detail else ""
+            )
+            logger.warning(
+                "Supabase insert %s -> HTTP %s%s", table, resp.status_code,
+                f": {detail}" if detail else "",
+            )
             return False
         return True
 
@@ -313,6 +325,19 @@ def _num(value: Any) -> Optional[float]:
         return number if math.isfinite(number) else None
     except (TypeError, ValueError):
         return None
+
+
+def _response_detail(resp: Any, limit: int = 300) -> str:
+    """Return a bounded server error body for diagnostics (never secrets)."""
+    text = getattr(resp, "text", None)
+    if text is None:
+        content = getattr(resp, "content", None)
+        if isinstance(content, bytes):
+            text = content.decode("utf-8", errors="replace")
+    if not isinstance(text, str):
+        return ""
+    compact = " ".join(text.split())
+    return compact[:limit]
 
 
 def _pick(d: Dict[str, Any], *keys: str) -> Any:

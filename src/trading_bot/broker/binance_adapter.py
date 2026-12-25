@@ -749,13 +749,17 @@ class BinanceBrokerAdapter:
         if not self.ensure_connected():
             raise ConnectionError("Binance orders are unavailable")
         try:
-            rows = self._get_client().fetch_open_orders()
+            # Fetch only this adapter's managed symbol: Binance applies much
+            # stricter rate limits to account-wide open-order calls, and CCXT
+            # raises an error for them unless explicitly acknowledged.
+            rows = self._get_client().fetch_open_orders(self.symbol)
             if not isinstance(rows, list):
                 raise ValueError("invalid open-orders response")
-            return [
+            normalized = [
                 self._normalize_order(row, None)
                 for row in rows if isinstance(row, dict)
             ]
+            return [row for row in normalized if row["symbol"] == self.symbol]
         except Exception as exc:  # noqa: BLE001
             logger.warning("Binance fetch_open_orders failed: %s", exc)
             raise
@@ -1152,10 +1156,13 @@ class BinanceBrokerAdapter:
     @staticmethod
     def _normalize_order(data: Dict[str, Any], signal_id: Any) -> Dict[str, Any]:
         info = data.get("info", {}) or {}
+        raw_symbol = str(data.get("symbol") or info.get("symbol") or "").upper()
+        # CCXT unified symbols are BTC/USDT:USDT; the bot uses BTCUSDT.
+        symbol = raw_symbol.split(":", 1)[0].replace("/", "")
         return {
             "order_id": str(data.get("id") or info.get("orderId") or ""),
             "client_order_id": str(data.get("clientOrderId") or info.get("clientOrderId") or ""),
-            "symbol": str(data.get("symbol", "")).upper(),
+            "symbol": symbol,
             "side": str(data.get("side", "buy")).lower(),
             "qty": float(data.get("amount") or 0),
             "quantity": float(data.get("amount") or 0),

@@ -74,6 +74,21 @@ def test_signal_includes_its_symbol():
     assert http.posts[0][1]["json"][0]["owner_id"] == "11111111-1111-4111-8111-111111111111"
 
 
+def test_publisher_logs_supabase_error_body_for_diagnosis(caplog):
+    class BadHttp(Http):
+        def post(self, url, **kwargs):
+            self.posts.append((url, kwargs))
+            return SimpleNamespace(
+                status_code=400,
+                text='{"code":"PGRST204","message":"Could not find the \'owner_id\' column of \'bot_state\'"}',
+            )
+
+    http = BadHttp()
+    publisher(http).publish(make_engine([]))
+    assert "PGRST204" in caplog.text
+    assert "HTTP 400" in caplog.text
+
+
 def test_publisher_includes_only_bounded_valid_chart_candles():
     http = Http()
     engine = make_engine([])
