@@ -284,7 +284,7 @@ shutdown: the scheduler stops, open work is reconciled and monitoring closes.
 
 1. **Start the bot** with your Binance testnet keys,
    `COMMITTEE_ENABLED=true`, `GEMINI_API_KEY`, and `SUPABASE_ENABLED=true` +
-   `SUPABASE_URL` / `SUPABASE_SERVICE_KEY`.
+   `SUPABASE_URL` / `SUPABASE_SERVICE_KEY` / `SUPABASE_OWNER_ID`.
 2. **Open the dashboard** (Next.js + Supabase) to view the latest published
    testnet state, matching position snapshots and available bot candles. State
    is polled every 30 seconds. Market cards and the practice simulator use
