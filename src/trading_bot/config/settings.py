@@ -493,7 +493,7 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         state_api_host=os.getenv("STATE_API_HOST", "127.0.0.1").strip(),
         state_api_port=int(os.getenv("STATE_API_PORT", "8787")),
         watchlist=_env_list(os.getenv("WATCHLIST"), None)
-        or [os.getenv("BINANCE_SYMBOL", "XAUUSDT").strip().upper()],
+        or [os.getenv("BINANCE_SYMBOL", "BTCUSDT").strip().upper()],
         sleep_time=os.getenv("SLEEPTIME", "1M"),
         indicator_timeframe=os.getenv("INDICATOR_TIMEFRAME", "5 minutes"),
         indicator_lookback=int(os.getenv("INDICATOR_LOOKBACK", "200")),
