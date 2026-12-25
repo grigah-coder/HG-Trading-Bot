@@ -600,10 +600,14 @@ class BinanceBrokerAdapter:
         except (TypeError, ValueError, OverflowError) as exc:
             raise OrderRejectedError("Invalid quantity or protective prices") from exc
         if (
-            not symbol or side not in {"buy", "sell"}
+            not symbol or symbol != self.symbol
+            or side not in {"buy", "sell"}
             or not all(math.isfinite(v) and v > 0 for v in (qty, stop, target))
         ):
-            raise OrderRejectedError("Entry requires a valid symbol, side, quantity, SL and TP")
+            raise OrderRejectedError(
+                f"Entry is supported only for configured symbol {self.symbol} "
+                "with valid side, quantity, SL and TP"
+            )
         self._ensure_one_way_mode()
         before = self.get_positions()
         if before is None:
@@ -761,8 +765,11 @@ class BinanceBrokerAdapter:
         except (TypeError, ValueError):
             return None
         symbol = self._symbol_by_ticket.get(ticket)
-        if not symbol:
-            logger.warning("close_position_ticket: unknown ticket %s", ticket)
+        if not symbol or symbol != self.symbol:
+            logger.warning(
+                "close_position_ticket: ticket %s is not managed by this adapter",
+                ticket,
+            )
             return None
         position = self.get_position(symbol)
         if not position or float(position.get("qty") or 0) <= 0:
