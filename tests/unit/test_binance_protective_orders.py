@@ -6,12 +6,15 @@ from trading_bot.exceptions import OrderRejectedError
 class AlgoClient:
     precisionMode = 4  # noqa: N815
 
-    def __init__(self, *, hedge=False, fail_target=False):
+    def __init__(self, *, hedge=False, fail_target=False, fail_entry=False, fill_then_timeout=False, entry_status="REJECTED"):
         self.positions = []
         self.open_algo = []
         self.calls = []
         self.hedge = hedge
         self.fail_target = fail_target
+        self.fail_entry = fail_entry
+        self.fill_then_timeout = fill_then_timeout
+        self.entry_status = entry_status
         self.next_id = 100
 
     def load_markets(self):
@@ -19,6 +22,13 @@ class AlgoClient:
 
     def fapiPrivateGetPositionSideDual(self, params):  # noqa: N802
         return {"dualSidePosition": self.hedge}
+
+    def fapiPrivateGetOrder(self, params):  # noqa: N802
+        return {
+            "status": "FILLED" if self.fill_then_timeout else self.entry_status,
+            "executedQty": "0.01" if self.fill_then_timeout else "0",
+            "orderId": 321,
+        }
 
     def fetch_positions(self):
         return list(self.positions)
@@ -36,6 +46,8 @@ class AlgoClient:
         params = params or {}
         self.calls.append((symbol, kind, side, qty, dict(params)))
         if kind == "market" and not params.get("reduceOnly"):
+            if self.fail_entry and not self.fill_then_timeout:
+                raise RuntimeError("simulated request timeout")
             self.positions = [{
                 "symbol": "BTC/USDT:USDT",
                 "side": "long" if side == "buy" else "short",
@@ -45,6 +57,8 @@ class AlgoClient:
                 "unrealizedPnl": 0,
                 "leverage": 1,
             }]
+            if self.fail_entry:
+                raise RuntimeError("simulated response lost after exchange accepted entry")
             return {
                 "id": "entry-1", "symbol": symbol, "side": side,
                 "amount": qty, "filled": qty, "average": 100,
@@ -220,3 +234,37 @@ def test_supervisor_stop_update_replaces_exchange_stop_without_loosen():
     assert broker.update_stop_loss("BTCUSDT", 94) is True
     stops = [row for row in client.open_algo if row["type"] == "STOP_MARKET"]
     assert len(stops) == 1 and stops[0]["triggerPrice"] == "96"
+
+
+
+def test_unknown_entry_response_with_rejected_order_is_resolved():
+    client = AlgoClient(fail_entry=True, entry_status="REJECTED")
+    broker = _adapter(client)
+    try:
+        broker.submit_market_order(
+            symbol="BTCUSDT", side="buy", qty=0.01,
+            client_order_id="entry-unknown-1", stop_price=95, limit_price=110,
+        )
+    except OrderRejectedError as exc:
+        assert "definitively rejected" in str(exc)
+    else:
+        raise AssertionError("definitively rejected entry must not continue")
+    assert client.positions == []
+    assert client.open_algo == []
+
+
+def test_unknown_entry_response_with_confirmed_fill_is_emergency_closed():
+    client = AlgoClient(fail_entry=True, fill_then_timeout=True)
+    broker = _adapter(client)
+    try:
+        broker.submit_market_order(
+            symbol="BTCUSDT", side="buy", qty=0.01,
+            client_order_id="entry-unknown-2", stop_price=95, limit_price=110,
+        )
+    except OrderRejectedError as exc:
+        assert "emergency-closed" in str(exc)
+    else:
+        raise AssertionError("uncertain filled entry must be closed")
+    assert client.positions == []
+    assert len(client.calls) == 2
+    assert client.calls[-1][4].get("reduceOnly") is True
