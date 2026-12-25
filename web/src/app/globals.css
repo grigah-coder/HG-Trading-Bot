@@ -330,3 +330,20 @@ strong { font-weight: 700; }
   .mobile-brand .brand-copy small { display: none; }.mobile-brand .brand-copy strong { font-size: 10px; }.mobile-brand .brand-mark { width: 29px; height: 29px; }.mobile-brand .brand { gap: 6px; }.connection-pill { font-size: 8px; }.testnet-pill { font-size: 8px; }.testnet-pill svg { display: none; }.market-tile-name span { display: none; }.market-tile-bottom strong { font-size: 11px; }.chart-identity p { max-width: 160px; overflow: hidden; white-space: nowrap; }.insight-metrics { grid-template-columns: 1fr 1fr; }.position-row { grid-template-columns: minmax(95px,1.4fr) .7fr .8fr 42px; }.position-number small { display: none; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; transition-duration: .01ms !important; } }
+
+
+/* Supabase Auth gate */
+.auth-screen { min-height: 100vh; display: grid; place-items: center; padding: 22px; background: radial-gradient(circle at 50% 15%, #17352f, #0b1113 60%); }
+.auth-card { display: flex; flex-direction: column; gap: 10px; width: min(100%, 390px); padding: 28px; border: 1px solid #2c4540; border-radius: 15px; background: #121d1f; box-shadow: 0 25px 80px rgba(0,0,0,.35); }
+.auth-mark { display: grid; place-items: center; width: 45px; height: 45px; border-radius: 12px; background: #1c3d34; color: #70d7bd; font: 800 16px Arial, sans-serif; }
+.auth-card h1 { color: #e8f3ef; font-size: 20px; margin-top: 6px; }
+.auth-card p { color: #91a7a1; font-size: 11px; line-height: 1.9; margin-bottom: 8px; }
+.auth-card label { color: #a8bbb5; font-size: 10px; font-weight: 700; }
+.auth-card input { height: 42px; padding: 0 11px; border: 1px solid #304440; border-radius: 7px; outline: none; background: #0d1718; color: #e8f3ef; direction: ltr; text-align: left; }
+.auth-card input:focus { border-color: #4fc7aa; }
+.auth-card button { height: 42px; margin-top: 7px; border-radius: 7px; background: #2fc4a3; color: #09231e; font-size: 11px; font-weight: 800; }
+.auth-card button:disabled { opacity: .55; cursor: wait; }
+.auth-card small { color: #718985; font-size: 9px; line-height: 1.8; margin-top: 7px; }
+.auth-card .auth-error { color: #f19a9e; background: #351e22; border: 1px solid #63363c; border-radius: 6px; padding: 8px; }
+.auth-signout { position: fixed; z-index: 45; top: 72px; left: 18px; padding: 7px 10px; border: 1px solid #30433e; border-radius: 7px; background: #15231f; color: #9ec8ba; font-size: 9px; }
+@media (max-width: 700px) { .auth-signout { top: 66px; left: 10px; } }
