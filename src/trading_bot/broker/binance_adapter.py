@@ -1,4 +1,4 @@
-"""Binance broker adapter (USD-M Futures testnet by default).
+"""Binance broker adapter (USD-M Futures Demo Trading by default).
 
 Implements the broker surface the engine expects so it can trade against
 Binance. **Real-money trading is impossible by construction**: when
@@ -66,20 +66,20 @@ class BinanceBrokerAdapter:
         *,
         api_key: str = "",
         secret: str = "",
-        testnet: bool = True,
+        demo_trading: bool = True,
+        testnet: Optional[bool] = None,
         symbol: str = "BTCUSDT",
         futures: bool = True,
         client: Any = None,
     ) -> None:
-        if not testnet:
-            # Safety net even if validation is bypassed: never touch mainnet.
-            raise ValueError(
-                "Binance mainnet trading is disabled; use the testnet "
-                "(set testnet=true)"
-            )
+        if testnet is not None:
+            demo_trading = bool(testnet)
+        if not demo_trading:
+            raise ValueError("Binance live/mainnet trading is disabled; use Binance Demo Trading")
         self.api_key = api_key
         self.secret = secret
-        self.testnet = bool(testnet)
+        self.demo_trading = bool(demo_trading)
+        self.testnet = self.demo_trading  # deprecated compatibility alias
         self.symbol = symbol.upper()
         self.futures = bool(futures)
         self._client = client
@@ -105,8 +105,10 @@ class BinanceBrokerAdapter:
                 "enableRateLimit": True,
             }
         )
-        if self.testnet:
-            client.set_sandbox_mode(True)
+        enable_demo = getattr(client, "enable_demo_trading", None)
+        if not callable(enable_demo):
+            raise RuntimeError("Installed CCXT lacks Binance Demo Trading support; upgrade CCXT. Sandbox mode is not an equivalent fallback.")
+        enable_demo(True)
         self._client = client
         return client
 
@@ -125,7 +127,7 @@ class BinanceBrokerAdapter:
     def verify_connection(self) -> None:
         """Raise if the exchange cannot be reached."""
         if not self.ensure_connected():
-            raise ConnectionError("Binance testnet is not reachable")
+            raise ConnectionError("Binance Demo Trading is not reachable")
 
     def is_connected(self) -> bool:
         return self._connected
@@ -753,7 +755,7 @@ class BinanceBrokerAdapter:
         explicitly reports the unresolved exposure.
         """
         if not self.ensure_connected():
-            raise OrderRejectedError("Binance testnet is unavailable")
+            raise OrderRejectedError("Binance Demo Trading is unavailable")
         if not self.futures:
             raise OrderRejectedError(
                 "Exchange-hosted reduce-only SL/TP is supported only on USD-M Futures"
@@ -902,7 +904,7 @@ class BinanceBrokerAdapter:
             if not self._emergency_close_position(position):
                 raise OrderRejectedError(
                     f"CRITICAL: {symbol} position may remain open after protective "
-                    f"order failure ({exc}); inspect Binance testnet immediately"
+                    f"order failure ({exc}); inspect Binance Demo Trading immediately"
                 ) from exc
             raise OrderRejectedError(
                 f"Protective order setup failed; emergency close confirmed: {exc}"
@@ -918,7 +920,7 @@ class BinanceBrokerAdapter:
             "protection_verified": True,
         })
         logger.info(
-            "Protected Binance testnet position %s %s qty=%s SL=%s TP=%s",
+            "Protected Binance Demo Trading position %s %s qty=%s SL=%s TP=%s",
             symbol, side, amount, stop_price, target_price,
         )
         return normalized
