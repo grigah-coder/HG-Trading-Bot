@@ -386,6 +386,11 @@ information. Configure suitable RLS/authentication before sharing a deployment.
   **and** short (`ALLOW_SHORT`, default `true`), one trade at a time,
   flip = close then open. With `ALLOW_SHORT=false` a sell cross only closes a
   long and is ignored when flat.
+* **Regime gate** (enabled by default): new entries require a directional
+  market regime; range, abnormal candles/gaps, high volatility and insufficient
+  history block entries. Opposite-side exits are never blocked. This is a
+  deterministic filter, not a profitability guarantee; thresholds require
+  instrument/timeframe-specific out-of-sample validation.
 * **Donchian breakout** (`STRATEGY=donchian`): enter on a close beyond the
   prior `DONCHIAN_PERIOD`-bar high/low **and** with the EMA trend; stops are
   `DONCHIAN_STOP_ATR_MULTIPLE` × ATR with target
