@@ -49,8 +49,17 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       }
     };
     void refresh();
+    const onAuthChange = () => {
+      setBotLoading(true);
+      void refresh();
+    };
+    window.addEventListener('hg-auth-changed', onAuthChange);
     const timer = window.setInterval(refresh, 30_000);
-    return () => { mounted = false; window.clearInterval(timer); };
+    return () => {
+      mounted = false;
+      window.clearInterval(timer);
+      window.removeEventListener('hg-auth-changed', onAuthChange);
+    };
   }, [refreshCounter]);
 
   const refreshBot = useCallback(() => setRefreshCounter((value) => value + 1), []);
