@@ -9,15 +9,15 @@ call. Analysts are pure functions of market data: they never place orders.
 from trading_bot.analysts.base import Analysis, Analyst, Bias
 from trading_bot.analysts.momentum import MomentumAnalyst
 from trading_bot.analysts.sentiment import SentimentAnalyst
-from trading_bot.analysts.technical import MovingAverageAnalyst
-from trading_bot.analysts.volatility import VolatilityAnalyst
+from trading_bot.analysts.technical import BollingerAnalyst
+from trading_bot.analysts.volatility import ATRAnalyst
 
 __all__ = [
     "Analysis",
     "Analyst",
     "Bias",
-    "MovingAverageAnalyst",
+    "ATRAnalyst",
+    "BollingerAnalyst",
     "MomentumAnalyst",
-    "VolatilityAnalyst",
     "SentimentAnalyst",
 ]

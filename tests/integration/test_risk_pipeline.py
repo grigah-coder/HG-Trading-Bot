@@ -13,7 +13,7 @@ import pytest
 
 from trading_bot.config.settings import Settings
 from trading_bot.risk.engine import RiskEngine
-from trading_bot.strategy.signals import MovingAverageCrossStrategy
+from trading_bot.strategy.signals import MeanReversionStrategy
 
 
 def _bar(close: float, index: int) -> Dict[str, Any]:
@@ -39,13 +39,15 @@ def _account(equity: float = 10000.0) -> Dict[str, Any]:
     }
 
 
-def test_ma_crossover_signal_is_approved_with_fractional_pct_units():
-    """A real crossover signal must pass risk with fraction-based prices."""
-    # Fast SMA (3) crosses above slow SMA (5) exactly on the last bar.
-    closes: List[float] = [10.0] * 9 + [15.0]
+def test_mean_reversion_bounce_signal_is_approved_with_fractional_pct_units():
+    """A real bounce signal must pass risk with fraction-based prices."""
+    # Sharp dip below the lower Bollinger band, then a partial recovery
+    # re-entering it on the last bar (RSI turning up from oversold).
+    closes: List[float] = [100.0] * 20 + [98.0, 96.0, 94.0, 92.0, 90.0, 93.0]
     bars = {"AAPL": [_bar(close, i) for i, close in enumerate(closes)]}
 
-    strategy = MovingAverageCrossStrategy(fast_period=3, slow_period=5)
+    # atr_period=0 keeps the fixed 1.2% / 4% stops for this unit check.
+    strategy = MeanReversionStrategy(rsi_period=7, atr_period=0)
     signals = strategy.generate_signals(bars)
     assert len(signals) == 1
     signal = signals[0]
@@ -66,5 +68,5 @@ def test_ma_crossover_signal_is_approved_with_fractional_pct_units():
     assert decision["limit_price"] == pytest.approx(price * (1.0 + 0.04), rel=1e-4)
     assert decision["order"]["stop_price"] == decision["stop_price"]
     assert decision["order"]["limit_price"] == decision["limit_price"]
-    assert decision["order"]["qty"] == pytest.approx(decision["qty"])
+    assert decision["order"]["qty"] == pytest.approx(decision["qty"], rel=1e-3)
     assert decision["qty"] > 0

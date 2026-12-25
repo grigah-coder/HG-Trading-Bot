@@ -19,11 +19,7 @@ from trading_bot.strategy.indicators import (
     rsi,
     sma,
 )
-from trading_bot.strategy.signals import (
-    DonchianBreakoutStrategy,
-    MeanReversionStrategy,
-    MovingAverageCrossStrategy,
-)
+from trading_bot.strategy.signals import MeanReversionStrategy
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -163,81 +159,6 @@ class TestCrossoverCrossunder:
         assert crossunder(fast, slow) == [False, False, False, False, True]
 
 
-# ---------------------------------------------------------------------------
-# MovingAverageCrossStrategy
-# ---------------------------------------------------------------------------
-
-class TestMovingAverageCrossStrategy:
-    def test_insufficient_bars_no_signal(self):
-        strat = MovingAverageCrossStrategy(fast_period=3, slow_period=5)
-        signals = strat.generate_signals({"AAPL": _bars([10, 11, 12])})
-        assert signals == []
-
-    def test_uptrend_emits_buy(self):
-        # Crossover occurs exactly on the last bar (fast crosses above slow).
-        closes = [10, 10, 10, 10, 10, 10, 10, 10, 10, 15]
-        strat = MovingAverageCrossStrategy(fast_period=3, slow_period=5)
-        signals = strat.generate_signals({"AAPL": _bars(closes)})
-        assert len(signals) == 1
-        buys = [s for s in signals if s["side"] == "buy"]
-        assert len(buys) == 1
-        assert buys[0]["symbol"] == "AAPL"
-        assert buys[0]["price"] == pytest.approx(closes[-1])
-        assert buys[0]["signal_id"].startswith("ma_cross:AAPL:buy:")
-
-    def test_downtrend_emits_sell(self):
-        # Crossunder occurs exactly on the last bar (fast crosses below slow).
-        closes = [15, 15, 15, 15, 15, 15, 15, 15, 15, 10]
-        strat = MovingAverageCrossStrategy(fast_period=3, slow_period=5)
-        signals = strat.generate_signals({"AAPL": _bars(closes)})
-        sells = [s for s in signals if s["side"] == "sell"]
-        assert len(sells) == 1
-
-    def test_dedup_same_bars(self):
-        closes = [10, 10, 10, 10, 10, 10, 10, 10, 10, 15]
-        strat = MovingAverageCrossStrategy(fast_period=3, slow_period=5)
-        bars = _bars(closes)
-        first = strat.generate_signals({"AAPL": bars})
-        second = strat.generate_signals({"AAPL": bars})
-        # Same strategy instance: second call dedupes.
-        assert len(first) == 1
-        assert len(second) == 0
-
-    def test_new_instance_rededups(self):
-        closes = [10, 10, 10, 10, 10, 10, 10, 10, 10, 15]
-        bars = _bars(closes)
-        s1 = MovingAverageCrossStrategy(fast_period=3, slow_period=5)
-        s2 = MovingAverageCrossStrategy(fast_period=3, slow_period=5)
-        assert len(s1.generate_signals({"AAPL": bars})) == 1
-        assert len(s2.generate_signals({"AAPL": bars})) == 1
-
-    def test_signal_shape(self):
-        closes = [10, 10, 10, 10, 10, 10, 10, 10, 10, 15]
-        strat = MovingAverageCrossStrategy(fast_period=3, slow_period=5)
-        signals = strat.generate_signals({"AAPL": _bars(closes)})
-        s = signals[0]
-        for key in ("symbol", "side", "price", "quantity", "stop_loss_pct",
-                    "take_profit_pct", "signal_id", "timestamp",
-                    "strategy_name", "strength", "metadata"):
-            assert key in s, f"missing key {key}"
-        assert s["strategy_name"] == "ma_cross"
-        assert s["metadata"]["trigger_bar"] is not None
-
-    def test_slow_not_greater_than_fast_raises(self):
-        with pytest.raises(StrategyError):
-            MovingAverageCrossStrategy(fast_period=30, slow_period=10)
-
-    def test_multiple_symbols_independent(self):
-        strat = MovingAverageCrossStrategy(fast_period=3, slow_period=5)
-        bars = {
-            "AAPL": _bars([10, 10, 10, 10, 10, 10, 10, 10, 10, 15]),
-            "MSFT": _bars([15, 15, 15, 15, 15, 15, 15, 15, 15, 10]),
-        }
-        signals = strat.generate_signals(bars)
-        symbols = {s["symbol"] for s in signals}
-        assert "AAPL" in symbols and "MSFT" in symbols
-
-
 class TestStrategyBase:
     def test_base_raises_not_implemented(self):
         strat = Strategy()
@@ -245,38 +166,13 @@ class TestStrategyBase:
             strat.generate_signals({"AAPL": []})
 
 
-def test_trend_filter_blocks_the_entry_but_keeps_the_exit():
-    """A cross against the higher timeframe is emitted as exit-only."""
-    start = datetime(2024, 1, 1, tzinfo=timezone.utc)
-    closes = [*[100.0 + i * 0.1 for i in range(59)], 60.0]
-    bars = [
-        {"timestamp": (start + timedelta(minutes=5 * i)).isoformat(), "close": c}
-        for i, c in enumerate(closes)
-    ]
-    up = [
-        {"timestamp": (start - timedelta(hours=40 - i)).isoformat(), "close": 50.0 + i}
-        for i in range(40)
-    ]
-    down = [{**bar, "close": 200.0 - bar["close"]} for bar in up]
-    for trend, exit_only in ((up, True), (down, False)):
-        strategy = MovingAverageCrossStrategy(
-            htf_timeframe="1 hour", htf_bars={"XAUUSD": trend},
-        )
-        (signal,) = strategy.generate_signals({"XAUUSD": bars})
-        assert (signal["side"], signal["exit_only"]) == ("sell", exit_only)
-
-
-# ---------------------------------------------------------------------------
-# Donchian breakout strategy
-# ---------------------------------------------------------------------------
-
-_DONCHIAN_EPOCH = datetime(2024, 1, 1, tzinfo=timezone.utc)
+_TEST_EPOCH = datetime(2024, 1, 1, tzinfo=timezone.utc)
 
 
 def _ohlc_bar(index: int, close: float, high=None, low=None):
     return {
         "timestamp": (
-            _DONCHIAN_EPOCH + timedelta(minutes=5 * index)
+            _TEST_EPOCH + timedelta(minutes=5 * index)
         ).isoformat(),
         "open": close,
         "high": close if high is None else high,
@@ -293,110 +189,6 @@ def _ohlc_bars(closes, high_off: float = 0.5, low_off: float = 0.5):
         _ohlc_bar(i, c, c + high_off, c - low_off)
         for i, c in enumerate(closes)
     ]
-
-
-class TestDonchianBreakoutStrategy:
-    def _strat(self, **kwargs):
-        kwargs.setdefault("channel_period", 5)
-        kwargs.setdefault("ema_period", 10)
-        return DonchianBreakoutStrategy(**kwargs)
-
-    def _buy_bars(self):
-        closes = [100.0 + i for i in range(10)] + [115.0]
-        return {"XAUUSD": _ohlc_bars(closes)}
-
-    def test_buy_breakout_with_trend(self):
-        signals = self._strat().generate_signals(self._buy_bars())
-        assert len(signals) == 1
-        signal = signals[0]
-        assert signal["side"] == "buy"
-        assert signal["strategy_name"] == "donchian"
-        assert signal["metadata"]["donchian_high"] == pytest.approx(109.5)
-
-    def test_sell_breakout_with_trend(self):
-        closes = [109.0 - i for i in range(10)] + [85.0]
-        signals = self._strat().generate_signals({"XAUUSD": _ohlc_bars(closes)})
-        assert len(signals) == 1
-        assert signals[0]["side"] == "sell"
-        assert signals[0]["metadata"]["donchian_low"] == pytest.approx(99.5)
-
-    def test_countertrend_breakout_blocked_by_ema(self):
-        closes = [200.0 - 2 * i for i in range(25)] + [165.0]
-        bars = _ohlc_bars(closes)
-        highs = [b["high"] for b in bars]
-        channel_high = max(highs[-6:-1])
-        ema_values = ema([float(c) for c in closes], 20)
-        # Preconditions: a real up-breakout, but still below the EMA trend.
-        assert closes[-1] > channel_high
-        assert closes[-1] < ema_values[-1]
-        strat = self._strat(channel_period=5, ema_period=20)
-        assert strat.generate_signals({"XAUUSD": bars}) == []
-
-    def test_inside_channel_no_signal(self):
-        strat = self._strat()
-        assert strat.generate_signals(
-            {"XAUUSD": _ohlc_bars([100.0] * 15)}
-        ) == []
-
-    def test_insufficient_bars_no_signal(self):
-        strat = self._strat()
-        assert strat.generate_signals(
-            {"XAUUSD": _ohlc_bars([100.0, 101.0, 102.0, 103.0, 120.0])}
-        ) == []
-
-    def test_same_bar_does_not_emit_twice(self):
-        strat = self._strat()
-        bars = self._buy_bars()
-        assert len(strat.generate_signals(bars)) == 1
-        assert strat.generate_signals(bars) == []
-
-    def test_desired_side_follows_ema(self):
-        strat = self._strat()
-        rising = _ohlc_bars([100.0 + i for i in range(15)])
-        falling = _ohlc_bars([115.0 - i for i in range(15)])
-        assert strat.desired_side(rising) == "buy"
-        assert strat.desired_side(falling) == "sell"
-        assert strat.desired_side(_ohlc_bars([1.0, 2.0])) is None
-
-    def test_atr_stops_use_reward_risk_multiple(self):
-        closes = [100.0 + i for i in range(30)] + [131.0]
-        bars = _ohlc_bars(closes, high_off=1.0, low_off=1.0)
-        strat = self._strat(
-            atr_period=2, atr_stop_multiple=2.0, reward_risk=3.0,
-        )
-        (signal,) = strat.generate_signals({"XAUUSD": bars})
-        assert signal["metadata"]["stop_source"] == "atr"
-        assert signal["take_profit_pct"] / signal["stop_loss_pct"] == pytest.approx(3.0)
-
-    def test_fixed_stops_when_atr_disabled(self):
-        (signal,) = self._strat(atr_period=0).generate_signals(self._buy_bars())
-        assert signal["metadata"]["stop_source"] == "pct"
-        assert signal["stop_loss_pct"] == pytest.approx(0.012)
-        assert signal["take_profit_pct"] == pytest.approx(0.04)
-
-    def test_invalid_parameters_raise(self):
-        with pytest.raises(StrategyError):
-            DonchianBreakoutStrategy(channel_period=1)
-        with pytest.raises(StrategyError):
-            DonchianBreakoutStrategy(ema_period=1)
-        with pytest.raises(StrategyError):
-            DonchianBreakoutStrategy(atr_stop_multiple=0)
-        with pytest.raises(StrategyError):
-            DonchianBreakoutStrategy(reward_risk=0)
-
-    def test_settings_supply_atr_defaults(self):
-        from trading_bot.config.settings import Settings
-
-        strat = DonchianBreakoutStrategy(
-            settings=Settings(
-                donchian_atr_period=7,
-                donchian_stop_atr_multiple=2.5,
-                donchian_reward_risk=2.0,
-            )
-        )
-        assert strat.atr_period == 7
-        assert strat.atr_stop_multiple == pytest.approx(2.5)
-        assert strat.reward_risk == pytest.approx(2.0)
 
 
 # ---------------------------------------------------------------------------
@@ -682,52 +474,46 @@ class TestSignalQuality:
         assert signal_quality(_trend_bars(260), "sideways") is None
 
 
+def _bounce_bars() -> list:
+    """260 flat bars ending in the proven dip-and-recovery bounce pattern."""
+    closes = [100.0] * 260 + [98.0, 96.0, 94.0, 92.0, 90.0, 93.0]
+    out = []
+    prev = closes[0]
+    for i, close in enumerate(closes):
+        out.append(_quality_bar(close, prev, i))
+        prev = close
+    return out
+
+
 class TestQualityFilterIntegration:
-    def test_ma_cross_records_quality_score_without_filtering(self):
-        bars = _trend_bars(260)
-        strategy = MovingAverageCrossStrategy(fast_period=10, slow_period=30)
-        signals = strategy.generate_signals({"BTCUSDT": bars})
-        if signals:
-            assert signals[0]["metadata"]["quality_score"] is not None
+    def _strat(self, **kwargs):
+        kwargs.setdefault("rsi_period", 7)
+        kwargs.setdefault("bb_period", 20)
+        kwargs.setdefault("bb_stddev", 2.0)
+        kwargs.setdefault("atr_period", 14)
+        return MeanReversionStrategy(**kwargs)
 
-    @staticmethod
-    def _crossing_bars() -> list:
-        """Rally, deep dip, recovery, ending exactly on the 10/30 buy cross."""
-        bars = (
-            _trend_bars(160, start=100.0, step=0.5)
-            + _trend_bars(30, start=180.0, step=-1.0)
-            + _trend_bars(90, start=150.0, step=0.5)
-        )
-        # The buy cross fires at bar 205; the strategy evaluates the last bar.
-        return bars[:206]
+    def test_mean_reversion_records_quality_score_without_filtering(self):
+        strategy = self._strat()
+        signals = strategy.generate_signals({"BTCUSDT": _bounce_bars()})
+        assert signals, "the dip-and-recovery must produce a bounce signal"
+        assert signals[0]["metadata"]["quality_score"] is not None
 
-    def test_ma_cross_filter_blocks_low_quality_entries_but_exits(self):
-        bars = self._crossing_bars()
+    def test_mean_reversion_filter_blocks_low_quality_entries_but_exits(self):
         settings = Settings(
             signal_quality_filter_enabled=True,
             min_signal_quality=1.0,  # impossible to reach -> always blocked
         )
-        strategy = MovingAverageCrossStrategy(settings=settings,
-                                              fast_period=10, slow_period=30)
-        signals = strategy.generate_signals({"BTCUSDT": bars})
-        assert signals, "the recovery cross must produce a signal"
+        strategy = self._strat(settings=settings)
+        signals = strategy.generate_signals({"BTCUSDT": _bounce_bars()})
+        assert signals, "the dip-and-recovery must produce a signal"
         assert signals[-1]["side"] == "buy"
         assert signals[-1]["exit_only"] is True
         assert signals[-1]["metadata"]["quality_score"] is not None
         assert signals[-1]["metadata"]["quality_score"] < 1.0
 
-    def test_ma_cross_filter_off_by_default(self):
-        bars = self._crossing_bars()
-        strategy = MovingAverageCrossStrategy(fast_period=10, slow_period=30)
-        signals = strategy.generate_signals({"BTCUSDT": bars})
+    def test_mean_reversion_filter_off_by_default(self):
+        strategy = self._strat()
+        signals = strategy.generate_signals({"BTCUSDT": _bounce_bars()})
         assert signals
         assert signals[-1]["exit_only"] is False
-
-    def test_donchian_records_quality_score(self):
-        from trading_bot.strategy.signals import DonchianBreakoutStrategy
-
-        bars = _trend_bars(260)
-        strategy = DonchianBreakoutStrategy(ema_period=50, channel_period=20)
-        signals = strategy.generate_signals({"BTCUSDT": bars})
-        assert signals, "a steady trend breaks the 20-bar channel"
-        assert "quality_score" in signals[0]["metadata"]

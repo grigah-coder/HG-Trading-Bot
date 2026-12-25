@@ -138,40 +138,17 @@ class Settings(BaseModel):
     # Commission charged by ``--backtest``, in account currency per lot per
     # fill. ``None``: whatever the contract specification says, normally 0.
     backtest_commission_per_lot: Optional[float] = Field(default=None, ge=0)
-    # Dual-SMA crossover periods (baseline strategy).
-    ma_fast_period: int = Field(default=10, ge=1)
-    ma_slow_period: int = Field(default=30, ge=2)
-    # Long and short trading. When False the sell signal is an exit only
-    # (the original long-only baseline).
+    # Long and short trading. When False the sell signal is an exit only.
     allow_short: bool = Field(default=True)
-    # ATR stops: 0 disables ATR stops (fixed stop_loss_pct/take_profit_pct).
-    atr_period: int = Field(default=0, ge=0)
-    atr_stop_multiple: float = Field(default=1.5, gt=0)
-    atr_take_profit_multiple: float = Field(default=3.0, gt=0)
-    # Higher-timeframe trend filter (closed bars only). Empty disables it.
-    htf_timeframe: str = Field(default="")
-    htf_trend_period: int = Field(default=30, ge=1)
-    # Strategy selection: "ma_cross" (dual-SMA baseline), "donchian"
-    # (Donchian channel breakout with an EMA trend filter), or
-    # "mean_reversion" (Bollinger bounce with RSI confirmation).
-    strategy: str = Field(default="ma_cross")
-    # Donchian breakout parameters (used when strategy="donchian"): enter
-    # on a close beyond the prior channel_period-bar high/low, only with
-    # the EMA trend (close vs the ema_period EMA). Stops are
-    # donchian_stop_atr_multiple x ATR(donchian_atr_period) with the target
-    # donchian_reward_risk times the stop distance (default 3R).
-    donchian_period: int = Field(default=20, ge=2)
-    donchian_ema_period: int = Field(default=200, ge=2)
-    donchian_atr_period: int = Field(default=14, ge=0)
-    donchian_stop_atr_multiple: float = Field(default=2.0, gt=0)
-    donchian_reward_risk: float = Field(default=3.0, gt=0)
-    # Mean-reversion parameters (used when strategy="mean_reversion"):
-    # enter long when a close that breached the lower Bollinger band
-    # re-enters it while RSI turns up from oversold territory; mirror for
-    # shorts at the upper band. Unlike the trend strategies, this one is
-    # designed for range/scalp conditions on short timeframes, so the
-    # regime filter only blocks entries in UNKNOWN/ABNORMAL/
-    # HIGH_VOLATILITY states (see MeanReversionStrategy).
+    # Mean-reversion parameters: enter long when a close that breached
+    # the lower Bollinger band re-enters it while RSI turns up from
+    # oversold territory; mirror for shorts at the upper band. Unlike
+    # trend strategies, this one is designed for range/scalp conditions
+    # on short timeframes, so the regime filter only blocks entries in
+    # UNKNOWN/ABNORMAL/HIGH_VOLATILITY states (see
+    # MeanReversionStrategy). Stops are mr_stop_atr_multiple x ATR
+    # (mr_atr_period) with the target mr_take_profit_atr_multiple x ATR;
+    # mr_atr_period=0 falls back to fixed stop_loss_pct/take_profit_pct.
     mr_rsi_period: int = Field(default=14, ge=2)
     mr_rsi_oversold: float = Field(default=30.0, gt=0, lt=50)
     mr_rsi_overbought: float = Field(default=70.0, gt=50, lt=100)
@@ -190,7 +167,7 @@ class Settings(BaseModel):
     regime_max_atr_pct: float = Field(default=0.05, gt=0, lt=1)
 
     # Signal quality (strategy/quality.py): a deterministic [0, 1] score of
-    # the independent evidence behind a crossover (EMA alignment + slope,
+    # the independent evidence behind a signal (EMA alignment + slope,
     # ADX/DI agreement, RSI momentum band, ATR sanity). The score is always
     # recorded on signal metadata for research; the *entry filter* is off by
     # default — enable it only after out-of-sample validation (research
@@ -305,12 +282,6 @@ class Settings(BaseModel):
     supervisor_trail_r: float = Field(default=0.0, ge=0)
 
     # ------------------------------------------------------------------
-    # Caching (seconds / entries)
-    # ------------------------------------------------------------------
-    indicator_cache_ttl: float = Field(default=30.0, gt=0)
-    cache_maxsize: int = Field(default=512, ge=1)
-
-    # ------------------------------------------------------------------
     # Alerting
     # ------------------------------------------------------------------
     telegram_token: str = Field(default="")
@@ -374,16 +345,6 @@ class Settings(BaseModel):
         if not value.strip():
             return ""
         return _parse_hhmm("DAILY_SUMMARY_TIME", value)
-
-    @field_validator("strategy")
-    @classmethod
-    def _validate_strategy(cls, value: str) -> str:
-        normalized = str(value).strip().lower()
-        if normalized not in {"ma_cross", "donchian", "mean_reversion"}:
-            raise ValueError(
-                "STRATEGY must be 'ma_cross', 'donchian', or 'mean_reversion'"
-            )
-        return normalized
 
     @field_validator("supabase_owner_id")
     @classmethod
@@ -579,24 +540,9 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         indicator_lookback=int(os.getenv("INDICATOR_LOOKBACK", "200")),
         backtest_bars=int(os.getenv("BACKTEST_BARS", "100000")),
         backtest_commission_per_lot=_env_optional_float("BACKTEST_COMMISSION_PER_LOT"),
-        ma_fast_period=int(os.getenv("MA_FAST_PERIOD", "10")),
-        ma_slow_period=int(os.getenv("MA_SLOW_PERIOD", "30")),
         allow_short=os.getenv("ALLOW_SHORT", "true").strip().lower() in {
             "1", "true", "yes", "y", "on",
         },
-        atr_period=int(os.getenv("ATR_PERIOD", "0")),
-        atr_stop_multiple=float(os.getenv("ATR_STOP_MULTIPLE", "1.5")),
-        atr_take_profit_multiple=float(os.getenv("ATR_TAKE_PROFIT_MULTIPLE", "3.0")),
-        htf_timeframe=os.getenv("HTF_TIMEFRAME", "").strip(),
-        htf_trend_period=int(os.getenv("HTF_TREND_PERIOD", "30")),
-        strategy=os.getenv("STRATEGY", "ma_cross").strip().lower() or "ma_cross",
-        donchian_period=int(os.getenv("DONCHIAN_PERIOD", "20")),
-        donchian_ema_period=int(os.getenv("DONCHIAN_EMA_PERIOD", "200")),
-        donchian_atr_period=int(os.getenv("DONCHIAN_ATR_PERIOD", "14")),
-        donchian_stop_atr_multiple=float(
-            os.getenv("DONCHIAN_STOP_ATR_MULTIPLE", "2.0")
-        ),
-        donchian_reward_risk=float(os.getenv("DONCHIAN_REWARD_RISK", "3.0")),
         mr_rsi_period=int(os.getenv("MR_RSI_PERIOD", "14")),
         mr_rsi_oversold=float(os.getenv("MR_RSI_OVERSOLD", "30")),
         mr_rsi_overbought=float(os.getenv("MR_RSI_OVERBOUGHT", "70")),
@@ -676,8 +622,6 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         supervisor_min_profit_r=float(os.getenv("SUPERVISOR_MIN_PROFIT_R", "0.5")),
         supervisor_trail_pct=float(os.getenv("SUPERVISOR_TRAIL_PCT", "0.005")),
         supervisor_trail_r=float(os.getenv("SUPERVISOR_TRAIL_R", "0.0")),
-        indicator_cache_ttl=float(os.getenv("INDICATOR_CACHE_TTL", "30")),
-        cache_maxsize=int(os.getenv("CACHE_MAXSIZE", "512")),
         telegram_token=os.getenv("TELEGRAM_TOKEN", ""),
         telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", ""),
         telegram_enabled=os.getenv("TELEGRAM_ENABLED", "false").strip().lower() in {

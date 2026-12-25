@@ -47,16 +47,8 @@ def _run(bars, **overrides):
     kwargs: Dict[str, Any] = dict(
         symbol="XAUUSD",
         capital=10_000.0,
-        fast=10,
-        slow=30,
         stop_pct=0.012,
         take_profit_pct=0.04,
-        atr_period=0,
-        atr_stop_multiple=1.5,
-        atr_take_profit_multiple=3.0,
-        htf_timeframe="",
-        htf_period=30,
-        htf_bars=None,
         allow_short=True,
         spread_usd=0.25,
         slippage_pct=0.00005,
@@ -186,7 +178,7 @@ def test_parser_help_renders(capsys):
     with pytest.raises(SystemExit) as excinfo:
         research._parse_args(["--help"])
     assert excinfo.value.code == 0
-    assert "fixed % stops" in capsys.readouterr().out
+    assert "fixed % stops" in " ".join(capsys.readouterr().out.split())
 
 
 def test_spread_stays_constant_in_money_when_the_price_moves():
@@ -205,42 +197,24 @@ def test_account_too_small_to_trade_is_explained(capsys):
     for bar in bars:
         for key in ("open", "high", "low", "close"):
             bar[key] += 1600.0
-    report = _run(bars, capital=10_000.0)
+    # $100 at 0.25% risk = $0.25 per trade: below the smallest lot's risk.
+    report = _run(bars, capital=100.0)
     assert report["trade_count"] == 0
     assert "raise --capital" in report["warning"]
     assert "WARNING" in capsys.readouterr().err
 
 
-def test_parser_strategy_defaults():
+def test_parser_mr_defaults():
     args = research._parse_args(["--data", "data/x.csv"])
-    assert args.strategy == "ma_cross"
-    assert args.donchian_period == 20
-    assert args.donchian_ema_period == 200
-    assert args.donchian_reward_risk == 3.0
     assert args.mr_rsi_period == 14
     assert args.mr_bb_period == 20
     assert args.mr_bb_stddev == 2.0
     assert args.disable_regime_filter is False
 
 
-def test_donchian_run_once_trades_on_trend():
-    report = _run(
-        _bars(2500, seed=7),
-        strategy_name="donchian",
-        donchian_period=20,
-        donchian_ema_period=200,
-        donchian_atr_period=14,
-        donchian_stop_atr_multiple=2.0,
-        donchian_reward_risk=3.0,
-    )
-    assert report["trade_count"] > 0
-    assert all(t["side"] in {"buy", "sell"} for t in report["trades"])
-
-
 def test_mean_reversion_run_once_trades_on_random_walk():
     report = _run(
         _bars(1200, seed=7),
-        strategy_name="mean_reversion",
         mr_rsi_period=7,
         mr_bb_period=20,
         mr_bb_stddev=2.0,

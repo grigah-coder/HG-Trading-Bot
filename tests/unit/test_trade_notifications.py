@@ -351,13 +351,13 @@ def test_heartbeat_lines_truthful_and_gated():
         "symbol": "XAUUSD", "timeframe": "5 minutes",
         "last_bar": "2026-12-22T12:00:00+00:00",
         "last_evaluation": "2026-12-22T12:01:00+00:00",
-        "last_signal": "HOLD (no crossover)", "open_positions": 0,
+        "last_signal": "HOLD (no signal)", "open_positions": 0,
         "last_order_attempt": "none", "iteration": 42, "errors": [],
     }
     reporter, mon = _reporter()  # heartbeat Telegram off by default
     lines = reporter.heartbeat(snapshot)
     assert lines[0] == "HEARTBEAT — OK"
-    assert any("Last signal: HOLD (no crossover)" == line for line in lines)
+    assert any("Last signal: HOLD (no signal)" == line for line in lines)
     assert mon.messages == []  # returned for local logging, not sent
 
     reporter2, mon2 = _reporter(

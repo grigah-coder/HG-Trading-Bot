@@ -1,7 +1,8 @@
 """Deterministic signal-quality scoring.
 
-A crossover is a *context-free* event: the raw MA-cross strategy would rate
-every cross ``strength=1.0``. This module measures how much independent,
+A generated signal is a *context-free* event: the strategy rates every
+signal ``strength=1.0`` regardless of supporting evidence. This module
+measures how much independent,
 non-redundant evidence supports the signaled direction, producing a score in
 ``[0, 1]`` plus a per-factor breakdown:
 

@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 from trading_bot.config.settings import Settings
 from trading_bot.strategy.regime import classify_regime
-from trading_bot.strategy.signals import MovingAverageCrossStrategy
+from trading_bot.strategy.signals import MeanReversionStrategy
 
 
 def _bars(closes, *, width=0.5):
@@ -61,21 +61,18 @@ def test_insufficient_or_invalid_bars_fail_closed():
 
 
 def test_strategy_regime_filter_blocks_entries_but_emits_exit_only_signal():
-    # This produces a fresh MA bullish cross, but a deliberately forced range
-    # regime. The signal is retained as exit-only for an opposite held position.
-    closes = [100.0] * 49 + [110.0]
+    # Mean reversion on a dip-and-recovery bounce the strategy would
+    # normally enter, but a forced high-volatility regime (tiny ATR cap)
+    # blocks the entry while keeping the exit-only signal.
+    closes = [100.0] * 54 + [98.0, 96.0, 94.0, 92.0, 90.0, 93.0]
     settings = Settings(
         regime_filter_enabled=True,
         regime_lookback=50,
         regime_max_atr_pct=0.0001,
     )
-    strategy = MovingAverageCrossStrategy(
-        settings=settings, fast_period=3, slow_period=5,
-    )
+    strategy = MeanReversionStrategy(settings=settings)
     signals = strategy.generate_signals({"BTCUSDT": _bars(closes)})
     assert len(signals) == 1
     assert signals[0]["side"] == "buy"
     assert signals[0]["exit_only"] is True
-    assert signals[0]["metadata"]["regime"]["state"] in {
-        "RANGE", "UNKNOWN", "HIGH_VOLATILITY", "ABNORMAL",
-    }
+    assert signals[0]["metadata"]["regime"]["state"] == "HIGH_VOLATILITY"

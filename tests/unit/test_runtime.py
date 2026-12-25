@@ -43,7 +43,7 @@ def test_build_strategy_selects_mean_reversion_from_settings():
     from trading_bot.__main__ import _build_strategy
     from trading_bot.strategy.signals import MeanReversionStrategy
 
-    settings = Settings(strategy="mean_reversion", mr_rsi_period=7, mr_bb_period=15)
+    settings = Settings(mr_rsi_period=7, mr_bb_period=15)
     strategy = _build_strategy(settings)
     assert isinstance(strategy, MeanReversionStrategy)
     assert strategy.rsi_period == 7

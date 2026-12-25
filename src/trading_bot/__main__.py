@@ -25,11 +25,11 @@ import uuid
 from typing import Any
 
 from trading_bot.analysts import (
+    ATRAnalyst,
     Analyst,
+    BollingerAnalyst,
     MomentumAnalyst,
-    MovingAverageAnalyst,
     SentimentAnalyst,
-    VolatilityAnalyst,
 )
 from trading_bot.api.publisher import StatePublisher
 from trading_bot.api.server import StateAPIServer
@@ -55,11 +55,7 @@ from trading_bot.order.manager import OrderManager
 from trading_bot.risk.engine import RiskEngine
 from trading_bot.scheduler import Scheduler
 from trading_bot.state import AppState
-from trading_bot.strategy.signals import (
-    DonchianBreakoutStrategy,
-    MeanReversionStrategy,
-    MovingAverageCrossStrategy,
-)
+from trading_bot.strategy.signals import MeanReversionStrategy
 from trading_bot.supervisor.trade_supervisor import TradeSupervisor
 
 logger = get_logger(__name__)
@@ -96,44 +92,19 @@ def _parse_sleep_time(value: Any) -> float:
 
 
 def _build_strategy(settings: Settings):
-    """Build the configured strategy (``ma_cross|donchian|mean_reversion``)."""
-    strategy_name = str(getattr(settings, "strategy", "ma_cross")).strip().lower()
-    if strategy_name == "donchian":
-        return DonchianBreakoutStrategy(
-            settings=settings,
-            channel_period=settings.donchian_period,
-            ema_period=settings.donchian_ema_period,
-            stop_loss_pct=settings.stop_loss_pct,
-            take_profit_pct=settings.take_profit_pct,
-            atr_period=settings.donchian_atr_period,
-            atr_stop_multiple=settings.donchian_stop_atr_multiple,
-            reward_risk=settings.donchian_reward_risk,
-        )
-    if strategy_name == "mean_reversion":
-        return MeanReversionStrategy(
-            settings=settings,
-            rsi_period=settings.mr_rsi_period,
-            rsi_oversold=settings.mr_rsi_oversold,
-            rsi_overbought=settings.mr_rsi_overbought,
-            bb_period=settings.mr_bb_period,
-            bb_stddev=settings.mr_bb_stddev,
-            stop_loss_pct=settings.stop_loss_pct,
-            take_profit_pct=settings.take_profit_pct,
-            atr_period=settings.mr_atr_period,
-            atr_stop_multiple=settings.mr_stop_atr_multiple,
-            atr_take_profit_multiple=settings.mr_take_profit_atr_multiple,
-        )
-    return MovingAverageCrossStrategy(
+    """Build the bot's strategy: mean reversion (Bollinger + RSI bounce)."""
+    return MeanReversionStrategy(
         settings=settings,
-        fast_period=settings.ma_fast_period,
-        slow_period=settings.ma_slow_period,
+        rsi_period=settings.mr_rsi_period,
+        rsi_oversold=settings.mr_rsi_oversold,
+        rsi_overbought=settings.mr_rsi_overbought,
+        bb_period=settings.mr_bb_period,
+        bb_stddev=settings.mr_bb_stddev,
         stop_loss_pct=settings.stop_loss_pct,
         take_profit_pct=settings.take_profit_pct,
-        atr_period=settings.atr_period,
-        atr_stop_multiple=settings.atr_stop_multiple,
-        atr_take_profit_multiple=settings.atr_take_profit_multiple,
-        htf_timeframe=settings.htf_timeframe,
-        htf_trend_period=settings.htf_trend_period,
+        atr_period=settings.mr_atr_period,
+        atr_stop_multiple=settings.mr_stop_atr_multiple,
+        atr_take_profit_multiple=settings.mr_take_profit_atr_multiple,
     )
 
 
@@ -152,15 +123,18 @@ def _build_committee(settings: Settings, news_provider):
 
     allow_short = bool(getattr(settings, "allow_short", True))
     analysts: list[Analyst] = [
-        MovingAverageAnalyst(
-            fast_period=settings.ma_fast_period,
-            slow_period=settings.ma_slow_period,
+        BollingerAnalyst(
+            bb_period=settings.mr_bb_period,
+            bb_stddev=settings.mr_bb_stddev,
+            rsi_period=settings.mr_rsi_period,
+            rsi_oversold=settings.mr_rsi_oversold,
+            rsi_overbought=settings.mr_rsi_overbought,
             allow_short=allow_short,
         ),
         MomentumAnalyst(allow_short=allow_short),
-        VolatilityAnalyst(
-            donchian_period=settings.donchian_period,
-            atr_period=settings.atr_period,
+        ATRAnalyst(
+            atr_period=settings.mr_atr_period,
+            allow_short=allow_short,
         ),
         SentimentAnalyst(
             provider=news_provider, allow_short=allow_short,
