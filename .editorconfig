@@ -1,0 +1,10 @@
+# EditorConfig: pin UTF-8 so Arabic comments (e.g. in .env.example, which the
+# bot's dotenv loader reads as UTF-8) survive editors that default to a local
+# ANSI/Arabic codepage on Windows (windows-1256 mojibake).
+root = true
+
+[*]
+charset = utf-8
+
+[.env*]
+charset = utf-8
