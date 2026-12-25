@@ -25,10 +25,10 @@ with Next.js 15 and TypeScript. The bot itself remains **Binance testnet only**.
   does **not** replace it with fake trades.
 - Training, bot start/stop, and placing or closing broker orders are not wired
   to a control API. The interface does not claim those actions occurred.
-- The accompanying bot currently blocks new Binance entries until verified
-  exchange-protected order routing is implemented. The in-process supervisor
-  cannot protect positions while the bot is offline; check open testnet
-  positions and protection at the exchange.
+- Binance entries require exchange-hosted reduce-only stop-loss and take-profit
+  orders. The bot verifies protection on startup and every reconciliation and
+  attempts an emergency reduce-only close if coverage is missing. This remains
+  testnet-only and requires end-to-end validation before use.
 
 ## Run locally
 
@@ -44,8 +44,8 @@ npm run build
 ## Connect the bot's read-only data
 
 Set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY` in
-`web/.env.local`, or in your deployment environment, and run the bot with
-Supabase publishing enabled. Use the current bot version: it updates
+`web/.env.local`, or in your deployment environment. Create a user in Supabase
+Dashboard → Authentication → Users. Run the bot with Supabase publishing enabled and set `SUPABASE_OWNER_ID` to that Auth user UUID. Use the current bot version: it updates
 `bot_state`, publishes current positions, prunes closed position rows after a
 successful broker snapshot, and includes bounded candle data in the existing
 `bot_state.raw` field. The bot service key belongs **only** on the bot/server;
@@ -56,12 +56,7 @@ to the existing Supabase database. It adds broker-event IDs and timestamps and
 a unique index for idempotent writes; it does not repair old duplicate rows.
 No exchange or Supabase credentials were used to test this change.
 
-The public key is visible in the browser. Configure Supabase Row Level Security
-and authentication appropriate to your deployment: permissive anonymous
-`SELECT` policies expose account and trading information to anyone with the
-project URL and anon key. The bundled read-only client does not implement user
-login. Do not publish private account data under anonymous policies unless that
-exposure is acceptable.
+The browser client requires email/password Supabase Auth and sends the user access token on every read. Apply `supabase/migrations/20261225000000_private_owner_rls.sql`; it removes existing policies on `bot_state`, `positions`, `signals` and `trades`, revokes anon access, and grants authenticated SELECT only where `owner_id = auth.uid()`. The bot service key stays server-side and bypasses RLS. Rows published before `SUPABASE_OWNER_ID` was configured remain hidden until republished. Do not create permissive anon policies for these tables.
 
 The optional Python state API has no authentication and is not used by the web
 app. Keep it on a trusted network or behind an authenticated proxy.
