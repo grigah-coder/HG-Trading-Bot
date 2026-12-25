@@ -138,7 +138,7 @@ def test_load_settings_defaults_when_no_env(monkeypatch):
               "STOP_LOSS_PCT", "TAKE_PROFIT_PCT"]:
         monkeypatch.delenv(k, raising=False)
     settings = load_settings()
-    assert settings.watchlist == ["XAUUSDT"]
+    assert settings.watchlist == ["BTCUSDT"]
 
 
 def test_filter_time_validation():
