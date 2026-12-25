@@ -20,7 +20,7 @@ class PaginatedOHLCVClient:
         symbol: str,
         timeframe: str,
         since: int | None = None,
-        limit: int = 1500,
+        limit: int = 1000,
     ) -> list[list[float | int]]:
         self.calls.append((since, limit))
         eligible = [
@@ -65,7 +65,7 @@ def test_historical_bars_paginates_beyond_binance_page_limit() -> None:
     assert bars[0]["timestamp"] == first_ms
     assert bars[-1]["timestamp"] == rows[-1][0]
     assert len(client.calls) == 2
-    assert all(limit == 1500 for _, limit in client.calls)
+    assert all(limit == 1000 for _, limit in client.calls)
 
 
 def test_historical_bars_keeps_latest_limit_after_pagination() -> None:
