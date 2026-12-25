@@ -326,7 +326,7 @@ def _build_components(settings, state: AppState):
 
 
 def main(backtest: bool = False) -> int:
-    """Run the testnet engine (or a backtest when ``backtest`` is true)."""
+    """Run the Binance Demo Trading engine (or a backtest when ``backtest`` is true)."""
     configure_logging()
     settings = load_settings()
     logger.info(
