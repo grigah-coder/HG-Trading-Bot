@@ -72,7 +72,7 @@ class Settings(BaseModel):
     """
 
     # ------------------------------------------------------------------
-    # Operating mode (paper / testnet only)
+    # Operating mode (paper / Demo Trading only)
     # ------------------------------------------------------------------
     trading_mode: TradingMode = Field(default=TradingMode.PAPER)
     live_trading_enabled: bool = Field(default=False)
@@ -360,9 +360,9 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def _enforce_safe_mode(self) -> "Settings":
-        """Refuse live / mainnet trading; testnet only.
+        """Refuse live / mainnet trading; Demo Trading only.
 
-        Binance must stay on the testnet. Real-money trading is never
+        Binance must stay on the Demo Trading. Real-money trading is never
         enabled by this repository.
         """
         if self.supabase_enabled and not self.supabase_owner_id:
@@ -379,8 +379,8 @@ class Settings(BaseModel):
             )
         if not self.binance_testnet:
             raise ValueError(
-                "BINANCE_TESTNET is false; Binance mainnet trading is disabled "
-                "by design (use the testnet)"
+                "BINANCE_DEMO_TRADING is false; Binance mainnet trading is disabled "
+                "by design (use Demo Trading)"
             )
         return self
 
@@ -393,7 +393,7 @@ class Settings(BaseModel):
         return self
 
     def is_demo(self) -> bool:
-        """Return True when restricted to a demo/testnet account."""
+        """Return True when restricted to a Demo Trading account."""
         return bool(self.binance_testnet)
 
     def is_paper(self) -> bool:
