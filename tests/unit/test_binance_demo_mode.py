@@ -5,7 +5,6 @@ from typing import Any
 
 import pytest
 
-from trading_bot import broker as broker_package
 from trading_bot.broker import binance_adapter
 from trading_bot.data import binance_provider
 from trading_bot.broker.binance_adapter import BinanceBrokerAdapter
