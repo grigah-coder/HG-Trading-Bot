@@ -671,6 +671,9 @@ class TradingEngine:
                     )
                     if (
                         "protective order" in failure_text.lower()
+                        or "sl/tp" in failure_text.lower()
+                        or "sl and tp" in failure_text.lower()
+                        or "one-way mode" in failure_text.lower()
                         or "critical:" in failure_text.lower()
                     ):
                         reason = f"Binance protective-order failure: {failure_text}"
