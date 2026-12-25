@@ -73,3 +73,15 @@ def test_data_provider_refuses_missing_market_instead_of_guessing():
 
     with pytest.raises(ValueError, match="EURUSDUSDC is not listed"):
         provider._resolve_symbol("EURUSD")
+
+
+
+def test_data_provider_rejects_empty_demo_market_catalogue():
+    class EmptyMarketClient:
+        markets = {}
+
+    provider = BinanceDataProvider("BTCUSDT", client=EmptyMarketClient())
+    provider._markets_loaded = True
+
+    with pytest.raises(ValueError, match="empty or invalid market catalogue"):
+        provider._resolve_symbol("BTCUSDT")
