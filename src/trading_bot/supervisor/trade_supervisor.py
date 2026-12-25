@@ -95,7 +95,7 @@ class TradeSupervisor:
         trail_pct: float = 0.005,
         trail_r: float = 0.0,
         default_stop_pct: float = 0.012,
-        state_file: str = "logs/supervisor_state.json",
+        state_file: str = "",
     ) -> None:
         self.early_exit_stop_fraction = max(0.0, min(1.0, float(early_exit_stop_fraction)))
         self.breakeven_r = max(0.0, float(breakeven_r))
@@ -247,6 +247,20 @@ class TradeSupervisor:
                 continue
 
             tracked = self._positions.get(symbol)
+            broker_side = str(position.get("side", "long")).lower()
+            broker_entry = _first_float(
+                position, "entry_price", "avg_entry_price", "price_open"
+            )
+            # A symbol can be closed and reopened while the process was offline.
+            # Never carry an old trade's trailing state into a new entry.
+            if tracked is not None and (
+                broker_side != tracked.side
+                or (broker_entry > 0 and not math.isclose(
+                    broker_entry, tracked.entry_price, rel_tol=1e-9, abs_tol=1e-8
+                ))
+            ):
+                self._positions.pop(symbol, None)
+                tracked = None
             if tracked is None:
                 tracked = self._register(symbol, position)
             if tracked is None:
