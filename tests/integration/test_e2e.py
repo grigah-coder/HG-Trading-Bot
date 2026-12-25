@@ -14,7 +14,9 @@ import pytest
 from trading_bot.config.settings import Settings
 from trading_bot.engine import TradingEngine
 from trading_bot.exceptions import ConfigurationError
+from trading_bot.risk.engine import RiskEngine
 from trading_bot.state import AppState
+from trading_bot.strategy.signals import MeanReversionStrategy
 
 # ---------------------------------------------------------------------------
 # Fixtures / helpers
@@ -403,3 +405,80 @@ class TestBuildComponentsSmoke:
         data_health = comps["monitoring"].components["data"]()
         assert data_health["ok"] is False
         assert data_health["stale_symbols"] == ["AAPL"]
+
+
+def _ohlc_bars(closes, high_off: float = 0.5, low_off: float = 0.5):
+    return [
+        {"open": c, "high": c + high_off, "low": c - low_off, "close": c,
+         "volume": 1.0, "timestamp": f"2024-01-01T09:{i:02d}:00Z"}
+        for i, c in enumerate(closes)
+    ]
+
+
+class TestRealStrategyExecute:
+    """Integration test: a real strategy + real risk engine produce an
+    EXECUTE signal and submit an order for a valid synthetic setup."""
+
+    def test_valid_signal_produces_execute_and_order(self):
+        # Dips to lower Bollinger band then recovers -> buy signal.
+        closes = [100.0] * 20 + [98.0, 96.0, 94.0, 92.0, 90.0, 93.0]
+        bars = {"BTCUSDT": _ohlc_bars(closes)}
+
+        settings = _make_settings(
+            watchlist=["BTCUSDT"],
+            daily_loss_limit_enabled=False,
+            max_shares_per_trade=1000,
+            position_size_pct=1.0,
+            max_portfolio_risk_pct=0.01,
+        )
+        state = AppState()
+        state.start("session-test")
+
+        strategy = MeanReversionStrategy(
+            rsi_period=7, bb_period=20, bb_stddev=2.0,
+            atr_period=14, atr_stop_multiple=1.5,
+            take_profit_r_multiple=2.0,
+        )
+        risk = RiskEngine(settings)
+        broker = _FakeBroker()
+        broker.account = {
+            "account_id": "acct-1", "status": "active", "currency": "USD",
+            "cash": 10000.0, "equity": 10000.0,
+            "buying_power": 10000.0, "trading_blocked": False,
+            "account_blocked": False,
+        }
+        broker.positions = []
+        broker.orders = []
+        broker.submitted = []
+
+        data = _FakeDataProvider(bars, fresh=True)
+        order_mgr = _FakeOrderManager()
+        database = _FakeDatabase()
+        monitoring = _FakeMonitoring()
+
+        engine = TradingEngine(
+            settings=settings, state=state, data_provider=data,
+            broker_adapter=broker, risk_engine=risk, strategy=strategy,
+            order_manager=order_mgr, database=database,
+            monitoring=monitoring,
+        )
+
+        summary = engine.run_iteration()
+
+        # Strategy produced a signal (not HOLD).
+        assert summary["signals"] >= 1, summary
+        # Risk approved it.
+        assert summary["approved"] >= 1, summary
+        # Order was submitted.
+        assert summary["orders"] >= 1, summary
+        assert len(order_mgr.submitted) >= 1
+        submitted = order_mgr.submitted[0]
+        assert submitted["symbol"] == "BTCUSDT"
+        assert submitted["side"] == "buy"
+        assert submitted["quantity"] > 0
+        # Stop and TP present on the order.
+        assert submitted["stop_price"] > 0
+        assert submitted["limit_price"] > 0
+        # No errors.
+        assert summary["errors"] == [], summary["errors"]
+

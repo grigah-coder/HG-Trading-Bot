@@ -611,23 +611,60 @@ signal → risk-check → open → exit cycle in the logs.
 
 ## Troubleshooting HOLD
 
-**ENTRY_SUPPRESSED reasons**
+**ENTRY_SUPPRESSED reasons** — each maps to an enum value logged as
+`ENTRY_SUPPRESSED reason=<ENUM> symbol=<sym> detail=<...>`:
 
-- `risk halted: <reason>` – circuit breaker halted new entries. Check daily loss limit and reset circuit breaker if needed.
-- `realized loss history unavailable` – risk engine lacks historic P&L; run enough bars or disable reset-on-start.
-- `broker positions unavailable` – missing or invalid Binance API credentials; verify keys and Demo Trading mode.
-- `market/session entry gate closed` – entry filters (session, spread, news) are blocking; adjust `ENTRY_SESSION_START`, `NEWS_SENTIMENT_BLOCK_THRESHOLD`, etc.
+- `NO_SIGNAL` – strategy produced no entry (insufficient bars, missing close,
+  indicators not ready, no band re-entry). Working-as-designed; verify lookback
+  and timeframe.
+- `COMMITTEE_LOW_CONFIDENCE` – committee confidence below
+  `COMMITTEE_MIN_CONFIDENCE`. Lower the env var or improve signal quality.
+- `COMMITTEE_CONSENSUS` – committee required consensus but majority disagreed.
+  Set `COMMITTEE_REQUIRE_CONSENSUS=false` or `COMMITTEE_GATE_ENTRIES=false`.
+- `RISK_HALTED` – circuit breaker tripped. Inspect `halt_reason` and reset
+  via `reset_circuit_breaker()` / reset endpoint.
+- `DAILY_LOSS_LIMIT` – today's losses reached `DAILY_LOSS_LIMIT_USD` or
+  `DAILY_LOSS_LIMIT_PCT`. Blocks until next market day or `reset_daily_state()`.
+- `DAILY_PROFIT_TARGET` – daily profit target reached. Blocks until next market
+  day or `reset_daily_state()`.
+- `MAX_TRADES_PER_DAY` – daily trade cap reached. Raise `MAX_TRADES_PER_DAY`
+  or wait for day rollover / `reset_daily_state()`.
+- `COOLDOWN` – consecutive-loss cooldown active. Wait for expiry
+  (`consecutive_loss_cooldown_minutes`) or `reset_daily_state()`.
+- `MIN_SIZE` – computed size below `min_notional` / `volume_step` minimum.
+  Raise equity, loosen stop distance, or reduce `max_portfolio_risk_pct`.
+- `SYMBOL_ALREADY_HELD` – position already open for this symbol. Close it or
+  wait for exit.
+- `BROKER_UNREACHABLE` – broker adapter not connected or data provider stale.
+  Check credentials, network, Demo Trading mode.
+- `STALE_DATA` – market data not fresh enough. Verify data feed and timeframe.
+- `NEWS_BLACKOUT` – news sentiment below `NEWS_SENTIMENT_BLOCK_THRESHOLD`.
+- `SPREAD_TOO_WIDE` – current spread exceeds the configured maximum.
+- `SESSION_CLOSED` – market session closed for this symbol's timeframe.
+- `PROTECTIVE_ORDERS_MISSING` – exchange SL/TP verification failed on existing
+  positions. Reconcile protection; does not trip circuit breaker.
+- `CIRCUIT_BREAKER_TRIPPED` – manual or automatic breaker activation. Reset
+  manually via `reset_circuit_breaker()` / reset endpoint.
+- `OTHER` – unclassified suppression. Check logs for detail text.
 
 **Tuning for activity**
 
 To trade more often, adjust these env vars:
 
-- `COMMITTEE_MIN_CONFIDENCE` – lower (e.g., `0.3`) to allow EXECUTE at lower confidence.
-- `COMMITTEE_GATE_ENTRIES` – set `false` to remove committee HOLD gate.
+- `COMMITTEE_MIN_CONFIDENCE` – lower (e.g., `0.25`) to allow EXECUTE at lower confidence.
 - `COMMITTEE_REQUIRE_CONSENSUS` – set `false` to allow entries without majority consensus.
-- `TIMEFRAME` – use a lower timeframe (e.g., `15m`) for more bars.
+- `COMMITTEE_GATE_ENTRIES` – set `false` to remove committee HOLD gate (advisory only).
+- `TIMEFRAME` / `INDICATOR_TIMEFRAME` – use a lower timeframe (e.g., `15m`) for more bars.
 - `NEWS_SENTIMENT_BLOCK_THRESHOLD` – lower to allow more signals through news filter.
+- `SPREAD_MAX_PCT` / `SPREAD_MAX_ABS` – raise spread tolerance.
+- `SESSION_SESSION_START` / `SESSION_SESSION_END` – widen tradable session window.
 - `MAX_TRADES_PER_DAY` – raise or remove the daily trade cap.
+- `MAX_CONSECUTIVE_LOSSES` – raise before cooldown triggers.
+- `CONSECUTIVE_LOSS_COOLDOWN_MINUTES` – shorten cooldown duration.
+- `BB_PERIOD` / `BB_STDDEV` – widen bands for more frequent re-entry signals.
+- `RSI_OVERSOLD` / `RSI_OVERBOUGHT` – widen RSI thresholds for more signals.
+- `ATR_STOP_MULTIPLE` / `MR_TAKE_PROFIT_ATR_MULTIPLE` – loosen stop/TP distance.
+- `MIN_SIGNAL_QUALITY` – lower to allow weaker signals through.
 
 **Warning:** More trades in demo usually means faster simulated losses due to compounding fees and spread.
 
