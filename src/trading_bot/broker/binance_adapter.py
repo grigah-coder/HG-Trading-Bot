@@ -237,6 +237,7 @@ class BinanceBrokerAdapter:
                         "symbol": symbol,
                         "side": side,
                         "qty": abs(qty),
+                        "managed": symbol == self.symbol,
                         "entry_price": entry,
                         "mark_price": mark,
                         "unrealized_pnl": pnl,
