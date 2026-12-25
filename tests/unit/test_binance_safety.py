@@ -36,7 +36,7 @@ class Client:
 
 
 def adapter(client):
-    return BinanceBrokerAdapter(api_key="test", secret="test", testnet=True, symbol="XAUUSDT", client=client)
+    return BinanceBrokerAdapter(api_key="test", secret="test", testnet=True, symbol="BTCUSDT", client=client)
 
 
 def test_broker_unavailable_is_not_an_empty_portfolio():
@@ -209,10 +209,11 @@ def test_entries_fail_closed_but_reduce_only_exit_remains_available():
     client.positions = [{"symbol": "BTC/USDT:USDT", "side": "short", "contracts": 0.5,
                          "entryPrice": 100, "markPrice": 90, "unrealizedPnl": 5}]
     broker = adapter(client)
-    assert broker.submit_order({"symbol": "BTCUSDT", "side": "buy", "quantity": 1, "stop_price": 90}) is None
+    with pytest.raises(Exception, match="SL and TP"):
+        broker.submit_order({"symbol": "BTCUSDT", "side": "buy", "quantity": 1, "stop_price": 90})
     manager = OrderManager(broker_adapter=broker)
     assert manager.submit({"order_id": "test-entry", "symbol": "BTCUSDT", "side": "buy", "quantity": 1}) is None
-    assert "protected order routing" in manager.submission_failure("test-entry")
+    assert "SL and TP" in manager.submission_failure("test-entry")
     position = broker.get_positions()[0]
     assert broker.close_position_ticket(position["ticket"])["order_id"] == "close-1"
     assert client.order_call == ("BTCUSDT", "market", "buy", 0.5, {"reduceOnly": True})
