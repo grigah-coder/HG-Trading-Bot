@@ -57,6 +57,60 @@ def test_binance_defaults():
     assert settings.regime_lookback == 50
 
 
+def test_entry_defaults_allow_more_mean_reversion_setups():
+    settings = Settings()
+    assert settings.mr_rsi_oversold == 40.0
+    assert settings.mr_rsi_overbought == 60.0
+    assert settings.mr_bb_stddev == 1.5
+    assert settings.max_spread_pct == 0.001
+    assert settings.max_portfolio_risk_pct == 0.005
+    assert settings.daily_loss_limit_usd == 500.0
+    assert settings.daily_loss_limit_pct == 0.005
+    assert settings.mr_volatility_filter_enabled is False
+    assert settings.mr_min_atr_pct == 0.005
+    assert settings.mr_trend_filter_enabled is False
+
+
+def test_mean_reversion_quality_filters_load_from_environment(monkeypatch):
+    monkeypatch.setenv("MR_VOLATILITY_FILTER_ENABLED", "true")
+    monkeypatch.setenv("MR_MIN_ATR_PCT", "0.007")
+    monkeypatch.setenv("MR_TREND_FILTER_ENABLED", "true")
+    monkeypatch.setenv("MR_TREND_EMA_FAST_PERIOD", "5")
+    monkeypatch.setenv("MR_TREND_EMA_SLOW_PERIOD", "34")
+    monkeypatch.setenv("MR_TREND_SLOPE_THRESHOLD", "0.015")
+    settings = load_settings()
+    assert settings.mr_volatility_filter_enabled is True
+    assert settings.mr_min_atr_pct == pytest.approx(0.007)
+    assert settings.mr_trend_filter_enabled is True
+    assert settings.mr_trend_ema_fast_period == 5
+    assert settings.mr_trend_ema_slow_period == 34
+    assert settings.mr_trend_slope_threshold == pytest.approx(0.015)
+
+
+def test_load_settings_uses_relaxed_entry_defaults_without_overrides(
+    monkeypatch, tmp_path,
+):
+    keys = (
+        "MR_RSI_OVERSOLD", "MR_RSI_OVERBOUGHT", "MR_BB_STDDEV",
+        "MAX_SPREAD_PCT", "MAX_PORTFOLIO_RISK_PCT",
+        "DAILY_LOSS_LIMIT_USD", "DAILY_LOSS_LIMIT_PCT",
+    )
+    for key in keys:
+        monkeypatch.delenv(key, raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text("", encoding="utf-8")
+
+    settings = load_settings(env_file=env_file)
+
+    assert settings.mr_rsi_oversold == 40.0
+    assert settings.mr_rsi_overbought == 60.0
+    assert settings.mr_bb_stddev == 1.5
+    assert settings.max_spread_pct == 0.001
+    assert settings.max_portfolio_risk_pct == 0.005
+    assert settings.daily_loss_limit_usd == 500.0
+    assert settings.daily_loss_limit_pct == 0.005
+
+
 def test_binance_config_returns_connection_dict():
     settings = Settings(
         binance_api_key="key",

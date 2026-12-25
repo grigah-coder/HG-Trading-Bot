@@ -1,0 +1,24 @@
+"""Stable machine-readable reasons for suppressed entry attempts."""
+
+from enum import StrEnum
+
+
+class SuppressionReason(StrEnum):
+    """Canonical values emitted for an entry suppression."""
+
+    NO_SIGNAL = "NO_SIGNAL"
+    COMMITTEE_LOW_CONFIDENCE = "COMMITTEE_LOW_CONFIDENCE"
+    COMMITTEE_CONSENSUS = "COMMITTEE_CONSENSUS"
+    RISK_HALTED = "RISK_HALTED"
+    DAILY_LOSS_LIMIT = "DAILY_LOSS_LIMIT"
+    DAILY_PROFIT_TARGET = "DAILY_PROFIT_TARGET"
+    MAX_TRADES_PER_DAY = "MAX_TRADES_PER_DAY"
+    COOLDOWN = "COOLDOWN"
+    MIN_SIZE = "MIN_SIZE"
+    SYMBOL_ALREADY_HELD = "SYMBOL_ALREADY_HELD"
+    BROKER_UNREACHABLE = "BROKER_UNREACHABLE"
+    STALE_DATA = "STALE_DATA"
+    NEWS_BLACKOUT = "NEWS_BLACKOUT"
+    SPREAD_TOO_WIDE = "SPREAD_TOO_WIDE"
+    SESSION_CLOSED = "SESSION_CLOSED"
+    OTHER = "OTHER"

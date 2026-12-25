@@ -372,6 +372,25 @@ def test_risk_engine_profit_target_does_not_trip_breaker() -> None:
     assert not engine.is_halted()  # not a circuit-breaker halt
 
 
+def test_risk_engine_profit_target_resumes_after_market_day_roll() -> None:
+    """Profit target is not permanent: next market day allows entries again."""
+    start = datetime(2026, 12, 21, 14, 0, tzinfo=UTC)
+    clock = _clock_at(start)
+    engine = RiskEngine(
+        _settings(
+            daily_profit_target_enabled=True, daily_profit_target_usd=50.0,
+        ),
+        clock=clock,
+    )
+    engine.record_trade_result(60.0, ref="t1")
+    blocked = engine.assess(_signal(), _account(), [])
+    assert not blocked["approved"]
+    assert "profit target" in blocked["rejection_reason"]
+    clock.advance(days=1)
+    resumed = engine.assess(_signal(), _account(), [])
+    assert resumed["approved"] is True
+
+
 def test_risk_engine_negative_result_still_enforces_loss_limit() -> None:
     engine = RiskEngine(_settings(daily_loss_limit_usd=50.0))
     engine.record_trade_result(-60.0, ref="t1")

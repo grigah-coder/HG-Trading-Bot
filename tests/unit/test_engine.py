@@ -5,15 +5,19 @@ behaviour, and error handling without touching the network or broker.
 """
 
 
+import logging
+import re
 from datetime import datetime, timezone
 
 import pytest
 
+from trading_bot.api.server import _StateRequestHandler
 from trading_bot.config.settings import Settings
 from trading_bot.engine import TradingEngine
 from trading_bot.exceptions import ConfigurationError, RiskDataUnavailableError
 from trading_bot.risk.engine import RiskEngine
 from trading_bot.state import AppState
+from trading_bot.suppression import SuppressionReason
 
 
 def _make_settings(**overrides):
@@ -251,6 +255,58 @@ def test_engine_validation_requires_risk_engine():
     engine = TradingEngine(settings=settings, state=state, risk_engine=None)
     with pytest.raises(ConfigurationError, match="risk engine is required"):
         engine.validate()
+
+
+def test_entry_suppression_logs_and_state_cover_three_paths(caplog):
+    assert [reason.value for reason in SuppressionReason] == [
+        "NO_SIGNAL", "COMMITTEE_LOW_CONFIDENCE", "COMMITTEE_CONSENSUS",
+        "RISK_HALTED", "DAILY_LOSS_LIMIT", "DAILY_PROFIT_TARGET",
+        "MAX_TRADES_PER_DAY", "COOLDOWN", "MIN_SIZE", "SYMBOL_ALREADY_HELD",
+        "BROKER_UNREACHABLE", "STALE_DATA", "NEWS_BLACKOUT",
+        "SPREAD_TOO_WIDE", "SESSION_CLOSED", "OTHER",
+    ]
+    settings = _make_settings(watchlist=["AAPL"])
+    cases = [
+        (_MockStrategy(signals=[]), _MockRisk(), _MockDataProvider(), "NO_SIGNAL"),
+        (
+            _MockStrategy(signals=[_buy_signal()]), _MockRisk(),
+            _MockDataProvider(market_open=False), "SESSION_CLOSED",
+        ),
+        (
+            _MockStrategy(signals=[_buy_signal()]), _MockRisk(approve=False),
+            _MockDataProvider(), "OTHER",
+        ),
+    ]
+    with caplog.at_level(logging.INFO, logger="trading_bot.engine"):
+        states = []
+        for strategy, risk, data, expected_reason in cases:
+            engine, state = _engine(
+                settings=settings, strategy=strategy, risk=risk, data=data,
+                broker=_MockBroker(),
+            )
+            engine.run_iteration()
+            payload = state.snapshot()["last_suppression"]
+            assert payload["reason"] == expected_reason
+            assert payload["symbol"] == "AAPL"
+            assert payload["detail"]
+            datetime.fromisoformat(payload["ts"])
+            assert _StateRequestHandler._state(engine)["last_suppression"] == payload
+            states.append(payload)
+
+    suppression_lines = [
+        record.getMessage() for record in caplog.records
+        if record.getMessage().startswith("ENTRY_SUPPRESSED ")
+    ]
+    assert len(suppression_lines) == 3
+    assert all(
+        re.fullmatch(
+            r"ENTRY_SUPPRESSED reason=(NO_SIGNAL|SESSION_CLOSED|OTHER) "
+            r"symbol=AAPL detail=.+",
+            line,
+        )
+        for line in suppression_lines
+    )
+    assert states[-1]["reason"] == "OTHER"
 
 
 def test_run_iteration_halted_risk_blocks_all():

@@ -71,10 +71,10 @@ def planned_risk_usd(
     price = _as_float(signal.get("price"))
     if price <= 0 or qty <= 0:
         return 0.0
-    stop_pct = _as_float(signal.get("stop_loss_pct"), settings.stop_loss_pct)
-    risk_per_lot = (
-        abs(price * stop_pct) + instrument.spread
-    ) * instrument.value_per_lot
+    distance = _stop_distance(signal, settings)
+    if distance <= 0:
+        return 0.0
+    risk_per_lot = (distance + instrument.spread) * instrument.value_per_lot
     return risk_per_lot * qty
 
 
@@ -152,62 +152,86 @@ def check_symbol_not_already_held(
     return True, "symbol not already held", {"rule": "symbol_not_held"}
 
 
+def _stop_distance(signal: Dict[str, Any], settings: Any) -> float:
+    """Absolute entry-to-stop distance in price units (0 when invalid)."""
+    entry = _as_float(signal.get("price"))
+    if entry <= 0:
+        return 0.0
+    stop = _as_float(signal.get("stop_price") or signal.get("stop_loss"))
+    if stop > 0:
+        return abs(entry - stop)
+    stop_pct = _as_float(signal.get("stop_loss_pct"), settings.stop_loss_pct)
+    if stop_pct <= 0:
+        return 0.0
+    return abs(entry * stop_pct)
+
+
 def compute_position_size(
     signal: Dict[str, Any], account: Dict[str, Any], settings: Any,
     instrument: InstrumentSpec = UNIT_INSTRUMENT,
     *,
     open_risk_usd: float = 0.0,
     daily_loss_usd: float = 0.0,
-) -> Tuple[Optional[float], str]:
+) -> Tuple[float, str]:
     """Compute the maximum allowable quantity for the signal.
 
-    Sizing is by **risk**: the quantity whose loss at the stop price (plus
-    the spread the entry pays) equals ``max_portfolio_risk_pct`` of equity,
-    rounded *down* to a volume the broker accepts. The notional caps
-    (``position_size_pct`` share of equity and ``max_position_notional``,
-    where 0 means no absolute cap) and the per-trade count cap remain as
-    secondary ceilings and the smallest of all of them wins.
+    Primary formula (risk per trade)::
+
+        size = (equity * risk_per_trade) / abs(entry - stop)
+
+    where ``risk_per_trade`` is ``max_portfolio_risk_pct``. The result is
+    rounded *down* to the broker lot step, then clamped to the upper bounds
+    of min-notional floor (reject below), ``max_position_notional`` /
+    ``position_size_pct``, per-trade count caps, and available margin
+    (``buying_power`` / cash). Spread and ``value_per_lot`` scale the
+    denominator so contract instruments size correctly.
 
     The risk budget is additionally capped at what remains of the daily
     loss limit after today's realized losses and the planned risk of open
-    positions (``open_risk_usd``), so one trade can never plan to lose more
-    than the whole daily budget — the per-trade percentage and the daily
-    limit stay compatible even if the percentage is configured higher.
+    positions (``open_risk_usd``).
 
-    Returns ``(qty, reason)``. ``qty`` is ``None`` when the trade cannot be
-    sized (e.g. no price, no equity, or the caps are below the minimum lot).
+    The signal confidence (when supplied) scales the allowed quantity after
+    all hard risk ceilings are calculated; it can only reduce risk.
+
+    Returns ``(qty, reason)``. ``qty`` is ``0.0`` when the trade cannot be
+    sized (missing/invalid inputs, stop == entry, or below the minimum lot).
+    Callers must log ``ENTRY_SUPPRESSED reason=MIN_SIZE`` rather than crash
+    or silently skip.
     """
-    price = _as_float(signal.get("price"))
+    entry = _as_float(signal.get("price"))
     equity = _as_float(account.get("equity"))
     cash = _as_float(account.get("cash"))
-    if price <= 0:
-        return None, "no usable price in signal"
+    buying_power = _as_float(
+        account.get("buying_power", account.get("free_margin", account.get("free"))),
+    )
+    if entry <= 0:
+        return 0.0, "no usable price in signal"
     if equity <= 0 and cash <= 0:
-        return None, "no usable equity/cash in account"
+        return 0.0, "no usable equity/cash in account"
     base = equity if equity > 0 else cash
 
-    notional_caps = [base * settings.position_size_pct]
-    if _as_float(settings.max_position_notional) > 0:
-        notional_caps.append(float(settings.max_position_notional))
-    max_notional = min(notional_caps)
-    value_per_unit = price * instrument.value_per_lot
-    # Contract / share count cap (the broker trades in contracts; fall back to shares).
-    max_lots = getattr(settings, "max_lots_per_trade", None)
-    if max_lots is not None and float(max_lots) > 0:
-        max_by_count = float(max_lots)
-        count_label = "lots"
-    else:
-        max_by_count = float(settings.max_shares_per_trade)
-        count_label = "shares"
+    stop_distance = _stop_distance(signal, settings)
+    if stop_distance <= 0:
+        return 0.0, "stop distance is zero or invalid (stop == entry or missing)"
 
-    # Risk-based size: risk budget divided by the loss per unit at the stop.
-    stop_pct = _as_float(signal.get("stop_loss_pct"), settings.stop_loss_pct)
+    risk_per_trade = _as_float(
+        getattr(settings, "risk_per_trade", None),
+        _as_float(settings.max_portfolio_risk_pct, 0.0025),
+    )
+    if risk_per_trade <= 0:
+        return 0.0, "risk_per_trade / max_portfolio_risk_pct is not positive"
+
+    confidence = _as_float(signal.get("confidence", signal.get("strength", 1.0)), 1.0)
+    if not 0.0 <= confidence <= 1.0:
+        return 0.0, "signal confidence must be in [0, 1]"
+
     risk_per_unit = (
-        abs(price * stop_pct) + instrument.spread
+        stop_distance + instrument.spread
     ) * instrument.value_per_lot
-    risk_budget = base * _as_float(settings.max_portfolio_risk_pct, 0.0025)
-    # Never plan to lose more than today's remaining daily budget; open
-    # positions' planned risk is reserved against it first.
+    if risk_per_unit <= 0:
+        return 0.0, "risk per unit is zero or invalid"
+
+    risk_budget = base * risk_per_trade
     remaining_daily = daily_risk_remaining_usd(
         settings, base, daily_loss_usd, open_risk_usd,
     )
@@ -215,20 +239,59 @@ def compute_position_size(
     if capped_by_daily:
         risk_budget = max(0.0, remaining_daily)
     if risk_budget <= 0:
-        return None, (
+        return 0.0, (
             "daily loss/risk budget exhausted: no room for this trade's "
             "planned risk today"
         )
-    by_risk = risk_budget / risk_per_unit if risk_per_unit > 0 else max_by_count
 
-    wanted = min(max_notional / value_per_unit, max_by_count, by_risk)
+    # size = (equity * risk_per_trade) / abs(entry - stop)  [× value_per_lot]
+    by_risk = risk_budget / risk_per_unit
+
+    value_per_unit = entry * instrument.value_per_lot
+    if value_per_unit <= 0:
+        return 0.0, "price/contract value is not positive"
+
+    notional_caps = [base * _as_float(settings.position_size_pct, 1.0)]
+    max_position = _as_float(settings.max_position_notional)
+    if max_position > 0:
+        notional_caps.append(max_position)
+    max_notional = min(notional_caps) if notional_caps else float("inf")
+    max_by_notional = (
+        max_notional / value_per_unit if max_notional < float("inf") else float("inf")
+    )
+
+    # Available margin: refuse to size above free buying power.
+    available_margin = buying_power if buying_power > 0 else (
+        cash if cash > 0 else base
+    )
+    max_by_margin = (
+        available_margin / value_per_unit if available_margin > 0 else 0.0
+    )
+
+    max_lots = getattr(settings, "max_lots_per_trade", None)
+    if max_lots is None:
+        max_lots = getattr(settings, "max_contracts_per_trade", None)
+    if max_lots is not None and float(max_lots) > 0:
+        max_by_count = float(max_lots)
+        count_label = "lots"
+    else:
+        max_by_count = float(getattr(settings, "max_shares_per_trade", 0) or 0)
+        if max_by_count <= 0:
+            max_by_count = float("inf")
+        count_label = "shares"
+
+    wanted = min(by_risk, max_by_notional, max_by_margin, max_by_count) * confidence
     if wanted <= 0:
-        return None, "computed quantity is zero or negative"
+        return 0.0, "computed quantity is zero or negative after clamps"
+
     qty = instrument.round_volume(wanted)
-    if qty <= 0:
+    min_notional = instrument.volume_min * value_per_unit
+    if qty <= 0 or (min_notional > 0 and qty * value_per_unit + 1e-9 < min_notional):
         minimum = max(instrument.volume_min, instrument.volume_step)
-        budget_note = "daily/per-trade risk budget" if capped_by_daily else "allowed risk"
-        return None, (
+        budget_note = (
+            "daily/per-trade risk budget" if capped_by_daily else "allowed risk"
+        )
+        return 0.0, (
             f"smallest tradable size {minimum:g} lots is worth "
             f"${minimum * value_per_unit:,.2f} notional / "
             f"${minimum * risk_per_unit:,.2f} at risk, above the allowed "
@@ -236,20 +299,6 @@ def compute_position_size(
         )
     suffix = " (daily loss budget)" if capped_by_daily else ""
     return qty, f"sized to {qty:.4f} {count_label} by risk{suffix}"
-
-
-def check_position_size(
-    signal: Dict[str, Any], account: Dict[str, Any], settings: Any,
-    instrument: InstrumentSpec = UNIT_INSTRUMENT,
-) -> RuleResult:
-    """Return True when the computed size is tradable."""
-    qty, reason = compute_position_size(signal, account, settings, instrument)
-    if qty is None:
-        return False, reason, {"rule": "position_size"}
-    return True, f"position sized to {qty:.4f} lots", {
-        "rule": "position_size",
-        "qty": qty,
-    }
 
 
 def check_portfolio_risk(

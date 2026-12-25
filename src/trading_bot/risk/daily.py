@@ -4,9 +4,12 @@ Tracks one market day of realized net P&L, the number of trades opened, and
 the consecutive-loss streak, and turns them into entry-only restrictions:
 
 * **Daily profit target** — once today's realized net P&L reaches the
-  configured target, no new positions are opened for the rest of the market
-  day. Open positions keep being managed: exchange-side stop-loss and
-  take-profit orders and the supervisor's exit logic are never touched.
+  configured target, no new positions are opened until the next market day
+  (or until ``reset_daily_state()`` / cooldown expiry clears the pause —
+  whichever comes first). This is never a permanent halt and never trips
+  the circuit breaker. Open positions keep being managed: exchange-side
+  stop-loss and take-profit orders and the supervisor's exit logic are
+  never touched.
 * **Maximum trades per day** — caps how many new positions may be opened in
   one market day.
 * **Consecutive-loss cooldown** — after ``max_consecutive_losses`` losses in
@@ -316,6 +319,23 @@ class DailyPerformanceManager:
         state so both stay consistent in the shared persistence file.
         """
         self._rollover_if_needed(None)
+
+    def reset_daily_state(self) -> None:
+        """Hard-reset day-scoped counters and any armed entry pause.
+
+        Used by the CLI / state API so an operator can clear a profit-target
+        block, trade-count cap, or consecutive-loss cooldown without waiting
+        for the next market day. The circuit breaker is owned by the risk
+        engine and is not touched here.
+        """
+        self._date = self._market_day_fn(self._now())
+        self._realized_pnl_usd = 0.0
+        self._entries = 0
+        self._consecutive_losses = 0
+        self._cooldown_until = None
+        self._trade_refs = set()
+        self._entry_refs = set()
+        logger.info("Daily performance state reset")
 
     def _prepare_day(self, when: Optional[datetime]) -> bool:
         """Align the manager with ``when``'s market day.

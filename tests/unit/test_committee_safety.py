@@ -1,5 +1,7 @@
 """Safety checks for the committee and its entry gate."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from trading_bot.analysts.base import Analysis, Bias
@@ -69,6 +71,13 @@ def test_vote_confidence_is_not_inflated_by_many_weak_analysts():
     assert decision.confidence == pytest.approx(0.2)
 
 
+def test_strategy_confidence_is_part_of_committee_entry_score():
+    committee = Committee([Analyst(Bias.BULLISH)], llm=Director(), min_confidence=0.5)
+    decision = committee.decide("BTCUSDT", [], strategy_confidence=0.5)
+    assert decision.action == DecisionAction.HOLD
+    assert decision.confidence == pytest.approx(0.45)
+
+
 def test_failed_analyst_holds_instead_of_using_partial_evidence():
     class Broken:
         name = "broken"
@@ -87,6 +96,8 @@ def test_committee_failure_blocks_entries_but_preserves_exit_signals():
     engine = object.__new__(TradingEngine)
     engine.committee = BrokenCommittee()
     engine.state_publisher = None
+    engine.settings = SimpleNamespace(committee_gate_entries=True)
+    engine._committee_suppression_reasons = {}
     summary = {"errors": [], "entries_blocked": 0, "ignored_sells": 0}
     result = engine._apply_committee_gate(
         [{"symbol": "BTCUSDT", "side": "buy"}, {"symbol": "XAUUSDT", "side": "sell", "exit_only": True}],
@@ -95,6 +106,29 @@ def test_committee_failure_blocks_entries_but_preserves_exit_signals():
     assert all(signal["exit_only"] for signal in result)
     assert summary["entries_blocked"] == 1
     assert len(summary["errors"]) == 2
+
+
+def test_committee_hold_is_advisory_when_entry_gate_is_disabled():
+    class HoldingCommittee:
+        def decide(self, *args):
+            return Decision(
+                DecisionAction.HOLD, confidence=0.1,
+                rationale="no consensus: weak evidence",
+            )
+
+    engine = object.__new__(TradingEngine)
+    engine.committee = HoldingCommittee()
+    engine.settings = SimpleNamespace(committee_gate_entries=False)
+    engine.state_publisher = None
+    engine._committee_suppression_reasons = {}
+    summary = {"errors": [], "entries_blocked": 0, "ignored_sells": 0}
+
+    result = engine._apply_committee_gate(
+        [{"symbol": "BTCUSDT", "side": "buy"}], {}, [], {}, summary,
+    )
+
+    assert result == [{"symbol": "BTCUSDT", "side": "buy"}]
+    assert summary["entries_blocked"] == 0
 
 
 def test_flat_rsi_is_neutral_and_falling_macd_can_vote_bearish(monkeypatch):

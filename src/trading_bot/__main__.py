@@ -2,9 +2,11 @@
 
 Usage::
 
-    python -m trading_bot                  # runs the Binance Demo Trading engine
-    python -m trading_bot --backtest       # one historical simulation
-    python -m trading_bot --telegram-test  # checks the Telegram settings
+    python -m trading_bot                       # runs the Binance Demo Trading engine
+    python -m trading_bot --backtest            # one historical simulation
+    python -m trading_bot --telegram-test       # checks the Telegram settings
+    python -m trading_bot --reset-circuit-breaker  # clear a tripped breaker
+    python -m trading_bot --reset-daily-state      # clear day-scoped risk pauses
 
 Defaults to **Binance Demo Trading** trading only. Live/mainnet trading is
 disabled by configuration.
@@ -573,9 +575,33 @@ def _run_backtest(settings: Settings) -> int:
     return 0
 
 
+def _reset_risk_cli(action: str) -> int:
+    """Apply a risk-state reset without starting the trading loop."""
+    configure_logging()
+    settings = load_settings()
+    risk = RiskEngine(settings=settings)
+    if action == "circuit-breaker":
+        risk.reset_circuit_breaker()
+        logger.info(
+            "Circuit breaker cleared (halt_reason was %r)",
+            risk.halt_reason,
+        )
+        return 0
+    if action == "daily-state":
+        risk.reset_daily_state()
+        logger.info("Daily risk/performance state reset")
+        return 0
+    logger.error("Unknown risk reset action: %s", action)
+    return 1
+
+
 if __name__ == "__main__":
     if "--telegram-test" in sys.argv:
         configure_logging()
         sys.exit(0 if check_telegram(load_settings()) else 1)
+    if "--reset-circuit-breaker" in sys.argv:
+        sys.exit(_reset_risk_cli("circuit-breaker"))
+    if "--reset-daily-state" in sys.argv:
+        sys.exit(_reset_risk_cli("daily-state"))
     backtest = "--backtest" in sys.argv
     sys.exit(main(backtest=backtest))

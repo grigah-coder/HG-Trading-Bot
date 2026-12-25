@@ -17,7 +17,7 @@ from trading_bot.config.settings import Settings
 from trading_bot.exceptions import StrategyError
 from trading_bot.logging_config import get_logger
 from trading_bot.strategy.base import Signal, Strategy
-from trading_bot.strategy.indicators import atr, bollinger_bands, rsi
+from trading_bot.strategy.indicators import atr, bollinger_bands, ema, rsi
 from trading_bot.strategy.quality import signal_quality
 from trading_bot.strategy.regime import classify_regime
 
@@ -163,6 +163,22 @@ class MeanReversionStrategy(Strategy):
         self.min_signal_quality = float(
             getattr(settings, "min_signal_quality", 0.0) or 0.0
         )
+        self.volatility_filter_enabled = bool(
+            getattr(settings, "mr_volatility_filter_enabled", False)
+        )
+        self.min_atr_pct = float(getattr(settings, "mr_min_atr_pct", 0.0))
+        self.trend_filter_enabled = bool(
+            getattr(settings, "mr_trend_filter_enabled", False)
+        )
+        self.trend_ema_fast_period = int(
+            getattr(settings, "mr_trend_ema_fast_period", 8)
+        )
+        self.trend_ema_slow_period = int(
+            getattr(settings, "mr_trend_ema_slow_period", 21)
+        )
+        self.trend_slope_threshold = float(
+            getattr(settings, "mr_trend_slope_threshold", 0.01)
+        )
 
     # ------------------------------------------------------------------
     # Strategy protocol
@@ -283,10 +299,39 @@ class MeanReversionStrategy(Strategy):
             )
             return None
 
+        volatility_passed = True
+        atr_values = atr(highs, lows, closes, max(self.atr_period, 1))
+        atr_last = atr_values[-1] if atr_values else None
+        if self.volatility_filter_enabled:
+            volatility_passed = (
+                atr_last is not None and atr_last >= self.min_atr_pct * price
+            )
+        trend_passed = True
+        fast_ema_last = slow_ema_last = None
+        trend_gap_pct = 0.0
+        if self.trend_filter_enabled:
+            fast_ema_last = ema(closes, self.trend_ema_fast_period)[-1]
+            slow_ema_last = ema(closes, self.trend_ema_slow_period)[-1]
+            if fast_ema_last is None or slow_ema_last is None:
+                trend_passed = False
+            else:
+                trend_gap_pct = (fast_ema_last - slow_ema_last) / price
+                trend_passed = not (
+                    (side == "buy" and trend_gap_pct <= -self.trend_slope_threshold)
+                    or (side == "sell" and trend_gap_pct >= self.trend_slope_threshold)
+                )
+
         # Volatility guard only (see class docstring): refuse *entries*
         # in unknown/abnormal/high-volatility regimes, keep exits.
         regime = None
         exit_only = False
+        if not volatility_passed or not trend_passed:
+            exit_only = True
+            logger.info(
+                "Mean reversion %s %s: entry blocked by %s filter",
+                side, symbol,
+                "volatility" if not volatility_passed else "trend",
+            )
         if self.regime_filter_enabled:
             regime = classify_regime(
                 symbol_bars,
@@ -327,8 +372,6 @@ class MeanReversionStrategy(Strategy):
         take_pct = self.take_profit_pct
         stop_source = "pct"
         if self.atr_period > 0:
-            atr_values = atr(highs, lows, closes, self.atr_period)
-            atr_last = atr_values[-1] if atr_values else None
             if atr_last is not None and atr_last > 0:
                 stop_pct = self.atr_stop_multiple * atr_last / price
                 take_pct = self.atr_take_profit_multiple * atr_last / price
@@ -339,6 +382,10 @@ class MeanReversionStrategy(Strategy):
         if not self._dedup(signal_id):
             return None
 
+        confidence = self._confidence(
+            side, price, mid[-1], upper[-1], lower[-1], rsi_prev,
+            volatility_passed, trend_passed,
+        )
         signal = self._make_signal(
             symbol=symbol,
             side=side,
@@ -347,7 +394,7 @@ class MeanReversionStrategy(Strategy):
             stop_loss_pct=stop_pct,
             take_profit_pct=take_pct,
             signal_id=signal_id,
-            strength=self.strength,
+            strength=confidence,
             metadata={
                 "rsi": rsi_now,
                 "rsi_prev": rsi_prev,
@@ -358,6 +405,13 @@ class MeanReversionStrategy(Strategy):
                 "trigger_bar": last_ts,
                 "stop_source": stop_source,
                 "quality_score": quality_score,
+                "confidence": confidence,
+                "volatility_filter_passed": volatility_passed,
+                "trend_filter_passed": trend_passed,
+                "trend_gap_pct": trend_gap_pct,
+                "trend_ema_fast": fast_ema_last,
+                "trend_ema_slow": slow_ema_last,
+                "atr_pct": atr_last / price if atr_last is not None else None,
                 **({"quality": quality} if quality is not None else {}),
                 **({"regime": regime.to_dict()} if regime is not None else {}),
             },
@@ -368,3 +422,43 @@ class MeanReversionStrategy(Strategy):
             side.upper(), symbol, price, rsi_now, lower[-1], upper[-1],
         )
         return signal
+
+    def _confidence(
+        self,
+        side: str,
+        price: float,
+        mid: float,
+        upper: float,
+        lower: float,
+        rsi_value: float,
+        volatility_passed: bool,
+        trend_passed: bool,
+    ) -> float:
+        """Score a bounce in [0, 1] from band depth, RSI extremity, and filters.
+
+        ``band_depth`` is twice the fraction of the band width traversed from
+        the re-entry boundary toward the middle (capped at one).
+        ``rsi_extreme`` is the prior RSI distance beyond the configured
+        oversold/overbought threshold, normalized by that threshold's range.
+        ``filter_agreement`` is the mean pass
+        value of the enabled volatility and trend filters (one when disabled).
+        Confidence is ``clamp((band_depth + rsi_extreme +
+        filter_agreement) / 3, 0, 1)``.
+        """
+        width = max(upper - lower, 1e-12)
+        band_depth = (
+            (price - lower) / width if side == "buy" else (upper - price) / width
+        )
+        band_depth = max(0.0, min(1.0, band_depth * 2.0))
+        if side == "buy":
+            rsi_extreme = (self.rsi_oversold - rsi_value) / self.rsi_oversold
+        else:
+            rsi_extreme = (rsi_value - self.rsi_overbought) / (100.0 - self.rsi_overbought)
+        rsi_extreme = max(0.0, min(1.0, rsi_extreme))
+        checks = []
+        if self.volatility_filter_enabled:
+            checks.append(1.0 if volatility_passed else 0.0)
+        if self.trend_filter_enabled:
+            checks.append(1.0 if trend_passed else 0.0)
+        filter_agreement = sum(checks) / len(checks) if checks else 1.0
+        return max(0.0, min(1.0, (band_depth + rsi_extreme + filter_agreement) / 3.0))

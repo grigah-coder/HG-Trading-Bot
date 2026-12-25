@@ -265,10 +265,10 @@ def run_once(
     regime_high_volatility_ratio: float = 2.5,
     regime_max_atr_pct: float = 0.05,
     mr_rsi_period: int = 14,
-    mr_rsi_oversold: float = 30.0,
-    mr_rsi_overbought: float = 70.0,
+    mr_rsi_oversold: float = 40.0,
+    mr_rsi_overbought: float = 60.0,
     mr_bb_period: int = 20,
-    mr_bb_stddev: float = 2.0,
+    mr_bb_stddev: float = 1.5,
     mr_atr_period: int = 14,
     mr_stop_atr_multiple: float = 1.5,
     mr_take_profit_atr_multiple: float = 2.0,
@@ -411,13 +411,13 @@ def _parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--regime-max-atr-pct", type=float, default=0.05)
     parser.add_argument("--mr-rsi-period", type=int, default=14,
                         help="Mean-reversion RSI period in bars.")
-    parser.add_argument("--mr-rsi-oversold", type=float, default=30.0,
+    parser.add_argument("--mr-rsi-oversold", type=float, default=40.0,
                         help="Mean-reversion oversold RSI ceiling.")
-    parser.add_argument("--mr-rsi-overbought", type=float, default=70.0,
+    parser.add_argument("--mr-rsi-overbought", type=float, default=60.0,
                         help="Mean-reversion overbought RSI floor.")
     parser.add_argument("--mr-bb-period", type=int, default=20,
                         help="Mean-reversion Bollinger band period in bars.")
-    parser.add_argument("--mr-bb-stddev", type=float, default=2.0,
+    parser.add_argument("--mr-bb-stddev", type=float, default=1.5,
                         help="Mean-reversion Bollinger band width in standard deviations.")
     parser.add_argument("--mr-atr-period", type=int, default=14,
                         help="Mean-reversion ATR period for stops (0 = fixed %% stops).")

@@ -41,6 +41,7 @@ class AppState:
         self.circuit_breaker_tripped = False
         self.circuit_breaker_tripped_at: Optional[datetime] = None
         self.data_stale = False
+        self.last_suppression: Optional[Dict[str, str]] = None
         self.last_heartbeat: Optional[datetime] = None
         # Last account equity reported by the broker (0.0 until known). The
         # risk engine reads this to apply the percentage daily-loss limit.
@@ -109,6 +110,11 @@ class AppState:
         with self._lock:
             self.data_stale = stale
 
+    def record_suppression(self, payload: Dict[str, str]) -> None:
+        """Store the latest entry-suppression diagnostic."""
+        with self._lock:
+            self.last_suppression = dict(payload)
+
     def is_data_stale(self) -> bool:
         with self._lock:
             return self.data_stale
@@ -154,6 +160,10 @@ class AppState:
                 ),
                 "circuit_breaker_tripped": self.circuit_breaker_tripped,
                 "data_stale": self.data_stale,
+                "last_suppression": (
+                    dict(self.last_suppression)
+                    if self.last_suppression is not None else None
+                ),
                 "equity": self.equity,
                 "signals_generated": self.signals_generated,
                 "signals_approved": self.signals_approved,

@@ -196,6 +196,17 @@ def _ohlc_bars(closes, high_off: float = 0.5, low_off: float = 0.5):
 # ---------------------------------------------------------------------------
 
 class TestRSIAndBollinger:
+    def test_rsi_wilder_reference_series(self):
+        prices = [44.34, 44.09, 44.15, 43.61, 44.33, 44.83,
+                  45.10, 45.42, 45.84, 46.08, 45.89, 46.03, 45.61,
+                  46.28, 46.28, 46.00, 46.03, 46.41, 46.22, 45.64]
+        expected = [
+            70.4641350211, 66.2496185536, 66.4809418347,
+            69.3468531629, 66.2947126589, 57.9150206701,
+        ]
+        actual = rsi(prices, period=14)
+        assert [actual[i] for i in range(14, 20)] == pytest.approx(expected)
+
     def test_rsi_rising_series_is_100(self):
         values = rsi([100.0 + i for i in range(20)], period=14)
         assert values[-1] == pytest.approx(100.0)
@@ -225,9 +236,16 @@ class TestRSIAndBollinger:
         )
         assert lower[-1] <= mid[-1] <= upper[-1]
 
+    def test_bollinger_uses_sample_standard_deviation(self):
+        _, upper, lower = bollinger_bands([1.0, 2.0, 3.0], 3, 1.0)
+        assert upper[-1] == pytest.approx(2.0 + 1.0)
+        assert lower[-1] == pytest.approx(2.0 - 1.0)
+
     def test_bollinger_invalid_args_raise(self):
         with pytest.raises(ValueError):
             bollinger_bands([1.0], period=0)
+        with pytest.raises(ValueError):
+            bollinger_bands([1.0], period=1)
         with pytest.raises(ValueError):
             bollinger_bands([1.0, 2.0], period=2, stddev_multiple=-1.0)
 
@@ -255,6 +273,8 @@ class TestMeanReversionStrategy:
         assert signal["exit_only"] is False
         assert signal["metadata"]["rsi"] < 55
         assert signal["metadata"]["bb_lower"] < signal["metadata"]["bb_mid"]
+        assert 0.0 <= signal["strength"] <= 1.0
+        assert signal["confidence"] == signal["strength"]
 
     def test_sell_on_upper_band_reentry_with_rsi_turn(self):
         (signal,) = self._strat().generate_signals(self._sell_bars())
@@ -351,6 +371,47 @@ class TestMeanReversionStrategy:
         assert strat.atr_period == 10
         assert strat.atr_stop_multiple == pytest.approx(2.0)
         assert strat.atr_take_profit_multiple == pytest.approx(3.0)
+
+    def test_confidence_stays_bounded_across_synthetic_paths(self):
+        paths = [
+            [100 + i * slope + ((i % 5) - 2) * noise for i in range(80)]
+            for slope, noise in ((0.0, 0.1), (0.1, 1.0), (-0.2, 2.0), (1.0, 0.5))
+        ]
+        for index, closes in enumerate(paths):
+            strategy = self._strat()
+            mid, upper, lower = bollinger_bands(closes, 20, 2.0)
+            current_rsi = rsi(closes, 7)[-2]
+            assert mid[-1] is not None and upper[-1] is not None and lower[-1] is not None
+            assert current_rsi is not None
+            side = "buy" if index % 2 == 0 else "sell"
+            score = strategy._confidence(
+                side, closes[-1], mid[-1], upper[-1], lower[-1],
+                current_rsi, True, True,
+            )
+            assert 0.0 <= score <= 1.0
+
+    def test_volatility_filter_suppresses_flat_tape(self):
+        settings = Settings(
+            mr_volatility_filter_enabled=True,
+            mr_min_atr_pct=0.02,
+        )
+        strategy = self._strat(settings=settings)
+        signals = strategy.generate_signals(self._buy_bars())
+        assert signals and signals[0]["exit_only"] is True
+        assert signals[0]["metadata"]["volatility_filter_passed"] is False
+
+    def test_trend_filter_suppresses_fading_strong_downtrend(self):
+        settings = Settings(
+            mr_trend_filter_enabled=True,
+            mr_trend_ema_fast_period=3,
+            mr_trend_ema_slow_period=8,
+            mr_trend_slope_threshold=0.001,
+        )
+        strategy = self._strat(settings=settings)
+        signals = strategy.generate_signals(self._buy_bars())
+        assert signals and signals[0]["side"] == "buy"
+        assert signals[0]["exit_only"] is True
+        assert signals[0]["metadata"]["trend_filter_passed"] is False
 
 
 # ---------------------------------------------------------------------------

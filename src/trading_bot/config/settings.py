@@ -158,13 +158,20 @@ class Settings(BaseModel):
     # (mr_atr_period) with the target mr_take_profit_atr_multiple x ATR;
     # mr_atr_period=0 falls back to fixed stop_loss_pct/take_profit_pct.
     mr_rsi_period: int = Field(default=14, ge=2)
-    mr_rsi_oversold: float = Field(default=30.0, gt=0, lt=50)
-    mr_rsi_overbought: float = Field(default=70.0, gt=50, lt=100)
+    mr_rsi_oversold: float = Field(default=40.0, gt=0, lt=50)
+    mr_rsi_overbought: float = Field(default=60.0, gt=50, lt=100)
     mr_bb_period: int = Field(default=20, ge=2)
-    mr_bb_stddev: float = Field(default=2.0, gt=0)
+    mr_bb_stddev: float = Field(default=1.5, gt=0)
     mr_atr_period: int = Field(default=14, ge=0)
     mr_stop_atr_multiple: float = Field(default=1.5, gt=0)
     mr_take_profit_atr_multiple: float = Field(default=2.0, gt=0)
+    # Optional entry-quality filters for the mean-reversion strategy.
+    mr_volatility_filter_enabled: bool = Field(default=False)
+    mr_min_atr_pct: float = Field(default=0.005, ge=0, lt=1)
+    mr_trend_filter_enabled: bool = Field(default=False)
+    mr_trend_ema_fast_period: int = Field(default=8, ge=2)
+    mr_trend_ema_slow_period: int = Field(default=21, ge=3)
+    mr_trend_slope_threshold: float = Field(default=0.01, ge=0, lt=1)
 
     # New entries require a directional, non-abnormal market regime.
     # Exit signals are never suppressed by this filter.
@@ -197,7 +204,7 @@ class Settings(BaseModel):
     friday_no_entry_time: str = Field(default="17:00")
     # Wide-spread filter: refuse entries when (ask-bid)/mid exceeds this
     # fraction of price. 0 disables it.
-    max_spread_pct: float = Field(default=0.0005, ge=0)
+    max_spread_pct: float = Field(default=0.001, ge=0)
     # High-impact USD news blackout. ``news_events_file`` is a CSV of
     # scheduled USD events; entries are blocked around those events.
     news_events_file: str = Field(default="")
@@ -226,13 +233,13 @@ class Settings(BaseModel):
     position_size_pct: float = Field(default=1.0, ge=0, le=1)
     max_position_notional: float = Field(default=0.0, ge=0)
     # Largest loss at the stop for one trade, as a fraction of equity.
-    # The default matches the daily loss limit percentage below (0.25%):
+    # The default matches the daily loss limit percentage below (0.5%):
     # a single trade planned at 1% could stop out beyond the whole daily
     # budget. The risk engine additionally caps every trade's planned loss
     # at the daily budget remaining after realized losses and the planned
     # risk of positions already open, so even a larger configured value
     # cannot breach the daily limit (see risk rules).
-    max_portfolio_risk_pct: float = Field(default=0.0025, gt=0, le=1)
+    max_portfolio_risk_pct: float = Field(default=0.005, gt=0, le=1)
     max_shares_per_trade: int = Field(default=100, ge=0)
     max_contracts_per_trade: Optional[float] = Field(default=None, ge=0)
     max_concurrent_positions: int = Field(default=1, ge=0)
@@ -245,8 +252,8 @@ class Settings(BaseModel):
     take_profit_pct: float = Field(default=0.04, gt=0, lt=1)
     min_reward_risk_ratio: float = Field(default=1.0, ge=0)
     daily_loss_limit_enabled: bool = Field(default=True)
-    daily_loss_limit_usd: float = Field(default=250.0, ge=0)
-    daily_loss_limit_pct: float = Field(default=0.0025, ge=0, le=1)
+    daily_loss_limit_usd: float = Field(default=500.0, ge=0)
+    daily_loss_limit_pct: float = Field(default=0.005, ge=0, le=1)
 
     # ------------------------------------------------------------------
     # Daily performance management (entry-only restrictions; exits are
@@ -411,6 +418,10 @@ class Settings(BaseModel):
             raise ValueError(
                 "MR_RSI_OVERSOLD must be below MR_RSI_OVERBOUGHT"
             )
+        if self.mr_trend_ema_fast_period >= self.mr_trend_ema_slow_period:
+            raise ValueError(
+                "MR_TREND_EMA_FAST_PERIOD must be below MR_TREND_EMA_SLOW_PERIOD"
+            )
         return self
 
     def is_demo(self) -> bool:
@@ -556,14 +567,22 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
             "1", "true", "yes", "y", "on",
         },
         mr_rsi_period=int(os.getenv("MR_RSI_PERIOD", "14")),
-        mr_rsi_oversold=float(os.getenv("MR_RSI_OVERSOLD", "30")),
-        mr_rsi_overbought=float(os.getenv("MR_RSI_OVERBOUGHT", "70")),
+        mr_rsi_oversold=float(os.getenv("MR_RSI_OVERSOLD", "40")),
+        mr_rsi_overbought=float(os.getenv("MR_RSI_OVERBOUGHT", "60")),
         mr_bb_period=int(os.getenv("MR_BB_PERIOD", "20")),
-        mr_bb_stddev=float(os.getenv("MR_BB_STDDEV", "2.0")),
+        mr_bb_stddev=float(os.getenv("MR_BB_STDDEV", "1.5")),
         mr_atr_period=int(os.getenv("MR_ATR_PERIOD", "14")),
         mr_stop_atr_multiple=float(os.getenv("MR_STOP_ATR_MULTIPLE", "1.5")),
         mr_take_profit_atr_multiple=float(
             os.getenv("MR_TAKE_PROFIT_ATR_MULTIPLE", "2.0")
+        ),
+        mr_volatility_filter_enabled=_env_bool("MR_VOLATILITY_FILTER_ENABLED", False),
+        mr_min_atr_pct=float(os.getenv("MR_MIN_ATR_PCT", "0.005")),
+        mr_trend_filter_enabled=_env_bool("MR_TREND_FILTER_ENABLED", False),
+        mr_trend_ema_fast_period=int(os.getenv("MR_TREND_EMA_FAST_PERIOD", "8")),
+        mr_trend_ema_slow_period=int(os.getenv("MR_TREND_EMA_SLOW_PERIOD", "21")),
+        mr_trend_slope_threshold=float(
+            os.getenv("MR_TREND_SLOPE_THRESHOLD", "0.01")
         ),
         regime_filter_enabled=_env_bool("REGIME_FILTER_ENABLED", True),
         regime_lookback=int(os.getenv("REGIME_LOOKBACK", "50")),
@@ -581,7 +600,7 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         rollover_time=os.getenv("ROLLOVER_TIME", "17:00"),
         rollover_blackout_minutes=int(os.getenv("ROLLOVER_BLACKOUT_MINUTES", "15")),
         friday_no_entry_time=os.getenv("FRIDAY_NO_ENTRY_TIME", "17:00"),
-        max_spread_pct=float(os.getenv("MAX_SPREAD_PCT", "0.0005")),
+        max_spread_pct=float(os.getenv("MAX_SPREAD_PCT", "0.001")),
         news_events_file=os.getenv("NEWS_EVENTS_FILE", "").strip(),
         news_blackout_before_minutes=int(os.getenv("NEWS_BLACKOUT_BEFORE_MINUTES", "15")),
         news_blackout_after_minutes=int(os.getenv("NEWS_BLACKOUT_AFTER_MINUTES", "30")),
@@ -602,7 +621,12 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         ),
         position_size_pct=float(os.getenv("POSITION_SIZE_PCT", "1.0")),
         max_position_notional=float(os.getenv("MAX_POSITION_NOTIONAL", "0")),
-        max_portfolio_risk_pct=float(os.getenv("MAX_PORTFOLIO_RISK_PCT", "0.0025")),
+        max_portfolio_risk_pct=float(
+            os.getenv(
+                "RISK_PER_TRADE",
+                os.getenv("MAX_PORTFOLIO_RISK_PCT", "0.005"),
+            )
+        ),
         max_shares_per_trade=int(os.getenv("MAX_SHARES_PER_TRADE", "100")),
         max_contracts_per_trade=_env_optional_float("MAX_CONTRACTS_PER_TRADE"),
         max_concurrent_positions=int(os.getenv("MAX_CONCURRENT_POSITIONS", "1")),
@@ -614,8 +638,8 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         daily_loss_limit_enabled=os.getenv("DAILY_LOSS_LIMIT_ENABLED", "true").strip().lower() in {
             "1", "true", "yes", "y", "on",
         },
-        daily_loss_limit_usd=float(os.getenv("DAILY_LOSS_LIMIT_USD", "250")),
-        daily_loss_limit_pct=float(os.getenv("DAILY_LOSS_LIMIT_PCT", "0.0025")),
+        daily_loss_limit_usd=float(os.getenv("DAILY_LOSS_LIMIT_USD", "500")),
+        daily_loss_limit_pct=float(os.getenv("DAILY_LOSS_LIMIT_PCT", "0.005")),
         daily_profit_target_enabled=_env_bool("DAILY_PROFIT_TARGET_ENABLED", False),
         daily_profit_target_usd=float(os.getenv("DAILY_PROFIT_TARGET_USD", "0")),
         daily_profit_target_pct=float(os.getenv("DAILY_PROFIT_TARGET_PCT", "0")),

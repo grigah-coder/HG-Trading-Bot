@@ -136,12 +136,16 @@ def atr(
 def rsi(
     prices: Sequence[Optional[float]], period: int = 14
 ) -> List[Optional[float]]:
-    """Relative Strength Index (Wilder smoothing), aligned to ``prices``.
+    """Relative Strength Index using Wilder's recursive smoothing.
 
     ``result[i]`` is the first RSI value once ``period`` price changes are
     available (index ``period``); ``None`` before that or after a hole in
     the input. A flat series (no gains and no losses) reads 50; gains with
-    zero losses read 100. No look-ahead.
+    zero losses read 100. Initial average gain/loss are arithmetic means of
+    the first ``period`` changes; later averages use
+    ``avg_t = ((period - 1) * avg_(t-1) + value_t) / period`` (alpha
+    ``1 / period``). RSI is ``100 - 100 / (1 + avg_gain / avg_loss)``.
+    No look-ahead.
     """
     if period < 1:
         raise ValueError(f"period must be >= 1, got {period!r}")
@@ -199,12 +203,14 @@ def bollinger_bands(
     """Bollinger Bands: ``(middle, upper, lower)`` aligned to ``prices``.
 
     The middle band is the SMA of ``period`` closes; the outer bands offset
-    it by ``stddev_multiple`` population standard deviations of the same
-    window. All three are ``None`` until a full window of finite prices is
-    available. No look-ahead.
+    it by ``stddev_multiple`` sample standard deviations of the same window.
+    For a window of ``n`` closes, ``middle = sum(x) / n`` and
+    ``sample_std = sqrt(sum((x - middle)**2) / (n - 1))``; upper/lower are
+    ``middle +/- stddev_multiple * sample_std``. All three are ``None`` until
+    a full window of finite prices is available. No look-ahead.
     """
-    if period < 1:
-        raise ValueError(f"period must be >= 1, got {period!r}")
+    if period < 2:
+        raise ValueError(f"period must be >= 2 for sample deviation, got {period!r}")
     if stddev_multiple < 0:
         raise ValueError("stddev_multiple must be >= 0")
     middle = sma(prices, period)
@@ -223,7 +229,7 @@ def bollinger_bands(
         if len(values) != period or not all(math.isfinite(v) for v in values):
             continue
         mean = middle[i]
-        variance = sum((v - mean) ** 2 for v in values) / period
+        variance = sum((v - mean) ** 2 for v in values) / (period - 1)
         offset = stddev_multiple * math.sqrt(variance)
         upper[i] = mean + offset
         lower[i] = mean - offset

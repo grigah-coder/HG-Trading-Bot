@@ -88,6 +88,7 @@ class Signal:
             "timestamp": self.timestamp.isoformat(),
             "strategy_name": self.strategy_name,
             "strength": self.strength,
+            "confidence": self.strength,
             "metadata": dict(self.metadata),
             "exit_only": self.exit_only,
         }

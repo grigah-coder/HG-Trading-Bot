@@ -155,6 +155,30 @@ class TestSymbolNotAlreadyHeld:
 
 
 class TestPositionSize:
+    def test_signal_confidence_scales_risk_sized_quantity(self):
+        full, _ = rules.compute_position_size(
+            _signal(price=100.0), _account(), _settings(),
+        )
+        half, _ = rules.compute_position_size(
+            {**_signal(price=100.0), "confidence": 0.5},
+            _account(), _settings(),
+        )
+        assert half == pytest.approx(full * 0.5)
+
+    def test_risk_formula_equity_times_risk_over_stop_distance(self):
+        # size = (10000 * 0.01) / abs(100 - 98) = 100 / 2 = 50
+        qty, _ = rules.compute_position_size(
+            {**_signal(price=100.0), "stop_price": 98.0, "stop_loss_pct": 0.02},
+            _account(equity=10000.0),
+            _settings(
+                max_portfolio_risk_pct=0.01,
+                position_size_pct=1.0,
+                max_shares_per_trade=1000,
+                daily_loss_limit_enabled=False,
+            ),
+        )
+        assert qty == pytest.approx(50.0)
+
     def test_sizes_by_pct_of_equity(self):
         # equity 10000 * 0.03 = 300 notional / price 100 = 3 shares
         qty, reason = rules.compute_position_size(
@@ -177,20 +201,99 @@ class TestPositionSize:
         )
         assert qty == pytest.approx(2.0)
 
-    def test_no_price_returns_none(self):
+    def test_no_price_returns_zero(self):
         qty, reason = rules.compute_position_size(
             {"symbol": "AAPL", "side": "buy", "quantity": 10}, _account(),
             _settings(),
         )
-        assert qty is None
+        assert qty == 0.0
         assert "price" in reason
 
-    def test_no_equity_returns_none(self):
+    def test_no_equity_returns_zero(self):
         qty, reason = rules.compute_position_size(
             _signal(price=100.0), _account(equity=0.0, cash=0.0),
             _settings(),
         )
-        assert qty is None
+        assert qty == 0.0
+
+    def test_tiny_equity_returns_zero_below_min_lot(self):
+        from trading_bot.instrument import InstrumentSpec
+
+        spec = InstrumentSpec(
+            symbol="BTCUSDT", value_per_lot=1.0, volume_min=0.001,
+            volume_step=0.001, volume_max=100.0, digits=2,
+        )
+        # $10 equity * 0.5% = $0.05 risk; stop distance $60 → size ≈ 0.00083
+        # rounds below the 0.001 minimum lot.
+        qty, reason = rules.compute_position_size(
+            _signal(price=100.0, stop_pct=0.6),
+            _account(equity=10.0, cash=10.0),
+            _settings(
+                max_portfolio_risk_pct=0.005,
+                position_size_pct=1.0,
+                daily_loss_limit_enabled=False,
+            ),
+            spec,
+        )
+        assert qty == 0.0
+        assert "smallest tradable" in reason
+
+    def test_exact_min_notional_boundary(self):
+        from trading_bot.instrument import InstrumentSpec
+
+        spec = InstrumentSpec(
+            symbol="BTCUSDT", value_per_lot=1.0, volume_min=0.01,
+            volume_step=0.01, volume_max=100.0, digits=2,
+        )
+        # Risk budget exactly covers min lot: equity * risk / stop = 0.01
+        # stop_distance = 1.0 at price 100 → need equity * risk = 0.01
+        # equity=100, risk=0.0001 → budget 0.01 → size 0.01
+        qty, reason = rules.compute_position_size(
+            {**_signal(price=100.0), "stop_price": 99.0, "stop_loss_pct": 0.01},
+            _account(equity=100.0, cash=100.0),
+            _settings(
+                max_portfolio_risk_pct=0.0001,
+                position_size_pct=1.0,
+                max_shares_per_trade=1000,
+                daily_loss_limit_enabled=False,
+            ),
+            spec,
+        )
+        assert qty == pytest.approx(0.01)
+        assert "sized to" in reason
+
+    def test_stop_equals_entry_returns_zero(self):
+        qty, reason = rules.compute_position_size(
+            {**_signal(price=100.0), "stop_price": 100.0, "stop_loss_pct": 0.0},
+            _account(),
+            _settings(),
+        )
+        assert qty == 0.0
+        assert "stop distance" in reason
+
+    def test_rounds_down_at_lot_step_boundary(self):
+        from trading_bot.instrument import InstrumentSpec
+
+        spec = InstrumentSpec(
+            symbol="XAUUSD", value_per_lot=1.0, volume_min=0.01,
+            volume_step=0.01, volume_max=100.0, digits=2,
+        )
+        # by_risk = (10000 * 0.01) / 2 = 50; with step 0.01 stays 50.
+        # Use a risk budget that lands between steps: (10000*0.005)/3 ≈ 16.666
+        # → rounds down to 16.66
+        qty, _ = rules.compute_position_size(
+            {**_signal(price=100.0), "stop_price": 97.0, "stop_loss_pct": 0.03},
+            _account(equity=10000.0),
+            _settings(
+                max_portfolio_risk_pct=0.005,
+                position_size_pct=1.0,
+                max_shares_per_trade=1000,
+                daily_loss_limit_enabled=False,
+            ),
+            spec,
+        )
+        assert qty == pytest.approx(16.66)
+        assert qty < 16.6666667
 
 
 class TestPortfolioRisk:
@@ -300,11 +403,10 @@ class TestRiskEngineHappyPath:
         )
         assert decision["approved"] is True
         assert decision["order"] is not None
-        # Risk-based sizing: budget is the lower of the per-trade limit
-        # (0.25% of $10k = $25) and the remaining daily budget
-        # (min($250, 0.25% of $10k) = $25): $25 / (100 * 1.2%) = 20.83
-        assert decision["qty"] == pytest.approx(20.8333, abs=0.01)
-        assert decision["planned_risk_usd"] == pytest.approx(25.0, abs=0.01)
+        # Risk-based sizing: both the per-trade and daily percentage budgets
+        # are 0.5% ($50), yielding $50 / (100 * 1.2%) = 41.67 shares.
+        assert decision["qty"] == pytest.approx(41.6667, abs=0.01)
+        assert decision["planned_risk_usd"] == pytest.approx(50.0, abs=0.01)
         assert decision["stop_price"] == pytest.approx(98.8)
         assert decision["limit_price"] == pytest.approx(104.0)
         assert all(r["passed"] for r in decision["rules"])
@@ -373,6 +475,27 @@ class TestCircuitBreaker:
         assert engine.is_halted() is False
         assert state.reset_called is True
 
+    def test_trip_exposes_halt_reason_and_reset_allows_entries(self):
+        engine = RiskEngine(_settings())
+        engine.trip_circuit_breaker("data feed stale")
+        assert engine.is_halted() is True
+        assert engine.halt_reason == "data feed stale"
+        rejected = engine.assess(
+            _signal(price=100.0, stop_pct=0.012, take_pct=0.04),
+            _account(),
+            [],
+        )
+        assert rejected["approved"] is False
+        engine.reset_circuit_breaker()
+        assert engine.is_halted() is False
+        assert engine.halt_reason == ""
+        allowed = engine.assess(
+            _signal(price=100.0, stop_pct=0.012, take_pct=0.04),
+            _account(),
+            [],
+        )
+        assert allowed["approved"] is True
+
     def test_daily_loss_trips_breaker(self):
         state = _FakeState()
         engine = RiskEngine(
@@ -388,6 +511,26 @@ class TestCircuitBreaker:
         engine.reset_daily()
         # fresh engine state; record_loss added 50 but reset cleared it
         assert engine._daily_loss_usd == 0.0
+
+    def test_reset_daily_state_clears_profit_target_block(self):
+        engine = RiskEngine(_settings(
+            daily_profit_target_enabled=True, daily_profit_target_usd=50.0,
+        ))
+        engine.record_trade_result(60.0, ref="t1")
+        blocked = engine.assess(
+            _signal(price=100.0, stop_pct=0.012, take_pct=0.04),
+            _account(),
+            [],
+        )
+        assert blocked["approved"] is False
+        assert "profit target" in blocked["rejection_reason"]
+        engine.reset_daily_state()
+        resumed = engine.assess(
+            _signal(price=100.0, stop_pct=0.012, take_pct=0.04),
+            _account(),
+            [],
+        )
+        assert resumed["approved"] is True
 
 
 class TestRiskStatePersistence:
@@ -492,36 +635,36 @@ class TestDailyBudgetCompatibility:
         assert settings.max_portfolio_risk_pct <= settings.daily_loss_limit_pct
 
     def test_sizing_capped_by_daily_limit(self):
-        # $100k equity: per-trade 0.25% = $250 and daily limit min($250,
-        # 0.25% of equity) = $250. One lot risks 3650*1.2%*100 = $4,380,
-        # so the size is floored to 0.05 lots ($219 planned risk).
+        # $100k equity: per-trade 0.5% = $500 and daily limit min($500,
+        # 0.5% of equity) = $500. One lot risks $4,380, so the size is
+        # floored to 0.11 lots ($481.80 planned risk).
         spec = _gold_spec()
         engine = RiskEngine(_settings(), instruments=lambda symbol: spec)
         decision = engine.assess(_gold_signal(), _gold_account(), [])
         assert decision["approved"] is True
-        assert decision["qty"] == pytest.approx(0.05)
-        assert decision["planned_risk_usd"] <= 250.0
-        assert decision["daily_limit_usd"] == pytest.approx(250.0)
+        assert decision["qty"] == pytest.approx(0.11)
+        assert decision["planned_risk_usd"] <= 500.0
+        assert decision["daily_limit_usd"] == pytest.approx(500.0)
 
     def test_trade_breaching_remaining_daily_budget_is_rejected(self):
-        # $240 of today's $250 budget already lost: the smallest lot risks
+        # $460 of today's $500 budget already lost: the smallest lot risks
         # $43.80 at the stop, which no longer fits, so the trade is refused.
         spec = _gold_spec()
         engine = RiskEngine(_settings(), instruments=lambda symbol: spec)
-        engine.record_loss(240.0)
+        engine.record_loss(460.0)
         assert engine.is_halted() is False  # under the limit, just nearly
         decision = engine.assess(_gold_signal(), _gold_account(), [])
         assert decision["approved"] is False
         assert "daily" in decision["rejection_reason"]
 
     def test_aggregate_open_risk_is_reserved(self):
-        # An open position already risks $219 of the $250 daily budget; a
+        # An open position already risks $481.80 of the $500 daily budget; a
         # second trade's minimum-lot risk ($43.80) no longer fits.
         spec = _gold_spec()
         settings = _settings(max_concurrent_positions=5)
         engine = RiskEngine(settings, instruments=lambda symbol: spec)
         open_position = {
-            "symbol": "OTHER", "qty": 0.05, "side": "long",
+            "symbol": "OTHER", "qty": 0.11, "side": "long",
             "avg_entry_price": 3650.0, "sl": 3650.0 * 0.988,
         }
         decision = engine.assess(
@@ -548,7 +691,7 @@ class TestDailyBudgetCompatibility:
         spec = _gold_spec()
         ok, reason, _ = rules.check_portfolio_risk(
             _gold_signal(), _gold_account(), 0.02, _settings(), spec,
-            open_risk_usd=200.0, daily_loss_usd=0.0,
+            open_risk_usd=450.0, daily_loss_usd=0.0,
         )
         # 0.02 lots risks $87.60 but only $50 of the daily budget remains.
         assert ok is False

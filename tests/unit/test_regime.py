@@ -70,7 +70,10 @@ def test_strategy_regime_filter_blocks_entries_but_emits_exit_only_signal():
         regime_lookback=50,
         regime_max_atr_pct=0.0001,
     )
-    strategy = MeanReversionStrategy(settings=settings)
+    strategy = MeanReversionStrategy(
+        settings=settings, rsi_period=14, rsi_oversold=30.0,
+        rsi_overbought=70.0, bb_period=20, bb_stddev=2.0, atr_period=14,
+    )
     signals = strategy.generate_signals({"BTCUSDT": _bars(closes)})
     assert len(signals) == 1
     assert signals[0]["side"] == "buy"

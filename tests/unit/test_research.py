@@ -208,7 +208,9 @@ def test_parser_mr_defaults():
     args = research._parse_args(["--data", "data/x.csv"])
     assert args.mr_rsi_period == 14
     assert args.mr_bb_period == 20
-    assert args.mr_bb_stddev == 2.0
+    assert args.mr_rsi_oversold == 40.0
+    assert args.mr_rsi_overbought == 60.0
+    assert args.mr_bb_stddev == 1.5
     assert args.disable_regime_filter is False
 
 

@@ -41,6 +41,7 @@ from trading_bot.order.lifecycle import OPEN_STATES
 from trading_bot.scheduler import Scheduler
 from trading_bot.state import AppState
 from trading_bot.supervisor.trade_supervisor import ExitAction, TradeSupervisor
+from trading_bot.suppression import SuppressionReason
 
 logger = get_logger(__name__)
 
@@ -248,6 +249,8 @@ class TradingEngine:
         self._heartbeat_last_mono = time.monotonic()
         self._last_evaluation_at: Optional[datetime] = None
         self._last_signal_result = "not evaluated yet"
+        self._last_suppression: Optional[Dict[str, str]] = None
+        self._committee_suppression_reasons: Dict[str, tuple[SuppressionReason, str]] = {}
         self._last_order_attempt = "none"
         self._last_bar_times: Dict[str, str] = {}
         # Latest validated bars, published for a read-only dashboard chart.
@@ -358,6 +361,10 @@ class TradingEngine:
         try:
             if not self.state.is_running():
                 summary["errors"].append("application not running")
+                for symbol in self.settings.watchlist:
+                    self._record_entry_suppression(
+                        SuppressionReason.OTHER, symbol, "application not running",
+                    )
                 return self._finish(summary)
 
             ensure_connected = getattr(
@@ -366,6 +373,11 @@ class TradingEngine:
             if callable(ensure_connected) and not ensure_connected():
                 summary["errors"].append("broker not connected")
                 self.state.set_data_stale(True)
+                for symbol in self.settings.watchlist:
+                    self._record_entry_suppression(
+                        SuppressionReason.BROKER_UNREACHABLE, symbol,
+                        "broker connection check failed",
+                    )
                 return self._finish(summary)
 
             # 1. Market data, then losses realized since the last pass (a
@@ -377,6 +389,11 @@ class TradingEngine:
             halted = self._check_halt(summary)
             if bars is None:
                 self._last_signal_result = "not evaluated (no market data)"
+                for symbol in self.settings.watchlist:
+                    self._record_entry_suppression(
+                        SuppressionReason.STALE_DATA, symbol,
+                        "market data unavailable",
+                    )
                 # A broker mark may still allow the supervisor to reduce an
                 # existing position; missing chart data must not block exits.
                 self._run_supervisor(summary, {})
@@ -404,6 +421,15 @@ class TradingEngine:
                 )
             elif self._last_signal_result != "strategy error":
                 self._last_signal_result = "HOLD (no signal)"
+            signal_symbols = {
+                str(signal.get("symbol", "")).upper() for signal in signals
+            }
+            for symbol in bars:
+                if str(symbol).upper() not in signal_symbols:
+                    self._record_entry_suppression(
+                        SuppressionReason.NO_SIGNAL, symbol,
+                        "strategy produced no entry signal",
+                    )
             logger.info(
                 "Strategy evaluated: %d signal(s) [%s]",
                 len(signals), self._last_signal_result,
@@ -430,6 +456,7 @@ class TradingEngine:
             #     still approves every order below. CLOSE can synthesize an
             #     exit for a held position even without a strategy signal.
             if self.committee is not None:
+                self._committee_suppression_reasons = {}
                 signals = self._apply_committee_gate(
                     signals, bars, positions, account, summary,
                 )
@@ -463,6 +490,7 @@ class TradingEngine:
             for signal in signals:
                 side = str(signal.get("side", "buy")).strip().lower()
                 symbol_u = str(signal.get("symbol", "")).upper()
+                prior_suppression: Optional[tuple[SuppressionReason, str]] = None
                 held = [
                     pp for pp in positions
                     if str(pp.get("symbol", "")).upper() == symbol_u
@@ -490,11 +518,15 @@ class TradingEngine:
                             symbol_u, side, sentiment_reason,
                         )
                     if not held:
+                        self._record_entry_suppression(
+                            SuppressionReason.OTHER, symbol_u, sentiment_reason,
+                        )
                         self._discard_pending_exit(symbol_u, side)
                         continue
                     # Only the new side is refused: the opposite position
                     # this signal closes must still be closed.
                     signal = {**signal, "exit_only": True}
+                    prior_suppression = (SuppressionReason.OTHER, sentiment_reason)
                 # Opposite position: close it first (exits always allowed),
                 # then flip into the signal direction when entries are.
                 if side == "sell" and held_long:
@@ -506,11 +538,30 @@ class TradingEngine:
                         summary, position_side="long",
                     )
                     if not closed_ok or not allow_short or not entries_allowed:
+                        if not entries_allowed:
+                            reason, detail = self._global_suppression_reason(
+                                entry_suppression_reasons,
+                            )
+                            self._record_entry_suppression(reason, symbol_u, detail)
+                        elif not closed_ok:
+                            self._record_entry_suppression(
+                                SuppressionReason.OTHER, symbol_u,
+                                "could not close existing long before opening short",
+                            )
+                        elif not allow_short:
+                            self._record_entry_suppression(
+                                SuppressionReason.OTHER, symbol_u,
+                                "short entries are disabled after closing long",
+                            )
                         continue
                     refreshed_account = self._account_after_close(
                         account, held, "sell", summary,
                     )
                     if refreshed_account is None:
+                        self._record_entry_suppression(
+                            SuppressionReason.BROKER_UNREACHABLE, symbol_u,
+                            "account unavailable after closing long",
+                        )
                         continue
                     account = refreshed_account
                     # fall through: open the short in the same pass
@@ -523,11 +574,25 @@ class TradingEngine:
                         summary, position_side="short",
                     )
                     if not closed_ok or not entries_allowed:
+                        if not entries_allowed:
+                            reason, detail = self._global_suppression_reason(
+                                entry_suppression_reasons,
+                            )
+                            self._record_entry_suppression(reason, symbol_u, detail)
+                        elif not closed_ok:
+                            self._record_entry_suppression(
+                                SuppressionReason.OTHER, symbol_u,
+                                "could not close existing short before opening long",
+                            )
                         continue
                     refreshed_account = self._account_after_close(
                         account, held, "buy", summary,
                     )
                     if refreshed_account is None:
+                        self._record_entry_suppression(
+                            SuppressionReason.BROKER_UNREACHABLE, symbol_u,
+                            "account unavailable after closing short",
+                        )
                         continue
                     account = refreshed_account
                     # fall through: open the long in the same pass
@@ -539,6 +604,10 @@ class TradingEngine:
                 elif side == "sell" and not allow_short:
                     self._discard_pending_exit(symbol_u, "sell")
                     summary["ignored_sells"] += 1
+                    self._record_entry_suppression(
+                        SuppressionReason.OTHER, symbol_u,
+                        "short entries are disabled",
+                    )
                     logger.info(
                         "Ignoring sell signal for %s (shorts disabled, flat)",
                         symbol_u,
@@ -546,6 +615,22 @@ class TradingEngine:
                     continue
                 self._discard_pending_exit(symbol_u, side)
                 if signal.get("exit_only"):
+                    committee_reason = self._committee_suppression_reasons.get(
+                        symbol_u,
+                    )
+                    if prior_suppression is not None:
+                        self._record_entry_suppression(
+                            prior_suppression[0], symbol_u, prior_suppression[1],
+                        )
+                    elif committee_reason is not None:
+                        self._record_entry_suppression(
+                            committee_reason[0], symbol_u, committee_reason[1],
+                        )
+                    else:
+                        self._record_entry_suppression(
+                            SuppressionReason.OTHER, symbol_u,
+                            self._exit_only_detail(signal),
+                        )
                     logger.info(
                         "No %s entry for %s: this signal may only close a position",
                         side, symbol_u,
@@ -553,6 +638,10 @@ class TradingEngine:
                     continue
                 if not entries_allowed:
                     summary["entries_blocked"] += 1
+                    reason, detail = self._global_suppression_reason(
+                        entry_suppression_reasons,
+                    )
+                    self._record_entry_suppression(reason, symbol_u, detail)
                     logger.debug(
                         "Blocked new entry for %s outside the entry window",
                         signal.get("symbol"),
@@ -561,6 +650,10 @@ class TradingEngine:
                 filter_reason = self._entry_filter_reason(symbol_u)
                 if filter_reason is not None:
                     summary["entries_blocked"] += 1
+                    self._record_entry_suppression(
+                        self._entry_filter_suppression_reason(filter_reason),
+                        symbol_u, filter_reason,
+                    )
                     logger.info(
                         "Entry for %s %s blocked: %s", side, symbol_u, filter_reason,
                     )
@@ -574,10 +667,17 @@ class TradingEngine:
                 except RiskDataUnavailableError as exc:
                     summary["errors"].append(f"risk data unavailable: {exc}")
                     self.state.set_data_stale(True)
+                    self._record_entry_suppression(
+                        SuppressionReason.BROKER_UNREACHABLE, symbol_u, str(exc),
+                    )
                     break  # fail closed — stop processing signals
                 except Exception as exc:  # noqa: BLE001
                     summary["errors"].append(f"risk assessment error: {exc}")
                     logger.error("Risk assessment failed: %s", exc, exc_info=True)
+                    self._record_entry_suppression(
+                        SuppressionReason.OTHER, symbol_u,
+                        f"risk assessment error: {exc}",
+                    )
                     continue
                 if decision.get("approved"):
                     approved.append((signal, decision))
@@ -597,6 +697,9 @@ class TradingEngine:
                         decision.get("rejection_reason")
                         or decision.get("reason")
                         or "rejected"
+                    )
+                    self._record_entry_suppression(
+                        self._risk_suppression_reason(decision), symbol_u, reason,
                     )
                     logger.info(
                         "Risk rejected %s %s: %s", side, signal.get("symbol"), reason,
@@ -646,6 +749,10 @@ class TradingEngine:
                     summary["errors"].append(f"order submission failed: {exc}")
                     logger.error("Order submission failed: %s", exc, exc_info=True)
                     retcode = _retcode_of(exc)
+                    self._record_entry_suppression(
+                        SuppressionReason.BROKER_UNREACHABLE,
+                        str(order.get("symbol") or ""), str(exc),
+                    )
                     self._last_order_attempt = (
                         f"{str(order.get('side') or '').upper()} "
                         f"{order.get('symbol')} FAILED"
@@ -676,6 +783,11 @@ class TradingEngine:
                         except Exception:  # noqa: BLE001
                             failure_text = ""
                     retcode = _retcode_of(failure_text)
+                    self._record_entry_suppression(
+                        SuppressionReason.BROKER_UNREACHABLE,
+                        str(order.get("symbol") or ""),
+                        failure_text or "broker rejected order submission",
+                    )
                     self._last_order_attempt = (
                         f"{str(order.get('side') or '').upper()} "
                         f"{order.get('symbol')} FAILED"
@@ -803,6 +915,10 @@ class TradingEngine:
                 if not symbol_bars or not self.data_provider.is_data_fresh(symbol):
                     summary["errors"].append(f"stale/missing data for {symbol}")
                     data_stale = True
+                    self._record_entry_suppression(
+                        SuppressionReason.STALE_DATA, symbol,
+                        "stale or missing market bars",
+                    )
                     logger.warning(
                         "Market data %s %s: stale/missing (%d bars)",
                         symbol, self.settings.indicator_timeframe,
@@ -820,6 +936,10 @@ class TradingEngine:
             except Exception as exc:  # noqa: BLE001
                 summary["errors"].append(f"data error for {symbol}: {exc}")
                 data_stale = True
+                self._record_entry_suppression(
+                    SuppressionReason.STALE_DATA, symbol,
+                    f"market data fetch failed: {exc}",
+                )
         # Stale only when at least one symbol failed this pass.
         self.state.set_data_stale(data_stale)
         self._last_data_fresh = not data_stale and bool(bars)
@@ -880,13 +1000,16 @@ class TradingEngine:
             )
         )
         decisions: Dict[str, Optional[Any]] = {}
-        def decide_for(symbol: str) -> Optional[Any]:
+        def decide_for(
+            symbol: str, strategy_confidence: Optional[float] = None,
+        ) -> Optional[Any]:
             symbol = symbol.upper()
             if symbol not in decisions:
                 sym_positions = held_by_symbol.get(symbol, [])
                 try:
                     decisions[symbol] = committee.decide(
                         symbol, bars.get(symbol, []), sym_positions, account,
+                        strategy_confidence=strategy_confidence,
                     )
                     # Phase C: log the committee decision to Supabase.
                     publisher = getattr(self, "state_publisher", None)
@@ -911,7 +1034,13 @@ class TradingEngine:
             if not symbol:
                 rewritten.append(signal)
                 continue
-            decision = decide_for(symbol)
+            try:
+                strategy_confidence = float(
+                    signal.get("confidence", signal.get("strength", 1.0))
+                )
+            except (TypeError, ValueError):
+                strategy_confidence = 0.0
+            decision = decide_for(symbol, strategy_confidence)
             action = getattr(decision, "action", None)
             valid = action in {DecisionAction.EXECUTE, DecisionAction.HOLD, DecisionAction.CLOSE}
             if action == DecisionAction.EXECUTE:
@@ -926,6 +1055,10 @@ class TradingEngine:
                     continue
                 if not signal.get("exit_only"):
                     summary["entries_blocked"] += 1
+                    self._committee_suppression_reasons[symbol] = (
+                        self._committee_reason(decision, "committee unavailable or invalid"),
+                        str(getattr(decision, "rationale", "") or "committee unavailable or invalid"),
+                    )
                 logger.warning("Committee unavailable or invalid for %s; entries suppressed", symbol)
                 rewritten.append({**signal, "exit_only": True})
                 continue
@@ -939,6 +1072,11 @@ class TradingEngine:
                                       "exit_only": True})
                 else:
                     summary["ignored_sells"] += 1
+                    if gate_entries and not signal.get("exit_only"):
+                        self._committee_suppression_reasons[symbol] = (
+                            SuppressionReason.OTHER,
+                            "committee chose CLOSE but no position is open",
+                        )
                     logger.info(
                         "Committee CLOSE for %s ignored: no open position", symbol
                     )
@@ -950,6 +1088,10 @@ class TradingEngine:
                 # through the independent risk and portfolio checks below.
                 if gate_entries and not signal.get("exit_only"):
                     summary["entries_blocked"] += 1
+                    self._committee_suppression_reasons[symbol] = (
+                        self._committee_reason(decision, "committee HOLD"),
+                        str(getattr(decision, "rationale", "") or "committee HOLD"),
+                    )
                     logger.info(
                         "Committee HOLD suppressed entry for %s %s",
                         symbol, str(signal.get("side", "buy")).upper(),
@@ -977,7 +1119,13 @@ class TradingEngine:
                     )
                     rewritten.append(signal)
                 else:
-                    rewritten.append(signal)
+                    committee_score = float(getattr(decision, "confidence", 1.0))
+                    combined_score = max(0.0, min(1.0, committee_score))
+                    rewritten.append({
+                        **signal,
+                        "confidence": combined_score,
+                        "strength": combined_score,
+                    })
 
         # CLOSE can fire without a strategy signal: synthesize an exit for any
         # held position the committee wants closed this pass.
@@ -1411,6 +1559,7 @@ class TradingEngine:
                 if self._last_evaluation_at else "unknown"
             ),
             "last_signal": self._last_signal_result,
+            "last_suppression": self._last_suppression,
             "open_positions": self._last_open_positions,
             "last_order_attempt": self._last_order_attempt,
             "iteration": self._iteration,
@@ -1534,6 +1683,114 @@ class TradingEngine:
         if side == "sell" and score >= threshold:
             return f"NEWS SENTIMENT bullish ({score:+.2f})"
         return None
+
+    def _record_entry_suppression(
+        self, reason: SuppressionReason, symbol: str, detail: str,
+    ) -> None:
+        """Emit and retain one stable diagnostic for a suppressed entry."""
+        payload = {
+            "reason": reason.value,
+            "symbol": str(symbol or "").upper(),
+            "detail": " ".join(str(detail or "").splitlines()),
+            "ts": datetime.now(timezone.utc).isoformat(),
+        }
+        self._last_suppression = payload
+        recorder = getattr(self.state, "record_suppression", None)
+        if callable(recorder):
+            recorder(payload)
+        logger.info(
+            "ENTRY_SUPPRESSED reason=%s symbol=%s detail=%s",
+            payload["reason"], payload["symbol"], payload["detail"],
+        )
+
+    @staticmethod
+    def _entry_filter_suppression_reason(detail: str) -> SuppressionReason:
+        normalized = str(detail or "").lower()
+        if "news" in normalized or "event" in normalized:
+            return SuppressionReason.NEWS_BLACKOUT
+        if "spread" in normalized:
+            return SuppressionReason.SPREAD_TOO_WIDE
+        return SuppressionReason.OTHER
+
+    @staticmethod
+    def _global_suppression_reason(
+        reasons: List[str],
+    ) -> tuple[SuppressionReason, str]:
+        detail = "; ".join(reasons)
+        normalized = detail.lower()
+        if "risk halted:" in normalized:
+            return SuppressionReason.RISK_HALTED, detail
+        if "broker positions unavailable" in normalized:
+            return SuppressionReason.BROKER_UNREACHABLE, detail
+        if "market/session entry gate closed" in normalized:
+            return SuppressionReason.SESSION_CLOSED, detail
+        if "realized loss history unavailable" in normalized:
+            return SuppressionReason.BROKER_UNREACHABLE, detail
+        return SuppressionReason.OTHER, detail
+
+    @staticmethod
+    def _risk_suppression_reason(
+        decision: Dict[str, Any],
+    ) -> SuppressionReason:
+        reason = str(
+            decision.get("rejection_reason") or decision.get("reason") or ""
+        ).lower()
+        rule_names = {
+            str(rule.get("name", "")).lower()
+            for rule in decision.get("rules", [])
+            if isinstance(rule, dict)
+        }
+        if "circuit_breaker" in rule_names or reason.startswith("halted:"):
+            return SuppressionReason.RISK_HALTED
+        if "daily_loss_limit" in rule_names or "daily loss limit" in reason:
+            return SuppressionReason.DAILY_LOSS_LIMIT
+        if "daily_performance" in rule_names:
+            if "profit target" in reason:
+                return SuppressionReason.DAILY_PROFIT_TARGET
+            if "max trades per day" in reason:
+                return SuppressionReason.MAX_TRADES_PER_DAY
+            if "cooldown" in reason or "consecutive-loss" in reason:
+                return SuppressionReason.COOLDOWN
+        if "symbol_not_held" in rule_names or "already holding position" in reason:
+            return SuppressionReason.SYMBOL_ALREADY_HELD
+        if "position_size" in rule_names:
+            if "daily" in reason and "budget" in reason:
+                return SuppressionReason.DAILY_LOSS_LIMIT
+            return SuppressionReason.MIN_SIZE
+        if (
+            "smallest tradable size" in reason
+            or "quantity is zero" in reason
+            or "computed quantity" in reason
+            or "stop distance is zero" in reason
+            or "no usable price" in reason
+            or "no usable equity" in reason
+        ):
+            return SuppressionReason.MIN_SIZE
+        return SuppressionReason.OTHER
+
+    @staticmethod
+    def _committee_reason(
+        decision: Optional[Any], fallback: str,
+    ) -> SuppressionReason:
+        rationale = str(getattr(decision, "rationale", "") or fallback).lower()
+        if "consensus requirement" in rationale or "consensus not met" in rationale:
+            return SuppressionReason.COMMITTEE_CONSENSUS
+        if "confidence" in rationale or "no consensus" in rationale:
+            return SuppressionReason.COMMITTEE_LOW_CONFIDENCE
+        return SuppressionReason.OTHER
+
+    @staticmethod
+    def _exit_only_detail(signal: Dict[str, Any]) -> str:
+        metadata = signal.get("metadata") or {}
+        if not isinstance(metadata, dict):
+            return "signal is exit-only"
+        regime = metadata.get("regime")
+        if isinstance(regime, dict) and regime.get("state"):
+            return f"entry blocked by regime {regime['state']}"
+        quality = metadata.get("quality_score")
+        if quality is not None:
+            return f"entry marked exit-only by signal quality score {quality}"
+        return "signal is exit-only"
 
     def _new_entries_allowed(self) -> bool:
         """Return True when the session rules permit new entries.

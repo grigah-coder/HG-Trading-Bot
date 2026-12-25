@@ -296,19 +296,18 @@ class RiskEngine:
             signal, account, self.settings, instrument,
             open_risk_usd=open_risk, daily_loss_usd=daily_loss_now,
         )
-        if qty is None:
+        if qty is None or qty <= 0:
+            decision["qty"] = 0.0
             decision["reason"] = size_reason
             decision["rejection_reason"] = size_reason
             decision["rules"].append({"name": "position_size", "passed": False,
                                       "reason": size_reason})
+            logger.info(
+                "ENTRY_SUPPRESSED reason=MIN_SIZE symbol=%s detail=%s",
+                signal.get("symbol"), size_reason,
+            )
             return decision
         decision["qty"] = qty
-
-        ok, reason, detail = rules.check_position_size(
-            signal, account, self.settings, instrument,
-        )
-        self._record_rule(decision, str(detail["rule"]), ok, reason)
-        # check_position_size recomputes size; trust compute_position_size.
 
         # 6. Portfolio risk (per-trade risk vs equity and daily budget).
         ok, reason, detail = rules.check_portfolio_risk(
@@ -498,6 +497,22 @@ class RiskEngine:
             self._state_date = self._market_today()
             self._daily_perf.rollover()
             self._persist_locked()
+
+    def reset_daily_state(self) -> None:
+        """Public reset of day-scoped risk/performance state (CLI / API).
+
+        Clears today's realized daily loss, trade-count / profit-target
+        counters, consecutive-loss cooldown, and persists the empty day.
+        Does **not** clear a tripped circuit breaker — use
+        :meth:`reset_circuit_breaker` for that.
+        """
+        with self._lock:
+            self._daily_loss_usd = 0.0
+            self._loss_refs.clear()
+            self._state_date = self._market_today()
+            self._daily_perf.reset_daily_state()
+            self._persist_locked()
+        logger.info("Daily risk state reset via reset_daily_state()")
 
     def trip_circuit_breaker(self, reason: str) -> None:
         """Trip the circuit breaker, halting new entries."""

@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from trading_bot.logging_config import get_logger
 
@@ -29,7 +29,22 @@ class _StateRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 - http.server API
         path = self.path.split("?", 1)[0].rstrip("/") or "/"
-        payload, status = self._route(path)
+        payload, status = self._route_get(path)
+        self._write_json(payload, status)
+
+    def do_POST(self) -> None:  # noqa: N802 - http.server API
+        path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        # Drain body (unused; endpoints are action-only).
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > 0:
+            try:
+                self.rfile.read(length)
+            except Exception:  # noqa: BLE001
+                pass
+        payload, status = self._route_post(path)
+        self._write_json(payload, status)
+
+    def _write_json(self, payload: Dict[str, Any], status: int) -> None:
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -37,7 +52,7 @@ class _StateRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _route(self, path: str):
+    def _route_get(self, path: str) -> Tuple[Dict[str, Any], int]:
         engine = self.engine
         if engine is None:
             return {"error": "no engine attached"}, 503
@@ -50,9 +65,46 @@ class _StateRequestHandler(BaseHTTPRequestHandler):
             return positions, 200 if positions["positions"] is not None else 503
         return {"error": f"unknown path {path}"}, 404
 
+    def _route_post(self, path: str) -> Tuple[Dict[str, Any], int]:
+        engine = self.engine
+        if engine is None:
+            return {"error": "no engine attached"}, 503
+        risk = getattr(engine, "risk_engine", None)
+        if path == "/api/reset-circuit-breaker":
+            if risk is None or not callable(
+                getattr(risk, "reset_circuit_breaker", None)
+            ):
+                return {"error": "risk engine unavailable"}, 503
+            risk.reset_circuit_breaker()
+            return {
+                "ok": True,
+                "circuit_breaker": False,
+                "halt_reason": "",
+            }, 200
+        if path == "/api/reset-daily-state":
+            if risk is None or not callable(
+                getattr(risk, "reset_daily_state", None)
+            ):
+                return {"error": "risk engine unavailable"}, 503
+            risk.reset_daily_state()
+            return {"ok": True, "daily_state_reset": True}, 200
+        return {"error": f"unknown path {path}"}, 404
+
     @staticmethod
     def _health() -> Dict[str, Any]:
         return {"status": "ok"}
+
+    @staticmethod
+    def _halt_reason(engine: Any) -> str:
+        risk = getattr(engine, "risk_engine", None)
+        if risk is None:
+            return ""
+        try:
+            if callable(getattr(risk, "is_halted", None)) and not risk.is_halted():
+                return ""
+            return str(getattr(risk, "halt_reason", "") or "")
+        except Exception:  # noqa: BLE001
+            return ""
 
     @staticmethod
     def _state(engine: Any) -> Dict[str, Any]:
@@ -66,15 +118,29 @@ class _StateRequestHandler(BaseHTTPRequestHandler):
                 running = bool(state.is_running())
             except Exception:  # noqa: BLE001
                 running = False
+        risk = getattr(engine, "risk_engine", None)
+        halted = False
+        if risk is not None and callable(getattr(risk, "is_halted", None)):
+            try:
+                halted = bool(risk.is_halted())
+            except Exception:  # noqa: BLE001
+                halted = bool(getattr(state, "circuit_breaker_tripped", False))
+        else:
+            halted = bool(getattr(state, "circuit_breaker_tripped", False))
         return {
             "running": running,
             "mode": str(getattr(settings, "trading_mode", "") or ""),
             "broker": str(getattr(settings, "broker", "") or ""),
             "equity": getattr(state, "equity", 0.0),
-            "circuit_breaker": bool(getattr(state, "circuit_breaker_tripped", False)),
+            "circuit_breaker": halted,
+            "halt_reason": _StateRequestHandler._halt_reason(engine),
             "data_stale": bool(getattr(state, "data_stale", False)),
             "iteration": int(getattr(engine, "_iteration", 0) or 0),
             "last_signal": str(getattr(engine, "_last_signal_result", "") or ""),
+            "last_suppression": (
+                getattr(engine, "_last_suppression", None)
+                or getattr(state, "last_suppression", None)
+            ),
             "decision": (
                 {
                     "action": getattr(decision.action, "value", None),

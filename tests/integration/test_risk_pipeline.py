@@ -12,7 +12,9 @@ from typing import Any, Dict, List
 import pytest
 
 from trading_bot.config.settings import Settings
+from trading_bot.engine import TradingEngine
 from trading_bot.risk.engine import RiskEngine
+from trading_bot.state import AppState
 from trading_bot.strategy.signals import MeanReversionStrategy
 
 
@@ -70,3 +72,64 @@ def test_mean_reversion_bounce_signal_is_approved_with_fractional_pct_units():
     assert decision["order"]["limit_price"] == decision["limit_price"]
     assert decision["order"]["qty"] == pytest.approx(decision["qty"], rel=1e-3)
     assert decision["qty"] > 0
+
+
+def test_engine_executes_known_synthetic_mean_reversion_signal():
+    closes = [100.0] * 20 + [98.0, 96.0, 94.0, 92.0, 90.0, 93.0]
+    bars = [_bar(close, i) for i, close in enumerate(closes)]
+    settings = Settings(
+        watchlist=["BTCUSDT"], indicator_lookback=len(bars),
+        indicator_timeframe="5 minutes", regime_filter_enabled=False,
+        risk_state_file="", max_spread_pct=0.0,
+    )
+
+    class Data:
+        def get_historical_bars(self, symbol, limit, timeframe):
+            return bars
+
+        def is_data_fresh(self, symbol):
+            return True
+
+        def is_market_open(self):
+            return True
+
+    class Broker:
+        def get_account(self):
+            return _account()
+
+        def get_positions(self):
+            return []
+
+        def get_orders(self):
+            return []
+
+    class Orders:
+        def __init__(self):
+            self.submitted = []
+
+        def submit(self, order):
+            self.submitted.append(order)
+            return {"status": "accepted", "order_id": order["order_id"]}
+
+    state = AppState()
+    state.start("synthetic-signal-test")
+    orders = Orders()
+    engine = TradingEngine(
+        settings=settings,
+        state=state,
+        data_provider=Data(),
+        broker_adapter=Broker(),
+        risk_engine=RiskEngine(settings),
+        strategy=MeanReversionStrategy(
+            settings=settings, rsi_period=7, bb_period=20,
+            bb_stddev=2.0, atr_period=0,
+        ),
+        order_manager=orders,
+    )
+
+    summary = engine.run_iteration()
+
+    assert summary["signals"] == 1
+    assert summary["approved"] == 1
+    assert summary["orders"] == 1
+    assert orders.submitted[0]["side"] == "buy"

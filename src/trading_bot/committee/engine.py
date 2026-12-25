@@ -73,6 +73,7 @@ class Committee:
         bars: List[Dict[str, Any]],
         positions: Optional[List[Dict[str, Any]]] = None,
         account: Optional[Dict[str, Any]] = None,
+        strategy_confidence: Optional[float] = None,
     ) -> Decision:
         """Run the analysts and return the committee's decision."""
         held = _held_position(symbol, positions)
@@ -115,6 +116,9 @@ class Committee:
                     payload, min_confidence=self.min_confidence
                 )
                 decision.source = "gemini"
+                decision = self._combine_strategy_confidence(
+                    decision, strategy_confidence,
+                )
                 decision = self._apply_entry_constraints(decision, analyses)
                 self.last_decision = decision
                 logger.info(
@@ -123,12 +127,46 @@ class Committee:
                 )
                 return decision
 
-        decision = self._apply_entry_constraints(self._vote(analyses, held), analyses)
+        decision = self._combine_strategy_confidence(
+            self._vote(analyses, held), strategy_confidence,
+        )
+        decision = self._apply_entry_constraints(decision, analyses)
         self.last_decision = decision
         logger.info(
             "Committee (rule) %s %s conf=%.2f",
             symbol, decision.action.value, decision.confidence,
         )
+        return decision
+
+    def _combine_strategy_confidence(
+        self, decision: Decision, strategy_confidence: Optional[float],
+    ) -> Decision:
+        """Combine committee conviction with the strategy's setup score.
+
+        The entry score is the product of strategy and committee confidence;
+        either weak evidence therefore lowers the final decision confidence.
+        """
+        if strategy_confidence is None:
+            return decision
+        try:
+            strategy_score = float(strategy_confidence)
+        except (TypeError, ValueError):
+            strategy_score = 0.0
+        if not 0.0 <= strategy_score <= 1.0:
+            strategy_score = 0.0
+        decision.confidence = max(0.0, min(1.0, decision.confidence * strategy_score))
+        if (
+            decision.action == DecisionAction.EXECUTE
+            and decision.confidence < self.min_confidence
+        ):
+            return Decision(
+                DecisionAction.HOLD,
+                confidence=decision.confidence,
+                rationale=("combined strategy/committee confidence below minimum; "
+                           + decision.rationale),
+                source=decision.source,
+                raw=decision.raw,
+            )
         return decision
 
     def _apply_entry_constraints(
