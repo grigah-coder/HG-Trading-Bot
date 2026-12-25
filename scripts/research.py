@@ -56,7 +56,7 @@ from trading_bot.strategy.signals import (  # noqa: E402
 UTC = timezone.utc
 
 
-def load_bars_csv(path: str, symbol: str = "XAUUSDT") -> List[Dict[str, Any]]:
+def load_bars_csv(path: str, symbol: str = "BTCUSDT") -> List[Dict[str, Any]]:
     """Load OHLCV bars from a CSV with UTC ISO timestamps, oldest-first."""
     bars: List[Dict[str, Any]] = []
     with open(path, newline="", encoding="utf-8") as handle:
@@ -322,7 +322,7 @@ def _parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--data", required=True, help="Entry-timeframe CSV (UTC).")
     parser.add_argument("--htf-data", default="", help="Higher-timeframe CSV (closed bars).")
-    parser.add_argument("--symbol", default="XAUUSDT")
+    parser.add_argument("--symbol", default="BTCUSDT")
     parser.add_argument("--capital", type=float, default=10_000.0)
     parser.add_argument("--timeframe", default="1 hour")
     parser.add_argument("--fast", type=int, default=10)
