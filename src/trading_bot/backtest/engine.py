@@ -313,6 +313,7 @@ class BacktestEngine:
         risk_engine: Any,
         *,
         higher_timeframe_bars: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+        warmup_bars: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     ) -> BacktestResult:
         """Run the backtest.
 
@@ -356,6 +357,28 @@ class BacktestEngine:
         max_len = max(len(v) for v in symbol_bars.values())
         result.total_bars = max_len
         lookback = int(getattr(self.settings, "indicator_lookback", 0) or max_len)
+        # Warm-up data is context only. Keep bars strictly earlier than each
+        # symbol's first test bar to prevent look-ahead leakage.
+        symbol_warmup: Dict[str, List[Dict[str, Any]]] = {}
+        for symbol, raw_bars in (warmup_bars or {}).items():
+            key = str(symbol).upper()
+            test_series = symbol_bars.get(key) or []
+            first_test_time = (
+                parse_bar_time(test_series[0].get("timestamp"))
+                if test_series else None
+            )
+            if first_test_time is None:
+                continue
+            valid = []
+            for bar in raw_bars or []:
+                if not self._valid_bar(bar):
+                    continue
+                moment = parse_bar_time(bar.get("timestamp"))
+                if moment is not None and moment < first_test_time:
+                    valid.append(bar)
+            valid.sort(key=lambda b: str(b.get("timestamp", "")))
+            if valid:
+                symbol_warmup[key] = valid[-lookback:]
         max_concurrent = config.max_concurrent_positions
         if max_concurrent is None:
             max_concurrent = getattr(
@@ -440,7 +463,9 @@ class BacktestEngine:
             #    only; fills happen at the next bar's open).
             history: Dict[str, List[Dict[str, Any]]] = {}
             for symbol, sb in symbol_bars.items():
-                history[symbol] = sb[max(0, i + 1 - lookback):i + 1]
+                prefix = symbol_warmup.get(symbol, [])
+                combined = prefix + sb[:i + 1]
+                history[symbol] = combined[-lookback:]
                 if (
                     higher_timeframe_bars is not None
                     and strategy is not None
