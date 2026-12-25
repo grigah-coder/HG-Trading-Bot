@@ -26,6 +26,7 @@ from trading_bot.exceptions import RiskDataUnavailableError
 from trading_bot.instrument import UNIT_INSTRUMENT, InstrumentSpec
 from trading_bot.logging_config import get_logger
 from trading_bot.risk import rules
+from trading_bot.risk.daily import DailyPerformanceManager
 
 logger = get_logger(__name__)
 
@@ -77,6 +78,14 @@ class RiskEngine:
             getattr(settings, "risk_state_file", "") or ""
         )
         self._state_date = self._market_today()
+        # Daily performance management (profit target / trade count /
+        # consecutive-loss cooldown) shares the engine's clock, market-day
+        # definition and persistence file.
+        self._daily_perf = DailyPerformanceManager(
+            settings,
+            market_day_fn=self._market_day,
+            clock=self._clock,
+        )
         self._load_state()
 
     # ------------------------------------------------------------------
@@ -232,6 +241,23 @@ class RiskEngine:
             decision["rejection_reason"] = reason
             return decision
 
+        # 2b. Daily performance rules: profit target, trade count and
+        #     consecutive-loss cooldown. Entry-only restrictions owned by
+        #     the daily performance manager; exits are never blocked here.
+        block_reason = self._daily_perf.entries_block_reason(
+            self._now(), equity,
+        )
+        if block_reason is not None:
+            decision["reason"] = block_reason
+            decision["rejection_reason"] = block_reason
+            decision["rules"].append({
+                "name": "daily_performance", "passed": False,
+                "reason": block_reason,
+            })
+            logger.info("Entry blocked by daily performance rule: %s", block_reason)
+            return decision
+        self._record_rule(decision, "daily_performance", True, "within daily limits")
+
         # 3. Concurrent position cap.
         ok, reason, detail = rules.check_concurrent_positions(
             positions, self.settings,
@@ -364,6 +390,7 @@ class RiskEngine:
     def set_clock(self, clock: Optional[Callable[[], datetime]]) -> None:
         """Install a clock (used by the backtester for simulated time)."""
         self._clock = clock
+        self._daily_perf.set_clock(clock)
 
     def record_loss(
         self,
@@ -416,12 +443,60 @@ class RiskEngine:
             else:
                 self._persist_locked()
 
+    def record_trade_result(
+        self,
+        pnl: float,
+        *,
+        when: Optional[datetime] = None,
+        ref: Optional[str] = None,
+        equity: Optional[float] = None,
+    ) -> None:
+        """Record one realized trade result (profit **or** loss).
+
+        Negative results also flow through :meth:`record_loss` so the daily
+        loss limit and the circuit breaker behave exactly as before; all
+        results update the daily performance state (today's realized net
+        P&L and the consecutive-loss streak). ``ref`` deduplicates the
+        result across restarts. Results from an earlier market day do not
+        use up today's budgets.
+        """
+        try:
+            value = float(pnl)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise RiskDataUnavailableError("invalid realized trade result") from exc
+        if not math.isfinite(value):
+            raise RiskDataUnavailableError("invalid realized trade result")
+        if value < 0:
+            self.record_loss(-value, when=when, ref=ref, equity=equity)
+        with self._lock:
+            try:
+                self._daily_perf.record_result(value, when=when, ref=ref)
+            except ValueError as exc:
+                raise RiskDataUnavailableError(str(exc)) from exc
+            self._persist_locked()
+
+    def note_entry(
+        self,
+        *,
+        when: Optional[datetime] = None,
+        ref: Optional[str] = None,
+    ) -> None:
+        """Count one confirmed new position toward today's trade cap.
+
+        Callers pass a ``ref`` (the broker order id) so a retried or
+        re-reported submission is never counted twice.
+        """
+        with self._lock:
+            self._daily_perf.note_entry(when, ref=ref)
+            self._persist_locked()
+
     def reset_daily(self) -> None:
         """Reset the in-session daily loss tracker (call at session start)."""
         with self._lock:
             self._daily_loss_usd = 0.0
             self._loss_refs.clear()
             self._state_date = self._market_today()
+            self._daily_perf.rollover()
             self._persist_locked()
 
     def trip_circuit_breaker(self, reason: str) -> None:
@@ -490,6 +565,7 @@ class RiskEngine:
         self._halted = bool(payload.get("halted"))
         self._halt_reason = str(payload.get("reason") or "")
         self._state_date = str(payload.get("date") or today)
+        self._daily_perf.load_state(payload.get("daily_performance"))
 
         if self._state_date != today:
             # New trading day: yesterday's loss budget and its halt expire.
@@ -514,12 +590,13 @@ class RiskEngine:
         if not self._state_path:
             return
         payload = {
-            "version": 1,
+            "version": 2,
             "date": self._state_date,
             "daily_loss_usd": round(self._daily_loss_usd, 6),
             "loss_refs": sorted(self._loss_refs),
             "halted": self._halted,
             "reason": self._halt_reason,
+            "daily_performance": self._daily_perf.snapshot_state(),
             "updated_at": self._now().isoformat(),
         }
         directory = os.path.dirname(os.path.abspath(self._state_path)) or "."
@@ -552,6 +629,7 @@ class RiskEngine:
             self._daily_loss_usd = 0.0
             self._loss_refs.clear()
             self._state_date = today
+            self._daily_perf.rollover()
             if self._halted and _is_daily_loss_reason(self._halt_reason):
                 self._halt(False, "")
             else:
