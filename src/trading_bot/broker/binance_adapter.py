@@ -447,6 +447,95 @@ class BinanceBrokerAdapter:
                 all_protected = self._emergency_close_position(position) and all_protected
         return all_protected
 
+    def update_stop_loss(self, symbol: str, stop_price: float) -> bool:
+        """Tighten an exchange stop without creating an unprotected interval.
+
+        The replacement reduce-only stop is placed first. The previous stop is
+        cancelled only after Binance acknowledges the replacement. Loosening
+        a stop is ignored; a stop already through the mark price triggers an
+        emergency close instead of submitting an immediately-triggering order.
+        """
+        symbol = str(symbol or "").upper()
+        try:
+            requested = float(stop_price)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not symbol or not math.isfinite(requested) or requested <= 0:
+            return False
+        positions = self.get_positions()
+        if positions is None:
+            return False
+        position = next(
+            (p for p in positions if str(p.get("symbol") or "").upper() == symbol),
+            None,
+        )
+        if position is None:
+            return True
+        try:
+            orders = self._open_algo_orders()
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Cannot update %s stop: algo-order snapshot failed: %s", symbol, exc)
+            return False
+        active = self._bot_algo_orders(symbol, orders)
+        stops = [o for o in active if self._algo_type(o) == "STOP_MARKET"]
+        targets = [o for o in active if self._algo_type(o) == "TAKE_PROFIT_MARKET"]
+        if len(stops) != 1 or len(targets) != 1:
+            return False
+        current = stops[0]
+        side = str(position.get("side") or "").lower()
+        mark = float(position.get("mark_price") or 0)
+        qty = float(position.get("qty") or 0)
+        old_trigger = float(current.get("triggerPrice") or 0)
+        if mark <= 0 or qty <= 0 or old_trigger <= 0:
+            return False
+        if side == "long":
+            if requested <= old_trigger:
+                return True  # never loosen a long stop
+            if requested >= mark:
+                return self._emergency_close_position(position)
+            close_side = "SELL"
+        elif side == "short":
+            if requested >= old_trigger:
+                return True  # never loosen a short stop
+            if requested <= mark:
+                return self._emergency_close_position(position)
+            close_side = "BUY"
+        else:
+            return False
+        client = self._get_client()
+        try:
+            amount = client.amount_to_precision(symbol, qty)
+            trigger = client.price_to_precision(symbol, requested)
+            replacement = self._private_algo_request(
+                "algoOrder", "POST",
+                {
+                    "algoType": "CONDITIONAL",
+                    "symbol": symbol,
+                    "side": close_side,
+                    "type": "STOP_MARKET",
+                    "quantity": amount,
+                    "triggerPrice": trigger,
+                    "workingType": "MARK_PRICE",
+                    "positionSide": "BOTH",
+                    "reduceOnly": "true",
+                    "priceProtect": "false",
+                    "clientAlgoId": f"hgtb-{uuid.uuid4().hex[:12]}-sl",
+                },
+            )
+            if not isinstance(replacement, dict) or not replacement.get("algoId"):
+                return False
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Could not place replacement %s stop: %s", symbol, exc)
+            return False
+        if not self._cancel_algo_order(symbol, current):
+            self._cancel_algo_order(symbol, replacement)
+            return False
+        try:
+            refreshed = self._open_algo_orders()
+        except Exception:
+            return False
+        return self._protection_matches(position, refreshed)
+
     def get_orders(self, status: Optional[str] = None) -> List[Dict[str, Any]]:
         """Return open standard orders; algo protection is reconciled separately."""
         if not self.ensure_connected():
