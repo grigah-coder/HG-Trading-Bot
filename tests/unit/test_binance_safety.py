@@ -203,7 +203,7 @@ def test_entries_fail_closed_but_reduce_only_exit_remains_available():
             self.order_call = (symbol, kind, side, qty, params)
             self.positions = []
             return {"id": "close-1", "symbol": symbol, "side": side, "amount": qty, "status": "closed"}
-        def fapiPrivateGetOpenAlgoOrders(self, params):
+        def fapiPrivateGetOpenAlgoOrders(self, params):  # noqa: N802
             return []
     client = CloseClient()
     client.positions = [{"symbol": "BTC/USDT:USDT", "side": "short", "contracts": 0.5,
