@@ -5,6 +5,8 @@ behaviour, and error handling without touching the network or broker.
 """
 
 
+from datetime import datetime, timezone
+
 import pytest
 
 from trading_bot.config.settings import Settings
@@ -42,12 +44,20 @@ class _MockRisk:
         self.limit_price = limit_price
         self.calls = []
         self.losses = []
+        self.entries = []
+        self.results = []
 
     def is_halted(self):
         return self.halted
 
-    def record_loss(self, usd):
+    def record_loss(self, usd, when=None, ref=None, equity=None):
         self.losses.append(usd)
+
+    def note_entry(self, when=None, ref=None):
+        self.entries.append(ref)
+
+    def record_trade_result(self, pnl, when=None, ref=None, equity=None):
+        self.results.append((pnl, ref))
 
     def assess(self, signal, account, positions):
         self.calls.append((signal, account, positions))
@@ -798,3 +808,104 @@ def test_reconcile_startup_runs_before_first_iteration():
     assert order_mgr.reconciled
     assert order_mgr.reconciled[0][0] == broker.positions
     assert len(db.fills) == 1
+
+
+# ---------------------------------------------------------------------------
+# Daily performance wiring: entry counting and trade-result recording
+# ---------------------------------------------------------------------------
+
+def test_accepted_entry_submission_counts_toward_daily_trade_cap():
+    settings = _make_settings()
+    risk = _MockRisk(approve=True)
+    strategy = _MockStrategy(signals=[{"symbol": "AAPL", "side": "buy", "quantity": 10}])
+    order_mgr = _MockOrderManager()
+    engine, _ = _engine(settings=settings, risk=risk, strategy=strategy,
+                        data=_MockDataProvider(), broker=_MockBroker(),
+                        order_mgr=order_mgr)
+    summary = engine.run_iteration()
+
+    assert summary["orders"] == 1
+    # The accepted submission's broker order id is counted exactly once.
+    order = order_mgr.submissions[0]
+    assert risk.entries == [order["order_id"]]
+
+
+def test_failed_entry_submission_does_not_count_as_trade():
+    settings = _make_settings()
+    risk = _MockRisk(approve=True)
+    strategy = _MockStrategy(signals=[{"symbol": "AAPL", "side": "buy", "quantity": 10}])
+    order_mgr = _MockOrderManager(fail_submit=True)
+    engine, _ = _engine(settings=settings, risk=risk, strategy=strategy,
+                        data=_MockDataProvider(), broker=_MockBroker(),
+                        order_mgr=order_mgr)
+    summary = engine.run_iteration()
+
+    assert summary["failed"] == 1
+    assert risk.entries == []
+
+
+def _income_deal(**overrides):
+    deal = {
+        "deal_id": "binance:REALIZED_PNL:1",
+        "order_id": "1",
+        "symbol": "BTCUSDT",
+        "side": "",
+        "quantity": 0.0,
+        "price": 0.0,
+        "time": datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc),
+        "net": 75.0,
+        "is_exit": False,
+        "position_id": 0,
+        "record_type": "income",
+        "income_type": "REALIZED_PNL",
+    }
+    deal.update(overrides)
+    return deal
+
+
+def test_realized_pnl_income_feeds_daily_trade_result():
+    """REALIZED_PNL income (either sign) updates the daily performance state."""
+    settings = _make_settings()
+    risk = _MockRisk()
+    engine, _ = _engine(settings=settings, risk=risk, strategy=_MockStrategy(signals=[]),
+                        data=_MockDataProvider(), broker=_MockBroker())
+    summary: dict = {"errors": []}
+    engine._record_deal(_income_deal(net=75.0), summary)
+    engine._record_deal(_income_deal(deal_id="binance:REALIZED_PNL:2", net=-30.0), summary)
+
+    assert risk.results == [(75.0, "binance:REALIZED_PNL:1"), (-30.0, "binance:REALIZED_PNL:2")]
+    assert summary["errors"] == []
+
+
+def test_negative_fee_income_stays_loss_only():
+    """Funding/fee debits use the daily loss budget but never the streak."""
+    settings = _make_settings()
+    risk = _MockRisk()
+    engine, _ = _engine(settings=settings, risk=risk, strategy=_MockStrategy(signals=[]),
+                        data=_MockDataProvider(), broker=_MockBroker())
+    summary: dict = {"errors": []}
+    engine._record_deal(_income_deal(
+        deal_id="binance:FUNDING_FEE:9", income_type="FUNDING_FEE", net=-2.5,
+    ), summary)
+
+    assert risk.results == []
+    assert risk.losses == [2.5]
+
+
+def test_exit_deal_net_feeds_daily_trade_result():
+    """A generic exit deal's net (profit or loss) reaches the daily manager."""
+    settings = _make_settings()
+    risk = _MockRisk()
+    engine, _ = _engine(settings=settings, risk=risk, strategy=_MockStrategy(signals=[]),
+                        data=_MockDataProvider(), broker=_MockBroker())
+    summary: dict = {"errors": []}
+    deal = {
+        "deal_id": "deal-9", "order_id": "9", "symbol": "AAPL", "side": "sell",
+        "quantity": 3.0, "price": 105.0,
+        "time": datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc),
+        "net": 42.0, "is_exit": True, "position_id": 1,
+    }
+    engine._record_deal(deal, summary)
+
+    assert risk.results == [(42.0, "deal-9")]
+    assert risk.losses == []

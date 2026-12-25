@@ -26,6 +26,7 @@ from trading_bot.backtest.metrics import (
     win_rate,
 )
 from trading_bot.config.settings import Settings
+from trading_bot.risk.engine import RiskEngine
 
 # ---------------------------------------------------------------------------
 # Test doubles
@@ -719,3 +720,109 @@ def test_summary_metrics_reports_trade_quality_and_holding_periods():
     assert metrics["breakeven_count"] == 1.0
     assert metrics["average_holding_bars"] == pytest.approx(2.0)
     assert metrics["trade_count"] == 3.0
+
+
+# ---------------------------------------------------------------------------
+# Daily performance rules inside the backtest (real risk engine, simulated time)
+# ---------------------------------------------------------------------------
+
+def _oscillating_bars(n: int) -> List[Dict[str, Any]]:
+    """Repeating 4-bar cycles: buy signal -> fill -> take-profit -> signal."""
+    bars: List[Dict[str, Any]] = []
+    for i in range(n):
+        phase = i % 4
+        if phase in (0, 3):
+            bars.append(_bar(101.0, 102.0, 100.0, 101.0, i))
+        elif phase == 1:
+            bars.append(_bar(100.0, 100.5, 99.0, 100.0, i))
+        else:
+            bars.append(_bar(106.0, 112.0, 99.5, 100.0, i))
+    return bars
+
+
+def _loss_cycle_bars(cycles: int) -> List[Dict[str, Any]]:
+    """Repeating 4-bar cycles: buy signal -> fill -> stop-out -> recovery."""
+    bars: List[Dict[str, Any]] = []
+    for i in range(cycles * 4):
+        phase = i % 4
+        if phase == 0:
+            bars.append(_bar(101.0, 102.0, 100.0, 101.0, i))
+        elif phase == 1:
+            bars.append(_bar(100.0, 101.0, 99.0, 100.0, i))
+        elif phase == 2:
+            bars.append(_bar(92.0, 99.5, 91.0, 99.0, i))
+        else:
+            bars.append(_bar(101.0, 101.5, 92.5, 93.0, i))
+    return bars
+
+
+def test_profit_target_stops_new_entries_after_a_winning_trade():
+    settings = Settings(
+        risk_state_file="",
+        daily_profit_target_enabled=True,
+        daily_profit_target_usd=25.0,
+        daily_loss_limit_pct=0.0,
+        stop_loss_max_pct=0.10,  # the fake strategy uses a 5% synthetic stop
+    )
+    bars = {"AAPL": _trending_bars(40, start=90.0, step=3.0)}
+    result = BacktestEngine(BacktestConfig(initial_capital=10000.0)).run(
+        bars, FakeStrategy(buy_threshold=100.0), RiskEngine(settings),
+    )
+
+    assert result.trades, "the first trade should have completed"
+    assert result.trades[0].realised_pl > 0
+    assert result.entries_blocked_by_daily_rules >= 1
+    assert result.metrics["trade_count"] == 1  # no re-entry after the target
+
+
+def test_max_trades_per_day_caps_backtest_entries():
+    settings = Settings(
+        risk_state_file="",
+        max_trades_per_day=1,
+        daily_loss_limit_pct=0.0,
+        stop_loss_max_pct=0.10,  # the fake strategy uses a 5% synthetic stop
+    )
+    bars = {"AAPL": _oscillating_bars(18)}  # six cycles, one market day
+    result = BacktestEngine(BacktestConfig(initial_capital=10000.0)).run(
+        bars, FakeStrategy(buy_threshold=100.0), RiskEngine(settings),
+    )
+
+    assert result.trades, "the first entry should have filled"
+    assert result.entries_blocked_by_daily_rules >= 1
+    assert result.metrics["trade_count"] == 1
+
+
+def test_consecutive_loss_cooldown_blocks_backtest_entries():
+    settings = Settings(
+        risk_state_file="",
+        max_consecutive_losses=1,
+        # Longer than the 5-minute bar series so the pause covers it all.
+        consecutive_loss_cooldown_minutes=600,
+        daily_loss_limit_pct=0.0,
+        stop_loss_max_pct=0.10,  # the fake strategy uses a 5% synthetic stop
+    )
+    bars = {"AAPL": _loss_cycle_bars(5)}
+    result = BacktestEngine(BacktestConfig(initial_capital=10000.0)).run(
+        bars, FakeStrategy(buy_threshold=100.0), RiskEngine(settings),
+    )
+
+    assert result.trades, "the first entry should have filled"
+    assert result.trades[0].realised_pl < 0
+    assert result.entries_blocked_by_daily_rules >= 1
+    assert result.metrics["trade_count"] == 1  # cooldown blocks the re-entry
+
+
+def test_daily_rules_disabled_republishes_baseline_behavior():
+    """With every daily rule off, the oscillating series trades repeatedly."""
+    settings = Settings(
+        risk_state_file="",
+        daily_loss_limit_pct=0.0,
+        stop_loss_max_pct=0.10,  # the fake strategy uses a 5% synthetic stop
+    )
+    bars = {"AAPL": _oscillating_bars(24)}  # six full cycles
+    result = BacktestEngine(BacktestConfig(initial_capital=10000.0)).run(
+        bars, FakeStrategy(buy_threshold=100.0), RiskEngine(settings),
+    )
+
+    assert result.entries_blocked_by_daily_rules == 0
+    assert result.metrics["trade_count"] >= 2
