@@ -181,17 +181,24 @@ def test_reconciliation_accepts_matching_stop_and_target():
     client.open_algo = [
         {
             "algoId": 1, "symbol": "BTCUSDT", "clientAlgoId": "hgtb-test-sl",
-            "algoStatus": "NEW", "orderType": "STOP_MARKET", "side": "SELL",
-            "quantity": "0.01", "reduceOnly": True,
+            "algoStatus": "NEW", "algoType": "CONDITIONAL",
+            "orderType": "STOP_MARKET", "side": "SELL",
+            "quantity": "0.01", "triggerPrice": "95",
+            "workingType": "MARK_PRICE", "positionSide": "BOTH",
+            "reduceOnly": True, "closePosition": False,
         },
         {
             "algoId": 2, "symbol": "BTCUSDT", "clientAlgoId": "hgtb-test-tp",
-            "algoStatus": "NEW", "orderType": "TAKE_PROFIT_MARKET", "side": "SELL",
-            "quantity": "0.01", "reduceOnly": True,
+            "algoStatus": "NEW", "algoType": "CONDITIONAL",
+            "orderType": "TAKE_PROFIT_MARKET", "side": "SELL",
+            "quantity": "0.01", "triggerPrice": "110",
+            "workingType": "MARK_PRICE", "positionSide": "BOTH",
+            "reduceOnly": True, "closePosition": False,
         },
     ]
     positions = [{
         "symbol": "BTCUSDT", "side": "long", "qty": 0.01,
+        "entry_price": 100,
     }]
     assert broker.reconcile_protection(positions) is True
 
