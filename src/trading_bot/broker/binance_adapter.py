@@ -87,6 +87,7 @@ class BinanceBrokerAdapter:
         self._ticket_map: Dict[str, int] = {}
         self._symbol_by_ticket: Dict[int, str] = {}
         self._next_ticket = 1
+        self._managed_symbols: set[str] = set()
 
     # ------------------------------------------------------------------
     # Client / connection
@@ -237,7 +238,7 @@ class BinanceBrokerAdapter:
                         "symbol": symbol,
                         "side": side,
                         "qty": abs(qty),
-                        "managed": symbol == self.symbol,
+                        "managed": symbol in self._managed_symbols,
                         "entry_price": entry,
                         "mark_price": mark,
                         "unrealized_pnl": pnl,
@@ -412,6 +413,7 @@ class BinanceBrokerAdapter:
             for algo in self._bot_algo_orders(symbol, self._open_algo_orders(symbol)):
                 if not self._cancel_algo_order(symbol, algo):
                     return False
+            self._managed_symbols.discard(symbol)
             logger.critical(
                 "Emergency close confirmed for %s after protection verification failed",
                 symbol,
@@ -434,10 +436,13 @@ class BinanceBrokerAdapter:
         """
         if positions is None or not self.ensure_connected():
             return False
-        managed_positions = [
-            position for position in positions
-            if str(position.get("symbol") or "").upper() == self.symbol
-        ]
+        managed_positions = []
+        for position in positions:
+            symbol = str(position.get("symbol") or "").upper()
+            if symbol != self.symbol:
+                position["managed"] = False
+                continue
+            managed_positions.append(position)
         try:
             orders = self._open_algo_orders(self.symbol)
         except Exception as exc:  # noqa: BLE001
@@ -447,6 +452,7 @@ class BinanceBrokerAdapter:
         is_open = bool(managed_positions)
         # Cancel stale bot-owned orders only for this adapter's configured symbol.
         if not is_open:
+            self._managed_symbols.discard(self.symbol)
             for algo in self._bot_algo_orders(self.symbol, orders):
                 if not self._cancel_algo_order(self.symbol, algo):
                     return False
@@ -456,6 +462,11 @@ class BinanceBrokerAdapter:
         for position in managed_positions:
             symbol = str(position.get("symbol") or "").upper()
             owned_orders = self._bot_algo_orders(symbol, orders)
+            position["managed"] = bool(owned_orders)
+            if owned_orders:
+                self._managed_symbols.add(symbol)
+            else:
+                self._managed_symbols.discard(symbol)
             if not owned_orders:
                 # No bot tag means ownership cannot be proven. Never auto-close
                 # a possible manual position; block new entries for operator review.
@@ -744,6 +755,7 @@ class BinanceBrokerAdapter:
             active = self._open_algo_orders(symbol)
             if not self._protection_matches(position, active):
                 raise ValueError("exchange did not confirm both reduce-only protective orders")
+            self._managed_symbols.add(symbol)
         except Exception as exc:  # noqa: BLE001
             logger.critical("Protective order setup failed for %s: %s", symbol, exc)
             if not self._emergency_close_position(position):
