@@ -103,6 +103,7 @@ class RiskEngine(Protocol):
         positions: List[Dict[str, Any]],
     ) -> Dict[str, Any]: ...
     def is_halted(self) -> bool: ...
+    def trip_circuit_breaker(self, reason: str) -> None: ...
     def record_loss(
         self, usd: float, *, when: Any = None, ref: Any = None,
         equity: Any = None,
@@ -668,6 +669,14 @@ class TradingEngine:
                         or "The broker did not accept the order; no confirmation received.",
                         retcode=retcode,
                     )
+                    if (
+                        "protective order" in failure_text.lower()
+                        or "critical:" in failure_text.lower()
+                    ):
+                        reason = f"Binance protective-order failure: {failure_text}"
+                        if self.risk_engine is not None:
+                            self.risk_engine.trip_circuit_breaker(reason)
+                        self._alert(reason, level="critical")
                     continue
                 retcode = submitted.get("retcode")
                 self._last_order_attempt = (
