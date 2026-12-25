@@ -49,8 +49,10 @@ def test_binance_defaults():
     settings = Settings()
     assert settings.binance_api_key == ""
     assert settings.binance_api_secret == ""
-    assert settings.binance_symbol == "XAUUSDT"
+    assert settings.binance_symbol == "BTCUSDT"
     assert settings.binance_futures is True
+    assert settings.watchlist == ["BTCUSDT"]
+    assert settings.state_api_host == "127.0.0.1"
 
 
 def test_binance_config_returns_connection_dict():
