@@ -2170,6 +2170,15 @@ class TradingEngine:
                 reason = "exchange protective-order reconciliation failed"
                 if self.risk_engine is not None:
                     self.risk_engine.trip_circuit_breaker(reason)
+                # Record the suppression (PROTECTIVE_ORDERS_MISSING) for each
+                # managed symbol before failing closed.
+                for pos in positions or []:
+                    sym = str(pos.get("symbol") or "").upper()
+                    if sym:
+                        self._record_entry_suppression(
+                            SuppressionReason.PROTECTIVE_ORDERS_MISSING,
+                            sym, reason,
+                        )
                 raise RiskDataUnavailableError(reason)
 
             orders = self.broker_adapter.get_orders() or []
