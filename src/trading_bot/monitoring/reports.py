@@ -787,6 +787,22 @@ class Reporter:
                 else "بيانات السوق: قديمة (لا توجد أسعار حديثة)",
             ),
         ]
+        if snapshot.get("risk_halted") is True:
+            reason = str(snapshot.get("risk_halt_reason") or "unspecified reason")
+            lines.append(self._t(
+                f"Risk gate: HALTED ({reason})",
+                f"بوابة المخاطر: متوقفة ({reason})",
+            ))
+        elif snapshot.get("risk_halted") is False:
+            lines.append(self._t(
+                "Risk gate: active",
+                "بوابة المخاطر: نشطة",
+            ))
+        else:
+            lines.append(self._t(
+                "Risk gate: UNKNOWN",
+                "بوابة المخاطر: غير معروفة",
+            ))
         if snapshot.get("symbol"):
             lines.append(self._t(
                 f"Symbol: {snapshot['symbol']}",

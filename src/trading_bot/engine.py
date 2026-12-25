@@ -348,6 +348,7 @@ class TradingEngine:
             "exits": 0,
             "failed": 0,
             "entries_blocked": 0,
+            "entry_suppression_reasons": [],
             "ignored_sells": 0,
             "errors": [],
         }
@@ -436,16 +437,27 @@ class TradingEngine:
             closed_symbols: set[str] = set()
 
             approved: List[tuple[Dict[str, Any], Dict[str, Any]]] = []
-            entries_allowed = (
-                not halted
-                and losses_known
-                and known_positions is not None
-                and self._new_entries_allowed()
+            entry_suppression_reasons: List[str] = []
+            if halted:
+                halt_reason = str(
+                    getattr(self.risk_engine, "halt_reason", "") or "risk circuit breaker"
+                )
+                entry_suppression_reasons.append(f"risk halted: {halt_reason}")
+            if not losses_known:
+                entry_suppression_reasons.append("realized loss history unavailable")
+            if known_positions is None:
+                entry_suppression_reasons.append("broker positions unavailable")
+            market_open = self._new_entries_allowed()
+            if not market_open:
+                entry_suppression_reasons.append("market/session entry gate closed")
+            summary["entry_suppression_reasons"] = list(
+                entry_suppression_reasons
             )
-            if not entries_allowed:
+            entries_allowed = not entry_suppression_reasons
+            if entry_suppression_reasons:
                 logger.info(
-                    "New entries suppressed: halted, broker state unknown, "
-                    "market closed or opening blackout"
+                    "New entries suppressed: %s",
+                    "; ".join(entry_suppression_reasons),
                 )
             allow_short = bool(getattr(self.settings, "allow_short", True))
             for signal in signals:
@@ -862,6 +874,11 @@ class TradingEngine:
         committee = self.committee
         if committee is None:
             return signals
+        gate_entries = bool(
+            getattr(
+                getattr(self, "settings", None), "committee_gate_entries", False
+            )
+        )
         decisions: Dict[str, Optional[Any]] = {}
         def decide_for(symbol: str) -> Optional[Any]:
             symbol = symbol.upper()
@@ -900,6 +917,13 @@ class TradingEngine:
             if action == DecisionAction.EXECUTE:
                 valid = valid and getattr(decision, "side", None) in {"buy", "sell"}
             if not valid:
+                if not gate_entries and not signal.get("exit_only"):
+                    logger.warning(
+                        "Committee unavailable or invalid for %s; preserving strategy signal because committee entry gating is disabled",
+                        symbol,
+                    )
+                    rewritten.append(signal)
+                    continue
                 if not signal.get("exit_only"):
                     summary["entries_blocked"] += 1
                 logger.warning("Committee unavailable or invalid for %s; entries suppressed", symbol)
@@ -918,13 +942,12 @@ class TradingEngine:
                     logger.info(
                         "Committee CLOSE for %s ignored: no open position", symbol
                     )
+                    if not gate_entries and not signal.get("exit_only"):
+                        rewritten.append(signal)
             elif action == DecisionAction.HOLD:
                 # Committee HOLD can be advisory. Regardless of this setting,
                 # strategy exits remain eligible and new entries still pass
                 # through the independent risk and portfolio checks below.
-                gate_entries = bool(
-                    getattr(self.settings, "committee_gate_entries", False)
-                )
                 if gate_entries and not signal.get("exit_only"):
                     summary["entries_blocked"] += 1
                     logger.info(
@@ -1352,13 +1375,32 @@ class TradingEngine:
                 pass
         errors = [e for e in summary.get("errors", []) if e != _HALTED]
         data_fresh = bool(getattr(self, "_last_data_fresh", True))
-        ok = connected is not False and data_fresh and not errors
+        risk_halted: Optional[bool] = None
+        risk_halt_reason = ""
+        if self.risk_engine is not None:
+            checker = getattr(self.risk_engine, "is_halted", None)
+            if callable(checker):
+                try:
+                    risk_halted = bool(checker())
+                    risk_halt_reason = str(
+                        getattr(self.risk_engine, "halt_reason", "") or ""
+                    )
+                except Exception:  # noqa: BLE001 - unknown risk state is degraded
+                    risk_halted = None
+        ok = (
+            connected is not False
+            and data_fresh
+            and not errors
+            and risk_halted is False
+        )
         watchlist = list(getattr(self.settings, "watchlist", []) or [])
         symbol = watchlist[0] if watchlist else ""
         return {
             "ok": ok,
             "broker_connected": bool(connected),
             "data_fresh": data_fresh,
+            "risk_halted": risk_halted,
+            "risk_halt_reason": risk_halt_reason,
             "symbol": symbol,
             "timeframe": str(
                 getattr(self.settings, "indicator_timeframe", "") or ""
