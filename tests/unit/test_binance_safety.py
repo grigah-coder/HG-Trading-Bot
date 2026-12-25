@@ -42,6 +42,28 @@ def adapter(client):
     return BinanceBrokerAdapter(api_key="test", secret="test", testnet=True, symbol="BTCUSDT", client=client)
 
 
+def test_client_enables_binance_server_time_adjustment(monkeypatch):
+    import trading_bot.broker.binance_adapter as module
+
+    captured = {}
+
+    class DemoClient:
+        def enable_demo_trading(self, enabled):
+            captured["demo"] = enabled
+
+    def factory(config):
+        captured["config"] = config
+        return DemoClient()
+
+    monkeypatch.setattr(module, "ccxt", SimpleNamespace(binanceusdm=factory))
+    broker = BinanceBrokerAdapter(api_key="test", secret="test", demo_trading=True)
+    broker._get_client()
+
+    assert captured["demo"] is True
+    assert captured["config"]["options"]["adjustForTimeDifference"] is True
+    assert captured["config"]["options"]["recvWindow"] == 10000
+
+
 def test_broker_unavailable_is_not_an_empty_portfolio():
     client = Client()
     client.positions = RuntimeError("network down")

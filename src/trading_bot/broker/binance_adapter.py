@@ -101,6 +101,12 @@ class BinanceBrokerAdapter:
                 "apiKey": self.api_key,
                 "secret": self.secret,
                 "enableRateLimit": True,
+                # Keep signed requests aligned with Binance server time. This
+                # prevents transient -1021 failures when the local clock drifts.
+                "options": {
+                    "adjustForTimeDifference": True,
+                    "recvWindow": 10000,
+                },
             }
         )
         enable_demo = getattr(client, "enable_demo_trading", None)
