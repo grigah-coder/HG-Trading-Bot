@@ -454,7 +454,8 @@ class BinanceBrokerAdapter:
                     "attempting emergency reduce-only close",
                     symbol,
                 )
-                all_protected = self._emergency_close_position(position) and all_protected
+                all_protected = False
+                self._emergency_close_position(position)
         return all_protected
 
     def update_stop_loss(self, symbol: str, stop_price: float) -> bool:
