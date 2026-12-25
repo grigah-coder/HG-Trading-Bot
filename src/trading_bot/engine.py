@@ -1695,6 +1695,15 @@ class TradingEngine:
         positions = self._fetch_positions(summary)
         if not positions:
             return
+        # Portfolio risk sees every account position, but the supervisor may
+        # manage only positions explicitly owned by this adapter. A manual or
+        # out-of-watchlist position must never be auto-closed by bot logic.
+        positions = [
+            position for position in positions
+            if position.get("managed", True) is not False
+        ]
+        if not positions:
+            return
         try:
             actions: List[ExitAction] = self.supervisor.update(positions, bars)
         except Exception as exc:  # noqa: BLE001
