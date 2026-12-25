@@ -32,6 +32,14 @@ def _bar_float(bar: Dict[str, Any], key: str) -> Optional[float]:
     return value if value > 0 else None
 
 
+def _log_entry_suppression(symbol: str, detail: str) -> None:
+    """Log one ENTRY_SUPPRESSED line for a suppressed entry (NO_SIGNAL)."""
+    logger.info(
+        "ENTRY_SUPPRESSED reason=NO_SIGNAL symbol=%s detail=%s",
+        str(symbol or "unknown"), str(detail or "no signal"),
+    )
+
+
 class MeanReversionStrategy(Strategy):
     """Bollinger-band bounce with RSI confirmation (range scalping).
 
@@ -240,6 +248,9 @@ class MeanReversionStrategy(Strategy):
                 "Strategy %s %s: HOLD (insufficient bars: %d < %d)",
                 self.name, symbol, len(closes), required,
             )
+            _log_entry_suppression(
+                symbol, "insufficient bars: %d < %d" % (len(closes), required),
+            )
             return None
 
         price = closes[-1]
@@ -249,6 +260,7 @@ class MeanReversionStrategy(Strategy):
                 "Strategy %s %s: HOLD (no usable close on last bars)",
                 self.name, symbol,
             )
+            _log_entry_suppression(symbol, "no usable close on last bars")
             return None
 
         mid, upper, lower = bollinger_bands(
@@ -264,6 +276,7 @@ class MeanReversionStrategy(Strategy):
                 "Strategy %s %s: HOLD (band/RSI not ready)",
                 self.name, symbol,
             )
+            _log_entry_suppression(symbol, "band/RSI not ready")
             return None
         rsi_now = rsi_values[-1]
         rsi_prev = rsi_values[-2]
@@ -296,6 +309,9 @@ class MeanReversionStrategy(Strategy):
                 f"{lower[-1]:.4f}" if lower[-1] is not None else "n/a",
                 f"{upper[-1]:.4f}" if upper[-1] is not None else "n/a",
                 f"{rsi_now:.2f}",
+            )
+            _log_entry_suppression(
+                symbol, "no band re-entry (close=%.4f)" % (price or 0.0),
             )
             return None
 
