@@ -120,7 +120,8 @@ HG-Trading-Bot/
 ├── requirements.txt          # Runtime dependencies
 ├── requirements-dev.txt      # Dev / test dependencies
 ├── scripts/
-│   └── research.py           # Walk-forward research harness over CSVs
+│   ├── research.py           # Walk-forward research harness over CSVs
+│   └── verify_binance_demo.py # Read-only Demo API smoke check
 ├── src/trading_bot/
 │   ├── __main__.py           # Entry point: live loop, --backtest, --telegram-test
 │   ├── engine.py             # Central trading engine (orchestrates the loop)
@@ -157,7 +158,7 @@ HG-Trading-Bot/
 
 * **Python 3.14** (64-bit, Windows).
 * A **Binance USD-M Futures Demo Trading** account — create a key pair at
-  <https://Demo Trading.binancefuture.com>. No terminal needed; runs on any OS.
+  <https://demo.binance.com/en/my/settings/api-management>. The project is developed and CI-tested on Windows with Python 3.14.
 * Optional: a **Gemini** free API key from
   <https://aistudio.google.com/app/apikey> (for the analyst committee).
 * Optional: a **Telegram** bot + chat id (for alerts, incl. Arabic messages).
@@ -176,7 +177,7 @@ HG-Trading-Bot/
 2. Create and activate a virtual environment:
    ```bash
    python -m venv venv
-   source venv/bin/activate        # Windows: venv\Scripts\activate
+   .\venv\Scripts\Activate.ps1  # PowerShell
    ```
 
 3. Install dependencies:
@@ -189,6 +190,12 @@ HG-Trading-Bot/
    cp .env.example .env
    # Edit .env. See "Configuration" below. Never commit .env.
    ```
+
+5. Verify the Binance Demo API before starting the bot:
+   ```powershell
+   python scripts/verify_binance_demo.py
+   ```
+   This is a read-only check. It does not submit, cancel, or modify orders.
 
 ---
 
@@ -278,7 +285,7 @@ All commands assume the virtual environment is active:
 source venv/bin/activate        # Windows: venv\Scripts\activate
 ```
 
-**Live (Demo Trading) engine:**
+**Demo Trading engine:**
 
 ```bash
 python -m trading_bot
