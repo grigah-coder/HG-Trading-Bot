@@ -28,6 +28,7 @@ Execution model (deliberately conservative, bars are **bid** prices):
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -83,11 +84,28 @@ def periods_per_year_for_timeframe(
 
 
 def parse_bar_time(value: Any) -> Optional[datetime]:
-    """Parse a bar timestamp (ISO string or epoch) to aware UTC."""
+    """Parse an ISO-8601 or Unix epoch timestamp to aware UTC.
+
+    Numeric epochs are accepted in seconds, milliseconds, microseconds, or
+    nanoseconds. Invalid, non-finite, and out-of-range values return None.
+    """
     if isinstance(value, datetime):
         moment = value
     elif isinstance(value, (int, float)):
-        moment = datetime.fromtimestamp(float(value), tz=timezone.utc)
+        timestamp = float(value)
+        if not math.isfinite(timestamp):
+            return None
+        magnitude = abs(timestamp)
+        if magnitude >= 1e17:  # nanoseconds
+            timestamp /= 1e9
+        elif magnitude >= 1e14:  # microseconds
+            timestamp /= 1e6
+        elif magnitude >= 1e11:  # milliseconds (e.g. CCXT OHLCV)
+            timestamp /= 1e3
+        try:
+            moment = datetime.fromtimestamp(timestamp, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
     elif isinstance(value, str) and value.strip():
         text = value.strip()
         if text.endswith("Z"):
