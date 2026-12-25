@@ -4,8 +4,8 @@ Validated configuration loaded from environment variables (optionally from a
 ``.env`` file). Every operational value lives here; nothing is hardcoded in
 trading logic.
 
-Default operating mode is paper trading only on the **Binance testnet**. Live
-/ mainnet trading is disabled and the settings validator rejects any attempt
+Default operating mode is paper trading only on **Binance Demo Trading**.
+Live/mainnet trading is disabled and the settings validator rejects attempts
 to enable it.
 """
 
@@ -78,8 +78,8 @@ class Settings(BaseModel):
     live_trading_enabled: bool = Field(default=False)
 
     # ------------------------------------------------------------------
-    # Broker: Binance USD-M Futures (testnet only)
-    # Real-money / mainnet trading is refused by validation.
+    # Broker: Binance USD-M Futures (Demo Trading only).
+    # binance_testnet is retained as a backwards-compatible field name.
     # ------------------------------------------------------------------
     binance_api_key: str = Field(default="")
     binance_api_secret: str = Field(default="")
@@ -409,7 +409,7 @@ class Settings(BaseModel):
         return {
             "api_key": self.binance_api_key,
             "secret": self.binance_api_secret,
-            "testnet": self.binance_testnet,
+            "demo_trading": self.binance_testnet,
             "symbol": self.binance_symbol,
             "futures": self.binance_futures,
         }
@@ -484,9 +484,9 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         },
         binance_api_key=os.getenv("BINANCE_API_KEY", ""),
         binance_api_secret=os.getenv("BINANCE_API_SECRET", ""),
-        binance_testnet=os.getenv("BINANCE_TESTNET", "true").strip().lower() in {
-            "1", "true", "yes", "y", "on",
-        },
+        binance_testnet=os.getenv(
+            "BINANCE_DEMO_TRADING", os.getenv("BINANCE_TESTNET", "true")
+        ).strip().lower() in {"1", "true", "yes", "y", "on"},
         binance_symbol=os.getenv("BINANCE_SYMBOL", "BTCUSDT").strip().upper(),
         binance_futures=os.getenv("BINANCE_FUTURES", "true").strip().lower() in {
             "1", "true", "yes", "y", "on",
