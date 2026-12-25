@@ -283,6 +283,131 @@ class BinanceBrokerAdapter:
             f"installed CCXT client does not expose Binance {method} {path}"
         )
 
+    def _query_entry_by_client_id(self, symbol: str, client_order_id: str) -> Dict[str, Any]:
+        """Resolve an uncertain market-entry response by its exchange client ID."""
+        client = self._get_client()
+        params = {"symbol": symbol, "origClientOrderId": client_order_id}
+        endpoint = getattr(client, "fapiPrivateGetOrder", None)
+        if callable(endpoint):
+            result = endpoint(params)
+        elif callable(getattr(client, "request", None)):
+            result = client.request("order", "fapiPrivate", "GET", params)
+        else:
+            raise RuntimeError("CCXT does not expose signed Binance order lookup")
+        if not isinstance(result, dict):
+            raise ValueError("Binance order lookup returned an invalid response")
+        return result
+
+    def _recover_unknown_entry(
+        self,
+        symbol: str,
+        side: str,
+        qty: float,
+        client_order_id: str,
+        cause: Exception,
+    ) -> None:
+        """Cancel or flatten an entry whose initial HTTP result is uncertain."""
+        try:
+            snapshot = self._query_entry_by_client_id(symbol, client_order_id)
+        except Exception as lookup_error:  # noqa: BLE001
+            positions = self.get_positions()
+            if positions is None:
+                raise OrderRejectedError(
+                    "CRITICAL: Binance entry outcome is unknown and position "
+                    "state is unavailable; inspect the exchange before retrying"
+                ) from lookup_error
+            position = next(
+                (p for p in positions if str(p.get("symbol") or "").upper() == symbol),
+                None,
+            )
+            if position is not None:
+                if not self._emergency_close_position(position):
+                    raise OrderRejectedError(
+                        "CRITICAL: uncertain Binance entry found an open position "
+                        "and emergency close was not confirmed"
+                    ) from lookup_error
+                raise OrderRejectedError(
+                    "CRITICAL: uncertain Binance entry was emergency-closed; "
+                    "inspect order history before resuming"
+                ) from cause
+            raise OrderRejectedError(
+                "CRITICAL: Binance could not resolve the entry by client ID; "
+                "no position is currently visible, but execution status is unknown"
+            ) from cause
+
+        status = str(snapshot.get("status") or "").upper()
+        try:
+            executed = float(snapshot.get("executedQty") or 0)
+        except (TypeError, ValueError, OverflowError):
+            executed = 0.0
+
+        if status in {"REJECTED", "CANCELED", "EXPIRED"} and executed <= 0:
+            raise OrderRejectedError(
+                f"Binance definitively {status.lower()} the market entry: {cause}"
+            ) from cause
+
+        if status in {"NEW", "PARTIALLY_FILLED"}:
+            order_id = snapshot.get("orderId") or snapshot.get("id")
+            if order_id not in (None, ""):
+                try:
+                    self._get_client().cancel_order(str(order_id), symbol)
+                except Exception as cancel_error:  # noqa: BLE001
+                    logger.critical(
+                        "Could not cancel uncertain Binance entry %s: %s",
+                        client_order_id, cancel_error,
+                    )
+            positions = self.get_positions()
+            if positions is None:
+                raise OrderRejectedError(
+                    "CRITICAL: uncertain Binance entry could not be cancelled "
+                    "and position state is unavailable"
+                ) from cause
+            position = next(
+                (p for p in positions if str(p.get("symbol") or "").upper() == symbol),
+                None,
+            )
+            if position is not None:
+                if not self._emergency_close_position(position):
+                    raise OrderRejectedError(
+                        "CRITICAL: uncertain Binance entry remains exposed; "
+                        "emergency close was not confirmed"
+                    ) from cause
+                raise OrderRejectedError(
+                    "CRITICAL: uncertain Binance entry was emergency-closed"
+                ) from cause
+            try:
+                final = self._query_entry_by_client_id(symbol, client_order_id)
+            except Exception as final_error:  # noqa: BLE001
+                raise OrderRejectedError(
+                    "CRITICAL: Binance entry cancellation could not be verified"
+                ) from final_error
+            final_status = str(final.get("status") or "").upper()
+            final_executed = float(final.get("executedQty") or 0)
+            if final_status in {"CANCELED", "REJECTED", "EXPIRED"} and final_executed <= 0:
+                raise OrderRejectedError(
+                    "Binance uncertain entry was cancelled with no fill"
+                ) from cause
+
+        positions = self.get_positions()
+        if positions is not None:
+            position = next(
+                (p for p in positions if str(p.get("symbol") or "").upper() == symbol),
+                None,
+            )
+            if position is not None:
+                if not self._emergency_close_position(position):
+                    raise OrderRejectedError(
+                        "CRITICAL: Binance entry outcome is uncertain and emergency "
+                        "close was not confirmed"
+                    ) from cause
+                raise OrderRejectedError(
+                    "CRITICAL: uncertain Binance entry was emergency-closed"
+                ) from cause
+        raise OrderRejectedError(
+            "CRITICAL: Binance entry execution status remains unknown; "
+            "verify the account before any retry"
+        ) from cause
+
     def _ensure_one_way_mode(self) -> None:
         """Require Binance one-way mode; reduceOnly is not valid in hedge mode."""
         client = self._get_client()
@@ -660,9 +785,16 @@ class BinanceBrokerAdapter:
                 },
             )
         except Exception as exc:  # noqa: BLE001
-            raise OrderRejectedError(f"Binance market entry rejected: {exc}") from exc
+            self._recover_unknown_entry(symbol, side, qty, client_id, exc)
+            raise OrderRejectedError(
+                "CRITICAL: unresolved Binance entry state"
+            ) from exc
         if not isinstance(entry, dict):
-            raise OrderRejectedError("Binance returned an invalid market-entry response")
+            self._recover_unknown_entry(
+                symbol, side, qty, client_id,
+                ValueError("Binance returned an invalid market-entry response"),
+            )
+            raise OrderRejectedError("CRITICAL: unresolved Binance entry state")
 
         positions = self.get_positions()
         position = next(
