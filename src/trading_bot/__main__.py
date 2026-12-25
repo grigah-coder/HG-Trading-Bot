@@ -222,12 +222,12 @@ def _build_components(settings, state: AppState):
     Returns a dict of component instances ready for injection into
     :class:`TradingEngine`.
     """
-    # --- Broker: Binance USD-M Futures (testnet) ------------------------
+    # --- Broker: Binance USD-M Futures (Demo Trading) ------------------------
     cfg = settings.binance_config()
     broker_adapter = BinanceBrokerAdapter(
         api_key=cfg["api_key"],
         secret=cfg["secret"],
-        testnet=cfg["testnet"],
+        demo_trading=cfg["demo_trading"],
         symbol=cfg["symbol"],
         futures=cfg["futures"],
     )
@@ -238,7 +238,7 @@ def _build_components(settings, state: AppState):
     logger.info(
         "Broker: Binance %s (%s)",
         "USD-M Futures" if cfg["futures"] else "Spot",
-        "testnet" if cfg["testnet"] else "mainnet",
+        "Demo Trading" if cfg["demo_trading"] else "LIVE DISABLED",
     )
 
     # --- Risk engine (sizes trades from the broker's contract specs) -----
