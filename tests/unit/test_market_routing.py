@@ -2,9 +2,9 @@
 import pytest
 
 from trading_bot.config.settings import Settings
+from trading_bot.data.binance_provider import BinanceDataProvider
 from trading_bot.engine import TradingEngine
 from trading_bot.exceptions import ConfigurationError
-from trading_bot.data.binance_provider import BinanceDataProvider
 from trading_bot.markets import market_route, requires_demo_validation
 from trading_bot.state import AppState
 
