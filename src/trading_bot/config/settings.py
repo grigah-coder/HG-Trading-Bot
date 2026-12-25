@@ -286,6 +286,7 @@ class Settings(BaseModel):
     # ------------------------------------------------------------------
     risk_state_file: str = Field(default="logs/risk_state.json")
     pending_exits_file: str = Field(default="logs/pending_exits.json")
+    supervisor_state_file: str = Field(default="logs/supervisor_state.json")
     # Broker deal ids already reported to Telegram; persisted so a restart
     # or a history backfill never resends old trade notifications. Empty
     # disables the file (in-memory tracking only).
@@ -595,6 +596,9 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         bot_language=os.getenv("BOT_LANGUAGE", "en").strip().lower() or "en",
         risk_state_file=os.getenv("RISK_STATE_FILE", "logs/risk_state.json"),
         pending_exits_file=os.getenv("PENDING_EXITS_FILE", "logs/pending_exits.json"),
+        supervisor_state_file=os.getenv(
+            "SUPERVISOR_STATE_FILE", "logs/supervisor_state.json"
+        ),
         telegram_state_file=os.getenv(
             "TELEGRAM_STATE_FILE", "logs/notified_deals.json",
         ),
