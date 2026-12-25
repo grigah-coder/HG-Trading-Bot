@@ -503,6 +503,13 @@ def _run_backtest(settings: Settings) -> int:
             "Backtest data: %s, %d bars, %s to %s", symbol, len(symbol_bars),
             symbol_bars[0]["timestamp"], symbol_bars[-1]["timestamp"],
         )
+        if len(symbol_bars) < settings.backtest_bars:
+            logger.warning(
+                "Historical data shortfall for %s: requested %d closed bars, "
+                "received %d. The exchange may not expose the full requested "
+                "history on this Demo market endpoint.",
+                symbol, settings.backtest_bars, len(symbol_bars),
+            )
     logger.info(
         "Backtest costs: full spread and slippage on every fill, plus "
         "commission, funding from the broker spec and the simulated daily "
