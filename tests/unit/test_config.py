@@ -53,6 +53,7 @@ def test_binance_defaults():
     assert settings.binance_futures is True
     assert settings.watchlist == ["BTCUSDT"]
     assert settings.state_api_host == "127.0.0.1"
+    assert settings.strategy == "ma_cross"
 
 
 def test_binance_config_returns_connection_dict():
