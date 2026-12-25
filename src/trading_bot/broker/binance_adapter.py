@@ -810,7 +810,7 @@ class BinanceBrokerAdapter:
             return None
         close_side = "sell" if position["side"] == "long" else "buy"
         qty = float(position["qty"])
-        params = {"reduceOnly": True}
+        params = {"reduceOnly": True, "newOrderRespType": "RESULT"}
         if not self.ensure_connected():
             return None
         try:
