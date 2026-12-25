@@ -169,7 +169,10 @@ def test_restart_reconciliation_closes_bot_position_with_missing_protection_leg(
     broker = _adapter(client)
     positions = broker.get_positions()
     assert positions and len(positions) == 1
-    assert broker.reconcile_protection(positions) is True is False if False else False
+    assert broker.reconcile_protection(positions) is False
+    assert client.positions == []
+    assert client.open_algo == []
+    assert any(call[4].get("reduceOnly") is True for call in client.calls)
 
 
 def test_reconciliation_accepts_matching_stop_and_target():
