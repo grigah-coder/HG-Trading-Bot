@@ -698,3 +698,24 @@ def test_parse_bar_time_accepts_epoch_units(epoch, expected):
 @pytest.mark.parametrize("epoch", [float("nan"), float("inf"), 1e30, -1e30])
 def test_parse_bar_time_rejects_invalid_numeric_epochs(epoch):
     assert parse_bar_time(epoch) is None
+
+
+
+def test_summary_metrics_reports_trade_quality_and_holding_periods():
+    """Trade diagnostics expose wins, losses, break-evens and duration."""
+    trades = [
+        {"realized_pl": 30.0, "entry_index": 2, "exit_index": 5},
+        {"realized_pl": -10.0, "entry_index": 6, "exit_index": 8},
+        {"realized_pl": 0.0, "entry_index": 9, "exit_index": 10},
+    ]
+    metrics = summary_metrics([100.0, 110.0, 105.0], trades)
+
+    assert metrics["gross_profit"] == pytest.approx(30.0)
+    assert metrics["gross_loss"] == pytest.approx(10.0)
+    assert metrics["average_win"] == pytest.approx(30.0)
+    assert metrics["average_loss"] == pytest.approx(-10.0)
+    assert metrics["largest_win"] == pytest.approx(30.0)
+    assert metrics["largest_loss"] == pytest.approx(-10.0)
+    assert metrics["breakeven_count"] == 1.0
+    assert metrics["average_holding_bars"] == pytest.approx(2.0)
+    assert metrics["trade_count"] == 3.0

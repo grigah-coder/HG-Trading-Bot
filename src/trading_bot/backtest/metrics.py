@@ -196,6 +196,22 @@ def summary_metrics(
     """Aggregate the most commonly-reported backtest metrics."""
     eq = _as_floats(equity)
     rets = returns_from_equity(eq)
+    pnls = _as_floats(_pnl(trade) for trade in trades)
+    winners = [pnl for pnl in pnls if pnl > 0]
+    losers = [pnl for pnl in pnls if pnl < 0]
+    gross_profit = sum(winners)
+    gross_loss = sum(-pnl for pnl in losers)
+    holding_periods: List[float] = []
+    for trade in trades:
+        try:
+            entry = trade.get("entry_index")
+            exit_ = trade.get("exit_index")
+            if entry is not None and exit_ is not None:
+                duration = float(exit_) - float(entry)
+                if math.isfinite(duration) and duration >= 0:
+                    holding_periods.append(duration)
+        except (AttributeError, TypeError, ValueError):
+            continue
     return {
         "total_return": total_return(eq),
         "cagr": cagr(eq, periods_per_year),
@@ -206,5 +222,13 @@ def summary_metrics(
         "win_rate": win_rate(trades),
         "expectancy": expectancy(trades),
         "profit_factor": profit_factor(trades),
-        "trade_count": float(len(trades)),
+        "gross_profit": gross_profit,
+        "gross_loss": gross_loss,
+        "average_win": _mean(winners),
+        "average_loss": _mean(losers),
+        "largest_win": max(winners, default=0.0),
+        "largest_loss": min(losers, default=0.0),
+        "breakeven_count": float(sum(1 for pnl in pnls if pnl == 0)),
+        "average_holding_bars": _mean(holding_periods),
+        "trade_count": float(len(pnls)),
     }

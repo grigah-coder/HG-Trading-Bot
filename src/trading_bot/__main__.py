@@ -34,7 +34,6 @@ from trading_bot.analysts import (
 from trading_bot.api.publisher import StatePublisher
 from trading_bot.api.server import StateAPIServer
 from trading_bot.backtest.engine import (
-    GOLD_MINUTES_PER_SESSION,
     BacktestConfig,
     BacktestEngine,
     periods_per_year_for_timeframe,
@@ -488,8 +487,10 @@ def _run_backtest(settings: Settings) -> int:
             slippage_pct=_BACKTEST_SLIPPAGE_PCT,
             commission_per_lot=settings.backtest_commission_per_lot,
             spread_usd=max(spec.spread for spec in specs.values()),
+            # Binance crypto markets trade 24/7, unlike the 23-hour gold
+            # session used by the instrument-specific CFD backtest defaults.
             periods_per_year=periods_per_year_for_timeframe(
-                settings.indicator_timeframe, GOLD_MINUTES_PER_SESSION,
+                settings.indicator_timeframe, 1440.0,
             ),
         ),
         settings=settings,
@@ -502,6 +503,13 @@ def _run_backtest(settings: Settings) -> int:
             "Backtest data: %s, %d bars, %s to %s", symbol, len(symbol_bars),
             symbol_bars[0]["timestamp"], symbol_bars[-1]["timestamp"],
         )
+        if len(symbol_bars) < settings.backtest_bars:
+            logger.warning(
+                "Historical data shortfall for %s: requested %d closed bars, "
+                "received %d. The exchange may not expose the full requested "
+                "history on this Demo market endpoint.",
+                symbol, settings.backtest_bars, len(symbol_bars),
+            )
     logger.info(
         "Backtest costs: full spread and slippage on every fill, plus "
         "commission, funding from the broker spec and the simulated daily "
@@ -516,6 +524,30 @@ def _run_backtest(settings: Settings) -> int:
         result.metrics.get("sharpe", 0.0),
         result.metrics.get("max_drawdown", 0.0),
     )
+    logger.info(
+        "Trade quality: win_rate=%.1f%% profit_factor=%s expectancy=%.2f "
+        "gross_profit=%.2f gross_loss=%.2f avg_win=%.2f avg_loss=%.2f "
+        "breakeven=%d avg_holding_bars=%.1f",
+        result.metrics.get("win_rate", 0.0) * 100.0,
+        (
+            f"{result.metrics['profit_factor']:.3f}"
+            if result.metrics.get("profit_factor", 0.0) != float("inf")
+            else "inf"
+        ),
+        result.metrics.get("expectancy", 0.0),
+        result.metrics.get("gross_profit", 0.0),
+        result.metrics.get("gross_loss", 0.0),
+        result.metrics.get("average_win", 0.0),
+        result.metrics.get("average_loss", 0.0),
+        int(result.metrics.get("breakeven_count", 0.0)),
+        result.metrics.get("average_holding_bars", 0.0),
+    )
+    if len(result.trades) < 30:
+        logger.warning(
+            "Backtest sample is too small for reliable strategy evaluation "
+            "(%d completed trades; aim for at least 30, preferably 100+).",
+            len(result.trades),
+        )
     return 0
 
 

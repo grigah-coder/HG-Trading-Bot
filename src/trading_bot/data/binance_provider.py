@@ -154,18 +154,45 @@ class BinanceDataProvider:
         interval_seconds = _interval_minutes(tf) * 60.0
         if interval_seconds <= 0:
             return None
-        try:
-            self._ensure_markets()
-            exchange_symbol = self._resolve_symbol(symbol)
-            raw = self._get_client().fetch_ohlcv(
-                exchange_symbol, tf, limit=min(count + 1, 1500)
-            )
-        except Exception as exc:  # noqa: BLE001 - data failures degrade to None
-            logger.warning("Binance fetch_ohlcv failed: %s", exc)
-            return None
         now = self._clock()
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
+        try:
+            self._ensure_markets()
+            exchange_symbol = self._resolve_symbol(symbol)
+            client = self._get_client()
+            if count <= 1500:
+                # Preserve the lightweight latest-candles request for normal
+                # live-engine calls. Larger backtests are paginated below.
+                raw = client.fetch_ohlcv(
+                    exchange_symbol, tf, limit=min(count + 1, 1500)
+                )
+            else:
+                interval_ms = int(interval_seconds * 1000)
+                cursor = int((now.timestamp() * 1000) - (count + 1) * interval_ms)
+                raw = []
+                page_limit = 1500
+                max_pages = min(1000, (count + page_limit - 1) // page_limit + 3)
+                for _ in range(max_pages):
+                    page = client.fetch_ohlcv(
+                        exchange_symbol, tf, since=cursor, limit=page_limit,
+                    )
+                    if not page:
+                        break
+                    raw.extend(page)
+                    try:
+                        last_timestamp = int(page[-1][0])
+                    except (TypeError, ValueError, IndexError, OverflowError):
+                        break
+                    next_cursor = last_timestamp + 1
+                    if next_cursor <= cursor or next_cursor > now.timestamp() * 1000:
+                        break
+                    cursor = next_cursor
+                    if len(page) < page_limit:
+                        break
+        except Exception as exc:  # noqa: BLE001 - data failures degrade to None
+            logger.warning("Binance fetch_ohlcv failed: %s", exc)
+            return None
         cutoff_ms = (now.timestamp() - interval_seconds) * 1000
         valid: Dict[int, Dict[str, Any]] = {}
         for row in raw or []:
