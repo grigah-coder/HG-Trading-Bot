@@ -233,7 +233,7 @@ def test_supervisor_stop_update_replaces_exchange_stop_without_loosen():
     # A lower stop would loosen the long position's protection and is ignored.
     assert broker.update_stop_loss("BTCUSDT", 94) is True
     stops = [row for row in client.open_algo if row["type"] == "STOP_MARKET"]
-    assert len(stops) == 1 and stops[0]["triggerPrice"] == "96"
+    assert len(stops) == 1 and stops[0]["triggerPrice"] == "96.0"
 
 
 
