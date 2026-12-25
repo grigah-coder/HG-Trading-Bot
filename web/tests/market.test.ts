@@ -54,7 +54,35 @@ test('published income does not imply a trade win rate', () => {
   const record: Trade = {
     id: '1', asset: 'btc', side: null, lots: 0, source: 'bot', entryPrice: 0,
     exitPrice: null, realizedPnl: 5, openedAt: '2026-12-24T11:00:00Z',
-    closedAt: '2026-12-24T11:00:00Z', verified: true,
+    closedAt: null, reason: 'REALIZED_PNL', verified: true,
   };
   assert.deepEqual(computeKpis([record]), { netPnl: 5, winRate: null, tradeCount: 1 });
+});
+
+
+test('income events are not treated as closed trades or win-rate samples', () => {
+  const realized: Trade = {
+    id: 'pnl', asset: 'btc', side: null, lots: 0, source: 'bot',
+    entryPrice: 0, exitPrice: null, realizedPnl: 5,
+    openedAt: '2026-12-24T11:00:00Z', closedAt: null,
+    reason: 'REALIZED_PNL', verified: true,
+  };
+  const transfer: Trade = {
+    ...realized, id: 'transfer', realizedPnl: -100, reason: 'TRANSFER',
+  };
+  assert.deepEqual(computeKpis([realized, transfer]), {
+    netPnl: 5, winRate: null, tradeCount: 2,
+  });
+});
+
+test('demo KPI win rate counts only paired completed trades', () => {
+  const demo: Trade = {
+    id: 'demo', asset: 'btc', side: 'buy', lots: 0.01, source: 'bot',
+    entryPrice: 100, exitPrice: 110, realizedPnl: 10,
+    openedAt: '2026-12-24T10:00:00Z', closedAt: '2026-12-24T11:00:00Z',
+    verified: false,
+  };
+  assert.deepEqual(computeKpis([demo]), {
+    netPnl: 10, winRate: 100, tradeCount: 1,
+  });
 });
