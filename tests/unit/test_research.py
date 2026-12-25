@@ -150,6 +150,33 @@ def test_main_refuses_test_set():
     assert research.main(["--data", "data/xauusd_h1_test.csv"]) == 2
 
 
+def test_walk_forward_explains_held_out_window(tmp_path, capsys):
+    """A dataset with no pre-2025 bars gets one clear hint, not four skips.
+
+    The research CLI reserves 2025+ as the held-out evaluation window and
+    walks test years <= 2024 only; freshly exported data (e.g. a rolling
+    1-year Binance window) therefore has no eligible folds, and the user
+    must be told why and what to run instead.
+    """
+    start = datetime(2025, 6, 1, tzinfo=timezone.utc)
+    bars = _bars(count=900, seed=11)
+    for i, bar in enumerate(bars):
+        bar["timestamp"] = (start + timedelta(hours=i)).isoformat()
+    path = tmp_path / "btcusdt_h1_train.csv"
+    rows = ["timestamp,open,high,low,close,volume"]
+    for bar in bars:
+        rows.append(
+            f"{bar['timestamp']},{bar['open']},{bar['high']},"
+            f"{bar['low']},{bar['close']},{bar['volume']}"
+        )
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    assert research.main(["--data", str(path), "--walk-forward"]) == 0
+    err = capsys.readouterr().err
+    assert "no bars before 2025-01-01" in err
+    assert "no train/test bars" not in err
+
+
 def test_parser_help_renders(capsys):
     """--help must render even with a literal % in a help string.
 
