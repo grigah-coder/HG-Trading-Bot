@@ -9,13 +9,14 @@ A **Trade Supervisor** actively manages exits on open trades, and a
 responsive web dashboard.
 
 **Testnet only.** Mainnet trading is rejected by configuration and by the
-adapter. **New Binance entries are currently disabled:** the adapter does not
-implement verified exchange-side protective orders, so it fails closed rather
-than submit an unprotected entry. Existing one-way positions can still be
-closed through the reduce-only exit path when broker state is available. The
-software supervisor is not an exchange stop and cannot protect a position while
-the bot is offline. Inspect any open testnet positions and protective orders
-at the exchange. Exchange execution has not been tested with real credentials.
+adapter. Binance entries now require a verified one-way account mode and two
+exchange-hosted conditional orders (reduce-only stop-market and take-profit
+market). Startup/loop reconciliation checks their quantity and side; if
+protection is missing or mismatched, the bot attempts an emergency reduce-only
+close and halts new entries. The supervisor's breakeven/trailing stop is also
+synchronized to the exchange. This execution path still requires end-to-end
+validation on Binance Futures testnet before use. It is not a guarantee against
+exchange outages, gaps or slippage.
 
 > **Current instrument routing:** the Binance USD-M Futures testnet adapter is
 > configured for `BTCUSDT`. The requested `EURUSD` and `XAUUSD` instruments
@@ -73,7 +74,7 @@ the same `TradingEngine`.
    6  Position review    re-evaluate positions after missed/stale bars
    7  Risk approval      (gatekeeper) size, cap, approve/reject each signal
    8  Entry filters      news blackout, wide spread, session rules (entries only)
-   9  Order management   approved entries remain blocked until protected routing exists
+   9  Order management   approved entries are sent only with verified exchange-side SL/TP protection
   10  Reconcile          sync positions/orders/fills from the broker
   11  Trade Supervisor   (Phase B) trail winners / early-exit losers / let runners run
   12  Persist + monitor  database, metrics, heartbeat
