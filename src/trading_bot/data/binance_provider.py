@@ -12,8 +12,8 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
 from trading_bot.data.validation import DataValidationError, validate_bar
-from trading_bot.markets import market_route
 from trading_bot.logging_config import get_logger
+from trading_bot.markets import market_route
 
 logger = get_logger(__name__)
 
