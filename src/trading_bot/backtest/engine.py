@@ -117,7 +117,13 @@ def parse_bar_time(value: Any) -> Optional[datetime]:
         try:
             moment = datetime.fromisoformat(text)
         except ValueError:
-            return None
+            # Numeric epochs often arrive as strings (JSON/CSV rows). Only
+            # tried when ISO parsing fails, so real dates are never mistaken
+            # for numbers.
+            try:
+                return parse_bar_time(float(text))
+            except (TypeError, ValueError, OverflowError, OSError):
+                return None
     else:
         return None
     if moment.tzinfo is None:

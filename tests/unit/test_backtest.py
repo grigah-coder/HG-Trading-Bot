@@ -701,6 +701,30 @@ def test_parse_bar_time_accepts_epoch_units(epoch, expected):
     assert parse_bar_time(epoch) == datetime.fromisoformat(expected)
 
 
+@pytest.mark.parametrize(
+    "stamp, expected",
+    [
+        ("1766620800000", "2025-12-25T00:00:00+00:00"),
+        (" 1766620800000 ", "2025-12-25T00:00:00+00:00"),
+    ],
+)
+def test_parse_bar_time_accepts_numeric_epoch_strings(stamp, expected):
+    """JSON/CSV rows carry epochs as strings; they must parse too."""
+    assert parse_bar_time(stamp) == datetime.fromisoformat(expected)
+
+
+def test_parse_bar_time_keeps_fractional_epoch_precision():
+    parsed = parse_bar_time("1766620800000.5")
+    assert parsed is not None
+    assert parsed.date().isoformat() == "2025-12-25"
+    assert parsed.microsecond == 500
+
+
+def test_parse_bar_time_still_rejects_non_date_strings():
+    assert parse_bar_time("not-a-date") is None
+    assert parse_bar_time("") is None
+
+
 @pytest.mark.parametrize("epoch", [float("nan"), float("inf"), 1e30, -1e30])
 def test_parse_bar_time_rejects_invalid_numeric_epochs(epoch):
     assert parse_bar_time(epoch) is None
@@ -888,6 +912,29 @@ class TestDailyPerformanceMetrics:
         m = daily_performance_metrics([{"realized_pl": 5.0}])
         assert m["daily_days"] == 0
         assert m["daily_profitable_day_pct"] == 0.0
+
+    def test_daily_metrics_accept_epoch_millisecond_timestamps(self):
+        """Regression: Binance bars carry epoch-ms timestamps.
+
+        A run once reported losing_days=1 out of 82 trades because
+        epoch strings were silently unparseable; every trade must count.
+        """
+        trades = [
+            _trade_dict(30.0, "1795254600000"),
+            _trade_dict(-50.0, "1795276200000"),  # same UTC day, later
+            _trade_dict(5.0, "1795341000000"),  # the next UTC day
+        ]
+        m = daily_performance_metrics(trades)
+        assert m["daily_days"] == 2
+        assert m["daily_profitable_days"] == 1
+        assert m["daily_losing_days"] == 1
+        assert m["daily_trades_per_day"] == pytest.approx(1.5)
+
+    def test_daily_metrics_accept_epoch_in_exit_bar(self):
+        trades = [_trade_dict(-8.0, "", exit_bar={"timestamp": 1795254600000})]
+        m = daily_performance_metrics(trades)
+        assert m["daily_days"] == 1
+        assert m["daily_max_loss"] == pytest.approx(8.0)
 
     def test_streak_metrics(self):
         trades = [
