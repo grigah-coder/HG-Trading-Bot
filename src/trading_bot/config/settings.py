@@ -83,7 +83,7 @@ class Settings(BaseModel):
     binance_api_key: str = Field(default="")
     binance_api_secret: str = Field(default="")
     binance_testnet: bool = Field(default=True)
-    binance_symbol: str = Field(default="XAUUSDT")
+    binance_symbol: str = Field(default="BTCUSDT")
     binance_futures: bool = Field(default=True)
 
     # ------------------------------------------------------------------
@@ -110,14 +110,14 @@ class Settings(BaseModel):
 
     # Phase C: built-in HTTP state API (fallback/polling channel).
     state_api_enabled: bool = Field(default=False)
-    state_api_host: str = Field(default="0.0.0.0")
+    state_api_host: str = Field(default="127.0.0.1")
     state_api_port: int = Field(default=8787, ge=1, le=65535)
 
     # ------------------------------------------------------------------
     # Watchlist
     # ------------------------------------------------------------------
     watchlist: List[str] = Field(
-        default_factory=lambda: ["XAUUSDT"]
+        default_factory=lambda: ["BTCUSDT"]
     )
 
     # ------------------------------------------------------------------
@@ -460,7 +460,7 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         binance_testnet=os.getenv("BINANCE_TESTNET", "true").strip().lower() in {
             "1", "true", "yes", "y", "on",
         },
-        binance_symbol=os.getenv("BINANCE_SYMBOL", "XAUUSDT").strip().upper(),
+        binance_symbol=os.getenv("BINANCE_SYMBOL", "BTCUSDT").strip().upper(),
         binance_futures=os.getenv("BINANCE_FUTURES", "true").strip().lower() in {
             "1", "true", "yes", "y", "on",
         },
@@ -490,7 +490,7 @@ def load_settings(env_file: Optional[str | Path] = None) -> Settings:
         state_api_enabled=os.getenv("STATE_API_ENABLED", "false").strip().lower() in {
             "1", "true", "yes", "y", "on",
         },
-        state_api_host=os.getenv("STATE_API_HOST", "0.0.0.0").strip(),
+        state_api_host=os.getenv("STATE_API_HOST", "127.0.0.1").strip(),
         state_api_port=int(os.getenv("STATE_API_PORT", "8787")),
         watchlist=_env_list(os.getenv("WATCHLIST"), None)
         or [os.getenv("BINANCE_SYMBOL", "XAUUSDT").strip().upper()],
