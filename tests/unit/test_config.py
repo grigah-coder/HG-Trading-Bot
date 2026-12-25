@@ -28,7 +28,7 @@ def test_trading_mode_live_is_rejected():
         Settings(trading_mode=TradingMode.LIVE)
 
 
-def test_binance_testnet_defaults_true():
+def test_binance_demo_trading_defaults_true():
     settings = Settings()
     assert settings.binance_testnet is True
     assert settings.is_demo() is True
