@@ -67,7 +67,7 @@ def test_binance_config_returns_connection_dict():
     assert settings.binance_config() == {
         "api_key": "key",
         "secret": "secret",
-        "testnet": True,
+        "demo_trading": True,
         "symbol": "BTCUSDT",
         "futures": True,
     }
@@ -275,3 +275,10 @@ def test_supabase_requires_valid_owner_uuid_when_enabled():
     assert settings.supabase_config()["owner_id"] == (
         "11111111-1111-4111-8111-111111111111"
     )
+
+
+
+def test_binance_demo_env_takes_precedence_over_legacy_testnet(monkeypatch):
+    monkeypatch.setenv("BINANCE_TESTNET", "false")
+    monkeypatch.setenv("BINANCE_DEMO_TRADING", "true")
+    assert load_settings().binance_testnet is True
