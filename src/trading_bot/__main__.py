@@ -34,7 +34,6 @@ from trading_bot.analysts import (
 from trading_bot.api.publisher import StatePublisher
 from trading_bot.api.server import StateAPIServer
 from trading_bot.backtest.engine import (
-    GOLD_MINUTES_PER_SESSION,
     BacktestConfig,
     BacktestEngine,
     periods_per_year_for_timeframe,
