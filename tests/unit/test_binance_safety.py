@@ -20,6 +20,9 @@ class Client:
         self.balance = {"info": {"totalWalletBalance": "1000", "totalUnrealizedProfit": "0", "canTrade": True}, "USDT": {"free": 900}}
         self.market_data = {"active": True, "precision": {"price": 0.01, "amount": 0.001}, "limits": {"amount": {"min": 0.001, "max": 50}}, "contractSize": 1}
         self.calls = []
+        self.can_trade = True
+    def fapiPrivateGetAccountConfig(self):  # noqa: N802 - CCXT's method name
+        return {"canTrade": self.can_trade}
     def load_markets(self):
         return {}
     def fetch_positions(self, *args):
@@ -68,7 +71,7 @@ def test_account_permissions_are_exposed_to_risk_gate():
     client = Client()
     account = adapter(client).get_account()
     assert check_account_tradable(account)[0]
-    client.balance["info"].pop("canTrade")
+    client.can_trade = False
     account = adapter(client).get_account()
     assert not check_account_tradable(account)[0]
 
