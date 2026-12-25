@@ -22,6 +22,7 @@ Rules
 * ``*_test.csv`` (the held-out 2025-2026 set) is refused unless
   ``--allow-test-set`` is passed (Step 5's single final evaluation).
 * Every variant tried is appended to ``--log`` (JSON lines) when given.
+
 """
 
 from __future__ import annotations
@@ -124,7 +125,7 @@ def buy_and_hold_curve(
             "timestamp": str(b.get("timestamp")),
             "equity": capital * close / entry,
         }
-        for b, close in zip(bars, closes)
+        for b, close in zip(bars, closes, strict=False)
     ]
 
 
@@ -542,6 +543,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.walk_forward:
         end_2024 = datetime(2025, 1, 1, tzinfo=UTC)
         wf_bars = slice_bars(bars, end=end_2024)
+        if not wf_bars:
+            print(
+                "Walk-forward skipped: the dataset has no bars before 2025-01-01. "
+                "This tool reserves 2025+ data as the held-out final-evaluation "
+                "window and only walks test years <= 2024 (--wf-test-years). "
+                "Export a longer history (e.g. --bars 40000) and pass "
+                "--wf-test-years 2022,2023,2024, or rerun without --walk-forward "
+                "for a single held-out evaluation.",
+                file=sys.stderr,
+            )
         grid = []
         for item in args.grid.split(","):
             item = item.strip()
@@ -550,7 +561,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f_text, s_text = item.split("x")
             grid.append((int(f_text), int(s_text)))
         folds = []
-        for year_text in args.wf_test_years.split(","):
+        # With no pre-2025 bars the loop cannot produce a single fold; the
+        # hint above already explains why, so skip the per-year noise.
+        requested_years = args.wf_test_years.split(",") if wf_bars else []
+        for year_text in requested_years:
             year = int(year_text.strip())
             if year > 2024:
                 print(f"Walk-forward test year {year} skipped (>2024).", file=sys.stderr)
