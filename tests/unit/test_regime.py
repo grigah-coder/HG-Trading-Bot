@@ -1,8 +1,6 @@
 """Deterministic market-regime classification and entry-gate tests."""
 from datetime import datetime, timedelta, timezone
 
-import pytest
-
 from trading_bot.config.settings import Settings
 from trading_bot.strategy.regime import classify_regime
 from trading_bot.strategy.signals import MovingAverageCrossStrategy
