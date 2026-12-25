@@ -145,16 +145,41 @@ class BinanceBrokerAdapter:
             logger.warning("Binance fetch_balance failed: %s", exc)
             return None
         info = balance.get("info", {}) or {}
-        equity = info.get("totalWalletBalance")
-        unreal = info.get("totalUnrealizedProfit")
+        equity = info.get("totalWalletBalance") if isinstance(info, dict) else None
+        unreal = info.get("totalUnrealizedProfit") if isinstance(info, dict) else None
         if equity is not None and unreal is not None:
             equity = float(equity) + float(unreal)
         elif equity is not None:
             equity = float(equity)
         else:
             equity = float(balance.get("USDT", {}).get("total", 0.0))
-        balance_total = float(info.get("totalWalletBalance", equity or 0.0))
-        can_trade_raw = info.get("canTrade")
+        balance_total = float(
+            info.get("totalWalletBalance", equity or 0.0)
+            if isinstance(info, dict) else equity or 0.0
+        )
+
+        # Binance moved USD-M Futures trading permissions into the dedicated
+        # account-configuration endpoint. The V3 balance/account payloads do
+        # not reliably include canTrade, so do not infer permission from them.
+        if self.futures:
+            client = self._get_client()
+            account_config_endpoint = getattr(
+                client, "fapiPrivateGetAccountConfig", None
+            )
+            if callable(account_config_endpoint):
+                account_config = account_config_endpoint()
+            else:
+                account_config = client.request(
+                    "accountConfig", "fapiPrivate", "GET", {}
+                )
+            if not isinstance(account_config, dict) or "canTrade" not in account_config:
+                logger.warning(
+                    "Binance account configuration did not include canTrade"
+                )
+                return None
+            can_trade_raw = account_config.get("canTrade")
+        else:
+            can_trade_raw = info.get("canTrade") if isinstance(info, dict) else None
         can_trade = can_trade_raw is True or str(can_trade_raw).lower() == "true"
         return {
             "account_id": "binance-demo",
