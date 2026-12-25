@@ -123,7 +123,7 @@ HG-Trading-Bot/
 │   ├── research.py           # Walk-forward research harness over CSVs
 │   └── verify_binance_demo.py # Read-only Demo API smoke check
 ├── src/trading_bot/
-│   ├── __main__.py           # Entry point: live loop, --backtest, --telegram-test
+│   ├── __main__.py           # Entry point: Demo Trading loop, --backtest, --telegram-test
 │   ├── engine.py             # Central trading engine (orchestrates the loop)
 │   ├── lifecycle.py          # Start-up / graceful shutdown / signal handlers
 │   ├── scheduler.py          # Trading-loop cadence (SLEEPTIME)
@@ -158,7 +158,8 @@ HG-Trading-Bot/
 
 * **Python 3.14** (64-bit, Windows).
 * A **Binance USD-M Futures Demo Trading** account — create a key pair at
-  <https://demo.binance.com/en/my/settings/api-management>. The project is developed and CI-tested on Windows with Python 3.14.
+  <https://demo.binance.com/en/my/settings/api-management>.
+* The project is developed and CI-tested on Windows with Python 3.14.
 * Optional: a **Gemini** free API key from
   <https://aistudio.google.com/app/apikey> (for the analyst committee).
 * Optional: a **Telegram** bot + chat id (for alerts, incl. Arabic messages).
@@ -169,25 +170,25 @@ HG-Trading-Bot/
 ## Installation
 
 1. Clone the repository:
-   ```bash
+   ```powershell
    git clone https://github.com/grigah-coder/HG-Trading-Bot.git
    cd HG-Trading-Bot
    ```
 
 2. Create and activate a virtual environment:
-   ```bash
+   ```powershell
    python -m venv venv
-   .\venv\Scripts\Activate.ps1  # PowerShell
+   .\venv\Scripts\Activate.ps1
    ```
 
 3. Install dependencies:
-   ```bash
-   pip install -e .[dev]
+   ```powershell
+   python -m pip install -e ".[dev]"
    ```
 
 4. Configure your environment:
-   ```bash
-   cp .env.example .env
+   ```powershell
+   Copy-Item .env.example .env
    # Edit .env. See "Configuration" below. Never commit .env.
    ```
 
@@ -279,10 +280,10 @@ Telegram messages, persistence paths, logging).
 
 ## Running
 
-All commands assume the virtual environment is active:
+All commands below assume the PowerShell virtual environment is active:
 
-```bash
-source venv/bin/activate        # Windows: venv\Scripts\activate
+```powershell
+.\venv\Scripts\Activate.ps1
 ```
 
 **Demo Trading engine:**
@@ -292,7 +293,7 @@ python -m trading_bot
 ```
 
 **One-off backtest** over the last `BACKTEST_BARS` closed bars, through the
-*same* strategy and risk code as live trading (full cost model: spread,
+*same* strategy and risk code as Demo Trading (full cost model: spread,
 slippage, commission, swap, simulated daily loss limit):
 
 ```bash
