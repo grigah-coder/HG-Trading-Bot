@@ -22,6 +22,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from trading_bot.logging_config import get_logger
@@ -91,6 +95,7 @@ class TradeSupervisor:
         trail_pct: float = 0.005,
         trail_r: float = 0.0,
         default_stop_pct: float = 0.012,
+        state_file: str = "logs/supervisor_state.json",
     ) -> None:
         self.early_exit_stop_fraction = max(0.0, min(1.0, float(early_exit_stop_fraction)))
         self.breakeven_r = max(0.0, float(breakeven_r))
@@ -98,11 +103,98 @@ class TradeSupervisor:
         self.trail_pct = max(0.0, float(trail_pct))
         self.trail_r = max(0.0, float(trail_r))
         self.default_stop_pct = max(0.0, float(default_stop_pct))
+        self.state_file = str(state_file or "").strip()
         # symbol -> _TrackedPosition
         self._positions: Dict[str, _TrackedPosition] = {}
         # symbol -> planned entry stop, set when an entry is submitted and
         # consumed when the fill appears in the next update().
         self._pending_stops: Dict[str, float] = {}
+        self._load_state()
+
+    # ------------------------------------------------------------------
+    # Persistence
+    # ------------------------------------------------------------------
+    def _load_state(self) -> None:
+        """Restore tracked stops and pending entry stops after a restart."""
+        if not self.state_file:
+            return
+        path = Path(self.state_file)
+        if not path.is_file():
+            return
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+            if not isinstance(payload, dict) or payload.get("version") != 1:
+                raise ValueError("unsupported supervisor state version")
+            pending = payload.get("pending_stops", {})
+            tracked = payload.get("positions", {})
+            if not isinstance(pending, dict) or not isinstance(tracked, dict):
+                raise ValueError("invalid supervisor state structure")
+            for symbol, stop in pending.items():
+                value = float(stop)
+                if symbol and math.isfinite(value) and value > 0:
+                    self._pending_stops[str(symbol).upper()] = value
+            for symbol, raw in tracked.items():
+                if not isinstance(raw, dict):
+                    continue
+                side = str(raw.get("side", "")).lower()
+                values = [float(raw.get(key, 0)) for key in (
+                    "qty", "entry_price", "initial_stop", "current_stop",
+                    "peak_price", "trough_price",
+                )]
+                qty, entry, initial, current, peak, trough = values
+                if (not symbol or side not in {"long", "short"}
+                        or not all(math.isfinite(v) for v in values)
+                        or qty <= 0 or entry <= 0 or initial <= 0 or current <= 0):
+                    continue
+                self._positions[str(symbol).upper()] = _TrackedPosition(
+                    symbol=str(symbol).upper(), side=side, qty=qty,
+                    ticket=raw.get("ticket"), entry_price=entry,
+                    initial_stop=initial, current_stop=current,
+                    breakeven_done=bool(raw.get("breakeven_done", False)),
+                    peak_price=peak, trough_price=trough,
+                    opened_at=str(raw.get("opened_at") or ""),
+                    reason=str(raw.get("reason") or ""),
+                )
+            logger.info(
+                "supervisor: restored %d tracked positions and %d pending stops",
+                len(self._positions), len(self._pending_stops),
+            )
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            logger.warning("supervisor: could not restore state from %s: %s", path, exc)
+
+    def _save_state(self) -> None:
+        """Atomically persist the supervisor state; an empty path disables it."""
+        if not self.state_file:
+            return
+        path = Path(self.state_file)
+        temporary = path.with_name(path.name + ".tmp")
+        positions = {}
+        for symbol, pos in self._positions.items():
+            ticket = pos.ticket if isinstance(pos.ticket, (str, int, float)) else None
+            positions[symbol] = {
+                "symbol": pos.symbol, "side": pos.side, "qty": pos.qty,
+                "ticket": ticket, "entry_price": pos.entry_price,
+                "initial_stop": pos.initial_stop, "current_stop": pos.current_stop,
+                "breakeven_done": pos.breakeven_done,
+                "peak_price": pos.peak_price, "trough_price": pos.trough_price,
+                "opened_at": pos.opened_at, "reason": pos.reason,
+            }
+        payload = {
+            "version": 1, "pending_stops": self._pending_stops,
+            "positions": positions,
+        }
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with temporary.open("w", encoding="utf-8") as handle:
+                json.dump(payload, handle, separators=(",", ":"), allow_nan=False)
+            os.replace(temporary, path)
+        except (OSError, TypeError, ValueError) as exc:
+            logger.warning("supervisor: could not persist state to %s: %s", path, exc)
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     # ------------------------------------------------------------------
     # Entry hook
@@ -118,6 +210,7 @@ class TradeSupervisor:
         if stop_price is not None:
             try:
                 self._pending_stops[symbol] = float(stop_price)
+                self._save_state()
             except (TypeError, ValueError):
                 pass
 
@@ -167,6 +260,7 @@ class TradeSupervisor:
             if action is not None:
                 actions.append(action)
 
+        self._save_state()
         return actions
 
     # ------------------------------------------------------------------
@@ -317,6 +411,7 @@ class TradeSupervisor:
     def drop(self, symbol: str) -> None:
         """Forget a tracked position (e.g. after its exit is confirmed)."""
         self._positions.pop(str(symbol).upper(), None)
+        self._save_state()
 
     @property
     def tracked_count(self) -> int:
