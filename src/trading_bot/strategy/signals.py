@@ -18,7 +18,7 @@ from trading_bot.exceptions import StrategyError
 from trading_bot.logging_config import get_logger
 from trading_bot.strategy.base import Signal, Strategy
 from trading_bot.strategy.indicators import atr, bollinger_bands, ema, rsi
-from trading_bot.strategy.quality import signal_quality
+from trading_bot.strategy.quality import mean_reversion_quality as signal_quality
 from trading_bot.strategy.regime import classify_regime
 from trading_bot.suppression import SuppressionReason
 

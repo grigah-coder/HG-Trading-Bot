@@ -316,3 +316,43 @@ def signal_quality(
             "atr_pct": round(atr_pct, 8),
         },
     }
+
+
+def mean_reversion_quality(
+    bars, side, *, rsi_period=14, bb_period=20, bb_stddev=2.0, atr_period=14,
+):
+    normalized = str(side or "").strip().lower()
+    if normalized not in {"buy", "sell"}:
+        return None
+    closes=[]; highs=[]; lows=[]
+    for bar in bars:
+        try:
+            closes.append(float(bar["close"]))
+            highs.append(float(bar["high"]))
+            lows.append(float(bar["low"]))
+        except (KeyError, TypeError, ValueError):
+            return None
+    if len(closes) < max(bb_period, rsi_period + 1, atr_period + 1):
+        return None
+    from trading_bot.strategy.indicators import bollinger_bands, rsi, atr
+    mid, upper, lower = bollinger_bands(closes, bb_period, bb_stddev)
+    rsi_values = rsi(closes, rsi_period)
+    atr_values = atr(highs, lows, closes, atr_period)
+    if mid[-1] is None or upper[-1] is None or lower[-1] is None:
+        return None
+    if rsi_values[-1] is None or atr_values[-1] is None or atr_values[-1] <= 0:
+        return None
+    price = closes[-1]
+    band_width = max(upper[-1] - lower[-1], 1e-12)
+    if normalized == "buy":
+        depth = max(0.0, (lower[-1] - price) / band_width + 0.5)
+        rsi_ext = max(0.0, (30.0 - rsi_values[-1]) / 30.0)
+    else:
+        depth = max(0.0, (price - upper[-1]) / band_width + 0.5)
+        rsi_ext = max(0.0, (rsi_values[-1] - 70.0) / 30.0)
+    depth = min(1.0, depth)
+    rsi_ext = min(1.0, rsi_ext)
+    atr_pct = atr_values[-1] / price if price else 0.0
+    vol = 1.0 if 0.0005 <= atr_pct <= 0.05 else 0.0
+    score = (depth + rsi_ext + vol) / 3.0
+    return {"score": round(max(0.0, min(1.0, score)), 6), "factors": {"depth": round(depth,6), "rsi_extreme": round(rsi_ext,6), "volatility": round(vol,6)}, "context": {"rsi": round(rsi_values[-1],4), "atr_pct": round(atr_pct,8)}}
